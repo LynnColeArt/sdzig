@@ -160,7 +160,16 @@ pub const Tokenizer = struct {
         defer ids.deinit();
         try ids.append(start_token_id);
 
-        const words = try self.pretokenize(prompt);
+        // HF CLIPTokenizer applies a Lowercase() normalizer before the BPE
+        // pre-tokenizer. Lowercase ASCII in place (the prompt is caller-owned;
+        // copy it so we don't mutate the caller's buffer).
+        const lowered = try self.allocator.dupe(u8, prompt);
+        defer self.allocator.free(lowered);
+        for (lowered) |*c| {
+            if (c.* >= 'A' and c.* <= 'Z') c.* += 32;
+        }
+
+        const words = try self.pretokenize(lowered);
         defer self.allocator.free(words);
         for (words) |word| {
             const word_ids = try self.encodeWord(word);
@@ -204,6 +213,13 @@ pub const Tokenizer = struct {
                     }
                 }
                 if (matched) continue;
+            }
+            // Digits: [\p{N}] matches a SINGLE digit, so each digit is its
+            // own pre-token (42 -> "4", "2"). Letters and other chars run.
+            if (charClass(c) == 2) {
+                try words.append(prompt[i .. i + 1]);
+                i += 1;
+                continue;
             }
             const start = i;
             const cls = charClass(c);
@@ -366,6 +382,79 @@ test "encode applies merges with end-of-word suffix" {
     try std.testing.expectEqual(@as(u32, Tokenizer.start_token_id), ids[0]);
     try std.testing.expectEqual(@as(u32, 6), ids[1]); // the</w>
     try std.testing.expectEqual(@as(u32, Tokenizer.end_token_id), ids[2]);
+}
+
+test "encode splits digits into single-digit tokens" {
+    // HF CLIP pre-tokenizer: [\p{N}] matches a single digit, so "42" -> "4","2"
+    const content =
+        \\#version: 0.2 -
+        \\! 0
+        \\4 1
+        \\2 2
+        \\4</w> 3
+        \\2</w> 4
+    ;
+    var tok = try Tokenizer.load(std.testing.allocator, content);
+    defer tok.deinit();
+    const ids = try tok.encode("42");
+    defer std.testing.allocator.free(ids);
+    try std.testing.expectEqual(@as(u32, Tokenizer.start_token_id), ids[0]);
+    try std.testing.expectEqual(@as(u32, 3), ids[1]); // 4</w>
+    try std.testing.expectEqual(@as(u32, 4), ids[2]); // 2</w>
+    try std.testing.expectEqual(@as(u32, Tokenizer.end_token_id), ids[3]);
+}
+
+test "encode lowercases ascii" {
+    // HF CLIPTokenizer applies Lowercase() before BPE: "ABC" -> "abc"
+    // Use a vocab with no merges so "abc" stays as a,b,c</w>
+    const content =
+        \\#version: 0.2 -
+        \\! 0
+        \\a 1
+        \\b 2
+        \\c 3
+        \\a</w> 4
+        \\b</w> 5
+        \\c</w> 6
+    ;
+    var tok = try Tokenizer.load(std.testing.allocator, content);
+    defer tok.deinit();
+    const ids = try tok.encode("ABC");
+    defer std.testing.allocator.free(ids);
+    try std.testing.expectEqual(@as(u32, Tokenizer.start_token_id), ids[0]);
+    // "ABC" -> "abc" -> a,b,c</w> (no merges) -> 1,2,6
+    try std.testing.expectEqual(@as(u32, 1), ids[1]); // a
+    try std.testing.expectEqual(@as(u32, 2), ids[2]); // b
+    try std.testing.expectEqual(@as(u32, 6), ids[3]); // c</w>
+    try std.testing.expectEqual(@as(u32, Tokenizer.end_token_id), ids[4]);
+}
+
+test "encode handles contractions" {
+    // "don't" -> "don" + "'t" (contraction 't is its own pre-token)
+    // No merges: "don" -> d,o,n</w> and "'t" -> ',t</w>
+    const content =
+        \\#version: 0.2 -
+        \\! 0
+        \\d 1
+        \\o 2
+        \\n 3
+        \\n</w> 4
+        \\ ' 5
+        \\t 6
+        \\t</w> 7
+    ;
+    var tok = try Tokenizer.load(std.testing.allocator, content);
+    defer tok.deinit();
+    const ids = try tok.encode("don't");
+    defer std.testing.allocator.free(ids);
+    try std.testing.expectEqual(@as(u32, Tokenizer.start_token_id), ids[0]);
+    // "don" -> d,o,n</w> = 1,2,4; "'t" -> ',t</w> = 5,7
+    try std.testing.expectEqual(@as(u32, 1), ids[1]); // d
+    try std.testing.expectEqual(@as(u32, 2), ids[2]); // o
+    try std.testing.expectEqual(@as(u32, 4), ids[3]); // n</w>
+    try std.testing.expectEqual(@as(u32, 5), ids[4]); // '
+    try std.testing.expectEqual(@as(u32, 7), ids[5]); // t</w>
+    try std.testing.expectEqual(@as(u32, Tokenizer.end_token_id), ids[6]);
 }
 
 test "byte_to_unicode identity for printable ascii" {
