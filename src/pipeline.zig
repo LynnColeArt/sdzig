@@ -135,244 +135,130 @@ pub const Context = struct {
     }
 };
 
+fn loadResnetWeights(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix: []const u8) !unet_mod.ResnetW {
+    const gn1_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm1.weight", .{prefix}));
+    const gn1_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm1.bias", .{prefix}));
+    // conv_shortcut is optional (only present when in_channels != out_channels)
+    const sc_w = try ws.getOptional(try std.fmt.allocPrint(alloc, "{s}.conv_shortcut.weight", .{prefix}));
+    const sc_b = try ws.getOptional(try std.fmt.allocPrint(alloc, "{s}.conv_shortcut.bias", .{prefix}));
+    return .{
+        .conv1_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv1.weight", .{prefix})),
+        .conv1_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv1.bias", .{prefix})),
+        .gn1_w = gn1_w,
+        .gn1_b = gn1_b,
+        .conv2_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv2.weight", .{prefix})),
+        .conv2_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv2.bias", .{prefix})),
+        .gn2_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.weight", .{prefix})),
+        .gn2_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.bias", .{prefix})),
+        .temb_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.time_emb_proj.weight", .{prefix})),
+        .temb_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.time_emb_proj.bias", .{prefix})),
+        .shortcut_w = sc_w,
+        .shortcut_b = sc_b,
+    };
+}
+
+fn loadAttnWeights(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix: []const u8) !unet_mod.AttnW {
+    const tb = try std.fmt.allocPrint(alloc, "{s}.transformer_blocks.0", .{prefix});
+    return .{
+        .norm_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm.weight", .{prefix})),
+        .norm_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm.bias", .{prefix})),
+        .proj_in_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_in.weight", .{prefix})),
+        .proj_in_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_in.bias", .{prefix})),
+        .proj_out_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_out.weight", .{prefix})),
+        .proj_out_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_out.bias", .{prefix})),
+        .ln1_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm1.weight", .{tb})),
+        .ln1_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm1.bias", .{tb})),
+        .ln2_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.weight", .{tb})),
+        .ln2_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.bias", .{tb})),
+        .ln3_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm3.weight", .{tb})),
+        .ln3_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm3.bias", .{tb})),
+        // attn1 (self): to_q/k/v have NO bias; to_out.0 has weight+bias
+        .a1_q = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_q.weight", .{tb})),
+        .a1_k = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_k.weight", .{tb})),
+        .a1_v = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_v.weight", .{tb})),
+        .a1_out_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_out.0.weight", .{tb})),
+        .a1_out_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_out.0.bias", .{tb})),
+        // attn2 (cross): same, no q/k/v bias
+        .a2_q = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_q.weight", .{tb})),
+        .a2_k = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_k.weight", .{tb})),
+        .a2_v = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_v.weight", .{tb})),
+        .a2_out_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_out.0.weight", .{tb})),
+        .a2_out_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_out.0.bias", .{tb})),
+        // FF (GEGLU): ff.net.0.proj [2*inner, dim], ff.net.2 [dim, inner]
+        .ff_proj_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.ff.net.0.proj.weight", .{tb})),
+        .ff_proj_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.ff.net.0.proj.bias", .{tb})),
+        .ff_out_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.ff.net.2.weight", .{tb})),
+        .ff_out_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.ff.net.2.bias", .{tb})),
+    };
+}
+
 fn loadUnetWeights(ctx: *Context, alloc: std.mem.Allocator) !*const unet_mod.Weights {
     const ws = &ctx.ws;
     var uw_mut = try alloc.create(unet_mod.Weights);
     uw_mut.* = .{
         .conv_in_w = try ws.get("conv_in.weight"),
         .conv_in_b = try ws.get("conv_in.bias"),
-        .down_res_w = undefined,
-        .down_res_b = undefined,
-        .down_gn_w = undefined,
-        .down_gn_b = undefined,
-        .downsample_w = undefined,
-        .downsample_b = undefined,
-        .attn_to_q = undefined,
-        .attn_to_k = undefined,
-        .attn_to_v = undefined,
-        .attn_to_out = undefined,
-        .attn_to_qb = undefined,
-        .attn_to_kb = undefined,
-        .attn_to_vb = undefined,
-        .attn_to_ob = undefined,
-        .attn_norm_w = undefined,
-        .attn_norm_b = undefined,
-        .xattn_to_q = undefined,
-        .xattn_to_k = undefined,
-        .xattn_to_v = undefined,
-        .xattn_to_out = undefined,
-        .xattn_to_qb = undefined,
-        .xattn_to_kb = undefined,
-        .xattn_to_vb = undefined,
-        .xattn_to_ob = undefined,
-        .xattn_norm_w = undefined,
-        .xattn_norm_b = undefined,
-        .mid_res_w = undefined,
-        .mid_res_b = undefined,
-        .mid_gn_w = undefined,
-        .mid_gn_b = undefined,
-        .mid_attn1_q = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_q.weight"),
-        .mid_attn1_k = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_k.weight"),
-        .mid_attn1_v = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_v.weight"),
-        .mid_attn1_out = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_out.0.weight"),
-        .mid_attn1_qb = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_q.bias"),
-        .mid_attn1_kb = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_k.bias"),
-        .mid_attn1_vb = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_v.bias"),
-        .mid_attn1_ob = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn1.to_out.0.bias"),
-        .mid_attn2_q = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_q.weight"),
-        .mid_attn2_k = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_k.weight"),
-        .mid_attn2_v = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_v.weight"),
-        .mid_attn2_out = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_out.0.weight"),
-        .mid_attn2_qb = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_q.bias"),
-        .mid_attn2_kb = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_k.bias"),
-        .mid_attn2_vb = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_v.bias"),
-        .mid_attn2_ob = try ws.get("mid_block.attentions.0.transformer_blocks.0.attn2.to_out.0.bias"),
-        .mid_attn_norm_w = try ws.get("mid_block.attentions.0.transformer_blocks.0.norm.weight"),
-        .mid_attn_norm_b = try ws.get("mid_block.attentions.0.transformer_blocks.0.norm.bias"),
-        .up_res_w = undefined,
-        .up_res_b = undefined,
-        .up_gn_w = undefined,
-        .up_gn_b = undefined,
-        .up_attn_to_q = undefined,
-        .up_attn_to_k = undefined,
-        .up_attn_to_v = undefined,
-        .up_attn_to_out = undefined,
-        .up_attn_to_qb = undefined,
-        .up_attn_to_kb = undefined,
-        .up_attn_to_vb = undefined,
-        .up_attn_to_ob = undefined,
-        .up_attn_norm_w = undefined,
-        .up_attn_norm_b = undefined,
-        .up_xattn_to_q = undefined,
-        .up_xattn_to_k = undefined,
-        .up_xattn_to_v = undefined,
-        .up_xattn_to_out = undefined,
-        .up_xattn_to_qb = undefined,
-        .up_xattn_to_kb = undefined,
-        .up_xattn_to_vb = undefined,
-        .up_xattn_to_ob = undefined,
-        .up_xattn_norm_w = undefined,
-        .up_xattn_norm_b = undefined,
         .conv_out_w = try ws.get("conv_out.weight"),
         .conv_out_b = try ws.get("conv_out.bias"),
-        // Final GroupNorm before conv_out. Name varies between checkpoint
-        // variants; fail loudly if absent (empty weights would panic in
-        // groupNormInPlace).
-        .conv_norm_w = try ws.getOptional("conv_norm.weight") orelse
-            try ws.getOptional("group_norm.weight") orelse return error.MissingConvNorm,
-        .conv_norm_b = try ws.getOptional("conv_norm.bias") orelse
-            try ws.getOptional("group_norm.bias") orelse return error.MissingConvNorm,
+        .conv_norm_w = try ws.get("conv_norm_out.weight"),
+        .conv_norm_b = try ws.get("conv_norm_out.bias"),
+        // time embedding: linear_1 (256->1280), linear_2 (1280->1280). No time_proj.
         .time_linear1_w = try ws.get("time_embedding.linear_1.weight"),
         .time_linear1_b = try ws.get("time_embedding.linear_1.bias"),
         .time_linear2_w = try ws.get("time_embedding.linear_2.weight"),
         .time_linear2_b = try ws.get("time_embedding.linear_2.bias"),
-        .time_proj_w = try ws.get("time_proj.weight"),
-        .time_proj_b = try ws.get("time_proj.bias"),
+        .down_resnets = undefined,
+        .down_attn = undefined,
+        .downsample_w = undefined,
+        .downsample_b = undefined,
+        .mid_resnets = undefined,
+        .mid_attn = undefined,
+        .up_resnets = undefined,
+        .up_attn = undefined,
+        .upsample_w = undefined,
+        .upsample_b = undefined,
     };
 
-    // down blocks: 4 blocks x 2 resnets x 2 convs
+    // down blocks: 4 blocks x 2 resnets; attention on blocks 0..2
     for (0..4) |b| {
         for (0..2) |rn| {
-            for (0..2) |cv| {
-                const wname = try std.fmt.allocPrint(alloc, "down_blocks.{d}.resnets.{d}.conv{s}.weight", .{ b, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                const bname = try std.fmt.allocPrint(alloc, "down_blocks.{d}.resnets.{d}.conv{s}.bias", .{ b, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                uw_mut.down_res_w[b][rn][cv] = try ws.get(wname);
-                uw_mut.down_res_b[b][rn][cv] = try ws.get(bname);
-                const gn1 = try std.fmt.allocPrint(alloc, "down_blocks.{d}.resnets.{d}.norm{s}.weight", .{ b, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                const gn1b = try std.fmt.allocPrint(alloc, "down_blocks.{d}.resnets.{d}.norm{s}.bias", .{ b, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                uw_mut.down_gn_w[b][rn][cv] = try ws.get(gn1);
-                uw_mut.down_gn_b[b][rn][cv] = try ws.get(gn1b);
+            const prefix = try std.fmt.allocPrint(alloc, "down_blocks.{d}.resnets.{d}", .{ b, rn });
+            uw_mut.down_resnets[b][rn] = try loadResnetWeights(ws, alloc, prefix);
+        }
+        if (b < 3) {
+            for (0..2) |an| {
+                const aprefix = try std.fmt.allocPrint(alloc, "down_blocks.{d}.attentions.{d}", .{ b, an });
+                uw_mut.down_attn[b][an] = try loadAttnWeights(ws, alloc, aprefix);
             }
-        }
-        // downsample conv for blocks 1..3 (block 0 has none)
-        if (b > 0) {
-            uw_mut.downsample_w[b] = try ws.get(try std.fmt.allocPrint(alloc, "down_blocks.{d}.downsample.conv.weight", .{b}));
-            uw_mut.downsample_b[b] = try ws.get(try std.fmt.allocPrint(alloc, "down_blocks.{d}.downsample.conv.bias", .{b}));
-        } else {
-            uw_mut.downsample_w[b] = &[_]f32{};
-            uw_mut.downsample_b[b] = &[_]f32{};
-        }
-        // attention for blocks 1..3
-        if (b >= 1) {
-            const prefix = try std.fmt.allocPrint(alloc, "down_blocks.{d}.attentions.0.transformer_blocks.0", .{b});
-            uw_mut.attn_to_q[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_q.weight", .{prefix}));
-            uw_mut.attn_to_k[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_k.weight", .{prefix}));
-            uw_mut.attn_to_v[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_v.weight", .{prefix}));
-            uw_mut.attn_to_out[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_out.0.weight", .{prefix}));
-            uw_mut.attn_to_qb[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_q.bias", .{prefix}));
-            uw_mut.attn_to_kb[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_k.bias", .{prefix}));
-            uw_mut.attn_to_vb[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_v.bias", .{prefix}));
-            uw_mut.attn_to_ob[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_out.0.bias", .{prefix}));
-            uw_mut.attn_norm_w[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm.weight", .{prefix}));
-            uw_mut.attn_norm_b[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm.bias", .{prefix}));
-            // cross-attention (attn2)
-            uw_mut.xattn_to_q[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_q.weight", .{prefix}));
-            uw_mut.xattn_to_k[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_k.weight", .{prefix}));
-            uw_mut.xattn_to_v[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_v.weight", .{prefix}));
-            uw_mut.xattn_to_out[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_out.0.weight", .{prefix}));
-            uw_mut.xattn_to_qb[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_q.bias", .{prefix}));
-            uw_mut.xattn_to_kb[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_k.bias", .{prefix}));
-            uw_mut.xattn_to_vb[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_v.bias", .{prefix}));
-            uw_mut.xattn_to_ob[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_out.0.bias", .{prefix}));
-            uw_mut.xattn_norm_w[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.weight", .{prefix}));
-            uw_mut.xattn_norm_b[b] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.bias", .{prefix}));
-        } else {
-            uw_mut.attn_to_q[b] = &[_]f32{};
-            uw_mut.attn_to_k[b] = &[_]f32{};
-            uw_mut.attn_to_v[b] = &[_]f32{};
-            uw_mut.attn_to_out[b] = &[_]f32{};
-            uw_mut.attn_to_qb[b] = &[_]f32{};
-            uw_mut.attn_to_kb[b] = &[_]f32{};
-            uw_mut.attn_to_vb[b] = &[_]f32{};
-            uw_mut.attn_to_ob[b] = &[_]f32{};
-            uw_mut.attn_norm_w[b] = &[_]f32{};
-            uw_mut.attn_norm_b[b] = &[_]f32{};
-            uw_mut.xattn_to_q[b] = &[_]f32{};
-            uw_mut.xattn_to_k[b] = &[_]f32{};
-            uw_mut.xattn_to_v[b] = &[_]f32{};
-            uw_mut.xattn_to_out[b] = &[_]f32{};
-            uw_mut.xattn_to_qb[b] = &[_]f32{};
-            uw_mut.xattn_to_kb[b] = &[_]f32{};
-            uw_mut.xattn_to_vb[b] = &[_]f32{};
-            uw_mut.xattn_to_ob[b] = &[_]f32{};
-            uw_mut.xattn_norm_w[b] = &[_]f32{};
-            uw_mut.xattn_norm_b[b] = &[_]f32{};
+            // downsampler: down_blocks.{b}.downsamplers.0.conv
+            uw_mut.downsample_w[b] = try ws.get(try std.fmt.allocPrint(alloc, "down_blocks.{d}.downsamplers.0.conv.weight", .{b}));
+            uw_mut.downsample_b[b] = try ws.get(try std.fmt.allocPrint(alloc, "down_blocks.{d}.downsamplers.0.conv.bias", .{b}));
         }
     }
 
-    // mid block resnets: resnets.{0,1}.conv{1,2}
+    // mid block: resnets.{0,1}, attentions.0
     for (0..2) |rn| {
-        for (0..2) |cv| {
-            const cvstr = if (cv == 0) @as([]const u8, "1") else "2";
-            uw_mut.mid_res_w[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "mid_block.resnets.{d}.conv{s}.weight", .{ rn, cvstr }));
-            uw_mut.mid_res_b[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "mid_block.resnets.{d}.conv{s}.bias", .{ rn, cvstr }));
-        }
+        const prefix = try std.fmt.allocPrint(alloc, "mid_block.resnets.{d}", .{rn});
+        uw_mut.mid_resnets[rn] = try loadResnetWeights(ws, alloc, prefix);
     }
-    for (0..2) |gn| {
-        for (0..2) |cv| {
-            uw_mut.mid_gn_w[gn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "mid_block.resnets.{d}.norm{s}.weight", .{ gn, if (cv == 0) @as([]const u8, "1") else "2" }));
-            uw_mut.mid_gn_b[gn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "mid_block.resnets.{d}.norm{s}.bias", .{ gn, if (cv == 0) @as([]const u8, "1") else "2" }));
-        }
-    }
+    uw_mut.mid_attn = try loadAttnWeights(ws, alloc, "mid_block.attentions.0");
 
-    // up blocks: 3 blocks x 3 resnets x 2 convs
-    for (0..3) |ub| {
+    // up blocks: 4 blocks x 3 resnets; attention on blocks 1..3 (after every resnet);
+    // upsampler on blocks 0..2
+    for (0..4) |ub| {
         for (0..3) |rn| {
-            for (0..2) |cv| {
-                const wname = try std.fmt.allocPrint(alloc, "up_blocks.{d}.resnets.{d}.conv{s}.weight", .{ ub, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                const bname = try std.fmt.allocPrint(alloc, "up_blocks.{d}.resnets.{d}.conv{s}.bias", .{ ub, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                uw_mut.up_res_w[ub][rn][cv] = try ws.get(wname);
-                uw_mut.up_res_b[ub][rn][cv] = try ws.get(bname);
-                const gn1 = try std.fmt.allocPrint(alloc, "up_blocks.{d}.resnets.{d}.norm{s}.weight", .{ ub, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                const gn1b = try std.fmt.allocPrint(alloc, "up_blocks.{d}.resnets.{d}.norm{s}.bias", .{ ub, rn, if (cv == 0) @as([]const u8, "1") else "2" });
-                uw_mut.up_gn_w[ub][rn][cv] = try ws.get(gn1);
-                uw_mut.up_gn_b[ub][rn][cv] = try ws.get(gn1b);
+            const prefix = try std.fmt.allocPrint(alloc, "up_blocks.{d}.resnets.{d}", .{ ub, rn });
+            uw_mut.up_resnets[ub][rn] = try loadResnetWeights(ws, alloc, prefix);
+        }
+        if (ub >= 1) {
+            for (0..3) |an| {
+                const aprefix = try std.fmt.allocPrint(alloc, "up_blocks.{d}.attentions.{d}", .{ ub, an });
+                uw_mut.up_attn[ub - 1][an] = try loadAttnWeights(ws, alloc, aprefix);
             }
         }
-        if (ub < 2) {
-            const prefix = try std.fmt.allocPrint(alloc, "up_blocks.{d}.attentions.0.transformer_blocks.0", .{ub});
-            uw_mut.up_attn_to_q[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_q.weight", .{prefix}));
-            uw_mut.up_attn_to_k[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_k.weight", .{prefix}));
-            uw_mut.up_attn_to_v[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_v.weight", .{prefix}));
-            uw_mut.up_attn_to_out[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_out.0.weight", .{prefix}));
-            uw_mut.up_attn_to_qb[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_q.bias", .{prefix}));
-            uw_mut.up_attn_to_kb[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_k.bias", .{prefix}));
-            uw_mut.up_attn_to_vb[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_v.bias", .{prefix}));
-            uw_mut.up_attn_to_ob[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn1.to_out.0.bias", .{prefix}));
-            uw_mut.up_attn_norm_w[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm.weight", .{prefix}));
-            uw_mut.up_attn_norm_b[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm.bias", .{prefix}));
-            // cross-attention (attn2)
-            uw_mut.up_xattn_to_q[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_q.weight", .{prefix}));
-            uw_mut.up_xattn_to_k[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_k.weight", .{prefix}));
-            uw_mut.up_xattn_to_v[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_v.weight", .{prefix}));
-            uw_mut.up_xattn_to_out[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_out.0.weight", .{prefix}));
-            uw_mut.up_xattn_to_qb[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_q.bias", .{prefix}));
-            uw_mut.up_xattn_to_kb[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_k.bias", .{prefix}));
-            uw_mut.up_xattn_to_vb[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_v.bias", .{prefix}));
-            uw_mut.up_xattn_to_ob[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.attn2.to_out.0.bias", .{prefix}));
-            uw_mut.up_xattn_norm_w[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.weight", .{prefix}));
-            uw_mut.up_xattn_norm_b[ub] = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.bias", .{prefix}));
-        } else {
-            uw_mut.up_attn_to_q[ub] = &[_]f32{};
-            uw_mut.up_attn_to_k[ub] = &[_]f32{};
-            uw_mut.up_attn_to_v[ub] = &[_]f32{};
-            uw_mut.up_attn_to_out[ub] = &[_]f32{};
-            uw_mut.up_attn_to_qb[ub] = &[_]f32{};
-            uw_mut.up_attn_to_kb[ub] = &[_]f32{};
-            uw_mut.up_attn_to_vb[ub] = &[_]f32{};
-            uw_mut.up_attn_to_ob[ub] = &[_]f32{};
-            uw_mut.up_attn_norm_w[ub] = &[_]f32{};
-            uw_mut.up_attn_norm_b[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_q[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_k[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_v[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_out[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_qb[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_kb[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_vb[ub] = &[_]f32{};
-            uw_mut.up_xattn_to_ob[ub] = &[_]f32{};
-            uw_mut.up_xattn_norm_w[ub] = &[_]f32{};
-            uw_mut.up_xattn_norm_b[ub] = &[_]f32{};
+        if (ub < 3) {
+            uw_mut.upsample_w[ub] = try ws.get(try std.fmt.allocPrint(alloc, "up_blocks.{d}.upsamplers.0.conv.weight", .{ub}));
+            uw_mut.upsample_b[ub] = try ws.get(try std.fmt.allocPrint(alloc, "up_blocks.{d}.upsamplers.0.conv.bias", .{ub}));
         }
     }
 
@@ -507,8 +393,10 @@ fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, to
         const k_b = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.k_proj.bias", .{prefix}));
         const v_w = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.v_proj.weight", .{prefix}));
         const v_b = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.v_proj.bias", .{prefix}));
-        const proj_w = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.dense.weight", .{prefix}));
-        const proj_b = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.dense.bias", .{prefix}));
+        const proj_w = try ws.getOptional(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.out_proj.weight", .{prefix})) orelse
+            try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.dense.weight", .{prefix}));
+        const proj_b = try ws.getOptional(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.out_proj.bias", .{prefix})) orelse
+            try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.self_attn.dense.bias", .{prefix}));
         const ln2_w = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.layer_norm2.weight", .{prefix}));
         const ln2_b = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.layer_norm2.bias", .{prefix}));
         // CLIP MLP: diffusers/transformers use fc1/fc2; some exports use dense_h_to_4h
