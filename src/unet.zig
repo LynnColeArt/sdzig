@@ -694,8 +694,10 @@ test "synthetic unet forward produces finite output" {
     defer scratch.deinit();
     const a = scratch.allocator();
 
-    const h = 4;
-    const w = 4;
+    // 16x16 latent exercises the full resolution ladder:
+    // down 16->8->4->2, mid @2, up concat @2/@4/@8, upsample to 16.
+    const h = 16;
+    const w = 16;
     const text_seq = 6;
     const text_dim = 768;
 
@@ -779,10 +781,10 @@ test "synthetic unet forward produces finite output" {
         .up_xattn_to_ob = .{&[_]f32{}} ** 3,
         .up_xattn_norm_w = .{&[_]f32{}} ** 3,
         .up_xattn_norm_b = .{&[_]f32{}} ** 3,
-        .conv_out_w = try fill.f(&rng, 4 * 1280 * 9),
+        .conv_out_w = try fill.f(&rng, 4 * 640 * 9),
         .conv_out_b = try fill.f(&rng, 4),
-        .conv_norm_w = try fill.f(&rng, 1280),
-        .conv_norm_b = try fill.f(&rng, 1280),
+        .conv_norm_w = try fill.f(&rng, 640),
+        .conv_norm_b = try fill.f(&rng, 640),
         .time_linear1_w = try fill.f(&rng, 1280 * 256),
         .time_linear1_b = try fill.f(&rng, 1280),
         .time_linear2_w = try fill.f(&rng, 1280 * 1280),
@@ -861,7 +863,7 @@ test "synthetic unet forward produces finite output" {
 
     // up blocks: 3 blocks x 3 resnets; channels 1280/1280/640 after concat
     const up_out_channels = [3]usize{ 1280, 1280, 640 };
-    const up_in_channels = [3]usize{ 2560, 2560, 1280 }; // concat skip doubles
+    const up_in_channels = [3]usize{ 2560, 2560, 1920 }; // concat with down skips
     for (0..3) |ub| {
         for (0..3) |rn| {
             for (0..2) |cv| {
