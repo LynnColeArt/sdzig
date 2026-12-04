@@ -9,15 +9,18 @@
 //!           = (sqrt(alpha_prev/alpha_t)) * x_t
 //!             + (sqrt(1-alpha_prev) - sqrt(alpha_prev)*sqrt(1-alpha_t)/sqrt(alpha_t)) * eps
 //!
-//! Scaled-linear betas (SD1.5): beta_t = linspace(0.0001, 0.02, 1000) ** 0.5? 
-//! No — SD1.5 uses scaled_linear: beta = sqrt(linspace(0.0001, 0.02, 1000))? 
-//! Actually diffusers SD1.5: betas = torch.linspace(0.0001, 0.02, 1000) ** 1.0? 
-//! The canonical: betas = linspace(0.0001, 0.02, num_train_timesteps); alphas = 1 - betas; 
-//! alphas_cumprod = cumprod(alphas). We follow that.
+//! Scaled-linear betas (SD1.5), verified against the real SD1.5
+//! scheduler_config.json (beta_start=0.00085, beta_end=0.012,
+//! beta_schedule="scaled_linear"):
+//!   betas = linspace(sqrt(beta_start), sqrt(beta_end), T) ** 2
+//! (diffusers computes the sqrt-then-square form, not a plain linspace —
+//!  see schedulers/scheduling_ddim.py).
 
 const std = @import("std");
 
 pub const num_train_timesteps: usize = 1000;
+pub const beta_start: f32 = 0.00085;
+pub const beta_end: f32 = 0.012;
 
 pub const Schedule = struct {
     betas: [num_train_timesteps]f32,
@@ -26,9 +29,12 @@ pub const Schedule = struct {
     pub fn initScaledLinear() Schedule {
         var s: Schedule = undefined;
         var ac: f32 = 1.0;
+        const sqrt_start = @sqrt(beta_start);
+        const sqrt_end = @sqrt(beta_end);
         for (0..num_train_timesteps) |t| {
             const frac = @as(f32, @floatFromInt(t)) / @as(f32, @floatFromInt(num_train_timesteps - 1));
-            s.betas[t] = 0.0001 + frac * (0.02 - 0.0001);
+            const lin = sqrt_start + frac * (sqrt_end - sqrt_start);
+            s.betas[t] = lin * lin;
             ac *= 1.0 - s.betas[t];
             s.alphas_cumprod[t] = ac;
         }
@@ -114,7 +120,23 @@ test "schedule monotonic and bounded" {
         try std.testing.expect(s.alphas_cumprod[t] < s.alphas_cumprod[t - 1]);
     }
     try std.testing.expect(s.alphas_cumprod[0] > 0.999);
-    try std.testing.expect(s.alphas_cumprod[999] < 0.001);
+    // With beta_end=0.012 (real SD1.5), alphas_cumprod[999] ~ 0.00466 (not < 0.001).
+    try std.testing.expect(s.alphas_cumprod[999] < 0.01);
+}
+
+test "scaled_linear betas match diffusers golden values" {
+    // diffusers scaled_linear: betas = linspace(sqrt(0.00085), sqrt(0.012), 1000)**2
+    const sqrt_start = @sqrt(0.00085);
+    const sqrt_end = @sqrt(0.012);
+    const s = Schedule.initScaledLinear();
+    // t=0 -> beta_start
+    try std.testing.expectApproxEqAbs(0.00085, s.betas[0], 1e-6);
+    // t=999 -> beta_end
+    try std.testing.expectApproxEqAbs(0.012, s.betas[999], 1e-6);
+    // t=499 -> frac = 499/999; lin = sqrt_start + frac*(sqrt_end - sqrt_start); beta = lin^2
+    const frac = @as(f32, @floatFromInt(499)) / @as(f32, @floatFromInt(num_train_timesteps - 1));
+    const lin = sqrt_start + frac * (sqrt_end - sqrt_start);
+    try std.testing.expectApproxEqAbs(lin * lin, s.betas[499], 1e-6);
 }
 
 test "ddim step with zero eps keeps x scaled" {

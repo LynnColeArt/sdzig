@@ -71,6 +71,7 @@ pub const Context = struct {
 
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
+        if (opts.steps == 0) return error.InvalidSteps;
         var scratch = unet_mod.Scratch.init(self.allocator);
         defer scratch.deinit();
         const alloc = scratch.allocator();
