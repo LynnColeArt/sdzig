@@ -31,10 +31,18 @@ inference path.
 - **VAE:** encoder downsamples 512×512×3 RGB → 64×64×4 latents (÷8),
   decoder upsamples back. ~34M params (frozen during diffusion).
 - **UNet:** input 64×64×4 + timestep embedding; down blocks at
-  64/32/16/8 spatial with channel counts 224/448/896 (base 320 ×2);
-  mid block with self-attention at 8×8; cross-attention to text
-  embeddings everywhere; residual connections; final conv out to 4ch.
-  ~860M params.
+  64/32/16/8 spatial with channel counts **320/640/1280/1280**
+  (`block_out_channels`, verified against the real SD1.5 UNet config);
+  `down_blocks.0..2` are `CrossAttnDownBlock2D` (2 resnets + 2 attention
+  modules + 1 downsampler each), `down_blocks.3` is `DownBlock2D` (2 resnets,
+  no attention/downsampler); mid block at 8×8 with self+cross attention;
+  up path `up_blocks.0` (UpBlock2D, no attention) then
+  `up_blocks.1..3` (CrossAttnUpBlock2D, 3 resnets + 3 attention modules);
+  cross-attention to text embeddings (768-dim) in every attention module;
+  final `conv_norm_out` (GroupNorm) + conv out to 4ch. ~860M params.
+  Each attention module is a `Transformer2DModel`: GroupNorm → 1×1 `proj_in` →
+  BasicTransformerBlock (LN→self-attn, LN→cross-attn, LN→GEGLU FF) → 1×1
+  `proj_out` → residual. See AUDIT.md for the verified key inventory.
 - **Text encoder:** CLIP ViT-L/14 text tower, 77 tokens × 768 dims.
   ~125M params. We ship it as an optional second checkpoint loader;
   the v1 end-to-end demo can run with cached/preset embeddings for
@@ -105,11 +113,32 @@ var img = try ctx.text2img(prompt, .{
 1. `zig build test` — all unit tests green (golden math, shapes, finiteness).
 2. End-to-end smoke: with any valid SD1.5 safetensors set, the binary
    produces a 512×512 PPM without NaNs in reasonable time on this machine.
-3. Review pass: this repo's own audit section below gets filled in by the
-   reviewer agent before "done".
+3. Review pass: **done** — see AUDIT.md (verified against the real SD1.5
+   diffusers-format safetensors headers, not just the diffusers Python source).
 
 ## Known limitations (tracked, not hidden)
 
+**Read AUDIT.md first.** It is the authoritative record of every divergence
+between this runtime and the real diffusers-format SD1.5 weights, verified by
+reading the actual checkpoint safetensors headers. Summary of the current state:
+
+- **The forward passes are not yet faithful to diffusers.** The loaders and
+  forward code diverge from the real SD1.5 architecture in ways that would make
+  real-weights output wrong. The loaders fail loudly (TensorNotFound) on real
+  weights rather than silently producing garbage, but a correct port is a
+  substantial rewrite of `unet.zig`/`vae.zig`/`pipeline.zig`, not a tweak. The
+  full list (C1–C11 critical, M1–M6 major) and a recommended fix order are in
+  AUDIT.md.
+- **No classifier-free guidance.** `guidance_scale` is accepted but v1 runs a
+  single unconditional pass (`guidance_scale=1.0`). Real SD1.5 prompting relies
+  on CFG (~7.5); output will be far less prompt-faithful until CFG lands.
+- **Single-head UNet attention.** The UNet uses full-channel single-head
+  attention as an approximation; real SD1.5 uses 8 heads (head_dim 40/80/160
+  per block). The text encoder correctly uses 12 heads of 64.
+- **VAE mid-block self-attention omitted** (documented in `vae.zig`); real VAE
+  encoder/decoder mid blocks contain it.
+- **VAE quant convs skipped** (`quant_conv`/`post_quant_conv`, near-identity
+  1×1 convs) — deliberate v1 choice.
 - CPU-only; expect minutes per 512×512 image on a laptop core set.
 - No batch>1, no img2img, no inpainting yet.
 - safetensors reader covers F32/F16/I64/U8 dtypes; BF16 falls back to

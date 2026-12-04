@@ -1,0 +1,343 @@
+# SD1.5 Runtime Audit — sdzig
+
+**Date:** 2026-12-04
+**Scope:** Full architectural + numerical audit of the pure-Zig SD1.5 runtime
+against the **real diffusers-format SD1.5 weights** (`stable-diffusion-v1-5/
+stable-diffusion-v1-5` on Hugging Face), verified by reading the safetensors
+headers directly (HTTP range requests, no full download) and cross-checked
+against the installed `diffusers` 0.38.0 source.
+
+**Method:** For each component I fetched the authoritative weight-key inventory
+from the actual SD1.5 checkpoint headers (`.ref/unet_header.json`,
+`.ref/vae_header.json`, `.ref/text_encoder_header.json`), then diffed it against
+what `src/pipeline.zig` loads and what `src/unet.zig` / `src/vae.zig` compute.
+
+**Verdict:** The runtime is a **structurally plausible but numerically divergent**
+re-implementation. The conv/group-norm/softmax/sampler primitives are correct,
+but the UNet and VAE forward passes diverge from diffusers in ways that would
+make real-weights output wrong (not just approximate). Several weight names in
+the loaders do not exist in the real checkpoint, so loading real SD1.5 weights
+would **fail loudly** (TensorNotFound) rather than silently produce garbage —
+which is the good news. The bad news is that a correct port is a substantial
+rewrite of the forward passes, not a tweak.
+
+Severity legend: **CRITICAL** = output is wrong / loader fails on real weights;
+**MAJOR** = meaningful numerical divergence; **MINOR** = approximation or
+style, acceptable for v1 if documented.
+
+---
+
+## 0. Ground-truth SD1.5 structure (from real weight headers)
+
+### UNet (`unet/diffusion_pytorch_model.safetensors`, 686 keys)
+
+```
+conv_in            4 -> 320           (3x3)
+conv_norm_out      320                (GroupNorm, NOT "group_norm")
+conv_out           320 -> 4           (3x3)
+time_embedding     linear_1 320->1280, linear_2 1280->1280   (NO time_proj weight)
+
+down_blocks.0  CrossAttnDownBlock2D  320ch: resnets{0,1}, attentions{0,1}, downsamplers{0}
+down_blocks.1  CrossAttnDownBlock2D  640ch: resnets{0,1}, attentions{0,1}, downsamplers{0}
+down_blocks.2  CrossAttnDownBlock2D 1280ch: resnets{0,1}, attentions{0,1}, downsamplers{0}
+down_blocks.3  DownBlock2D          1280ch: resnets{0,1}, NO attention, NO downsampler
+
+mid_block  UNetMidBlock2DCrossAttn?  1280ch: resnets{0,1}, attentions{0}
+           (attentions.0 = Transformer2DModel with attn1 self + attn2 cross + ff)
+
+up_blocks.0  UpBlock2D             1280ch: resnets{0,1,2}, NO attention, upsamplers{0}
+up_blocks.1  CrossAttnUpBlock2D    1280ch: resnets{0,1,2}, attentions{0,1,2}, upsamplers{0}
+up_blocks.2  CrossAttnUpBlock2D     640ch: resnets{0,1,2}, attentions{0,1,2}, upsamplers{0}
+up_blocks.3  CrossAttnUpBlock2D     320ch: resnets{0,1,2}, attentions{0,1,2}, NO upsampler
+```
+
+Each `attentions.N` is a **Transformer2DModel** with 26 keys:
+`norm` (GroupNorm), `proj_in` (1x1 conv), `proj_out` (1x1 conv), and one
+`transformer_blocks.0` containing `norm1/norm2/norm3` (LayerNorm), `attn1`
+(self), `attn2` (cross, K/V from 768-dim text), and `ff` (GEGLU).
+
+Key facts that contradict earlier assumptions:
+- **`down_blocks.0` HAS attention AND a downsampler.** Attention is in blocks
+  0,1,2 (the CrossAttnDownBlock2D ones), not 1,2,3. `down_blocks.3` (the plain
+  DownBlock2D) has neither.
+- **Each down block has TWO attention modules** (`attentions.0`, `attentions.1`)
+  — one after each resnet — not one shared attention.
+- **`up_blocks.0` has NO attention** (it's UpBlock2D), but `up_blocks.1,2,3`
+  each have THREE attention modules (one after each of the 3 resnets).
+- **Every attention module has a GEGLU FF net** (`ff.net.0.proj` + `ff.net.2`)
+  and a third norm (`norm3`). Our code has none of these.
+- **`conv_norm_out`** is the real name; there is no `group_norm` key.
+- **There is no `time_proj` weight** — `time_proj` is a weightless `Timesteps`
+  module. Our loader tries to read `time_proj.weight` and would fail.
+- **`time_emb_proj`** (Linear 1280→block_channels) exists on **every resnet**
+  (`down_blocks.*.resnets.*.time_emb_proj`, `mid_block.resnets.*`,
+  `up_blocks.*.resnets.*`). Our code uses a raw broadcast of the 1280-dim temb
+  instead.
+- **`conv_shortcut`** (1x1 conv) exists on every resnet where in≠out channels
+  (`down_blocks.1/2.resnets.0`, `up_blocks.2/3.resnets.0`, and the VAE
+  equivalents). Our code silently drops the residual when in≠out.
+
+### VAE (`vae/diffusion_pytorch_model.safetensors`, 248 keys)
+
+```
+encoder.conv_in        3 -> 128
+encoder.down_blocks.0  128ch: resnets{0,1}, downsamplers{0}
+encoder.down_blocks.1  256ch: resnets{0,1}, downsamplers{0}
+encoder.down_blocks.2  512ch: resnets{0,1}, downsamplers{0}
+encoder.down_blocks.3  512ch: resnets{0,1}, NO downsampler
+encoder.mid_block      512ch: resnets{0,1}, attentions{0} (group_norm+q/k/v/proj_attn)
+encoder.conv_norm_out  512   (GroupNorm)
+encoder.conv_out       512 -> 8
+quant_conv             8 -> 8  (1x1)   [present in weights; v1 can skip]
+post_quant_conv        4 -> 4  (1x1)   [present in weights; v1 can skip]
+
+decoder.conv_in        4 -> 512
+decoder.up_blocks.0    512ch: resnets{0,1,2}, upsamplers{0}
+decoder.up_blocks.1    512ch: resnets{0,1,2}, upsamplers{0}
+decoder.up_blocks.2    256ch: resnets{0,1,2}, upsamplers{0}
+decoder.up_blocks.3    128ch: resnets{0,1,2}, NO upsampler
+decoder.mid_block      512ch: resnets{0,1}, attentions{0}
+decoder.conv_norm_out  128
+decoder.conv_out       128 -> 3
+```
+
+Key facts:
+- **Decoder up-block output channels are `[512, 512, 256, 128]`** (reversed
+  encoder channels), NOT `[512, 256, 256, 128]` as our code assumes. The
+  channel *change* happens inside resnet 0 of blocks 2 and 3 via `conv_shortcut`.
+- **Decoder upsamplers exist on blocks 0,1,2** (`upsamplers.0.conv`, 3x3,
+  `use_conv=True`) — nearest + conv, not nearest-only.
+- **Encoder downsamplers exist on blocks 0,1,2** with `downsample_padding=0`
+  (asymmetric `F.pad((0,1,0,1))` then stride-2 conv), not symmetric padding=1.
+- **VAE mid blocks have self-attention** (`attentions.0` with group_norm +
+  query/key/value/proj_attn) on BOTH encoder and decoder. Our code omits it.
+- **`conv_norm_out`** again (not `group_norm`/`norm_out`).
+- **`quant_conv` / `post_quant_conv`** exist (1x1). v1 legitimately skips these
+  (they're near-identity), but should be documented.
+
+### Text encoder (`text_encoder/model.safetensors`, 197 keys)
+
+```
+text_model.embeddings.token_embedding     49408 -> 768
+text_model.embeddings.position_embedding  77 -> 768
+text_model.encoder.layers.{0..11}         12 layers, 768-dim, 12 heads
+text_model.final_layer_norm               768
+```
+
+Naming is `q_proj/k_proj/v_proj/out_proj` and `mlp.fc1/fc2` — **not** `dense`
+or `dense_h_to_4h`. Our loader's primary path uses `q_proj/k_proj/v_proj`
+(correct) but the attention **output** projection is loaded as `dense` /
+`dense_h_to_4h` fallbacks, while the real key is `out_proj`. The MLP fallback
+chain (`fc1` primary, `dense_h_to_4h` fallback) is correct for the primary path.
+
+---
+
+## 1. CRITICAL findings
+
+### C1. UNet down-block attention is on the wrong blocks (and count is wrong)
+`src/pipeline.zig:255` loads attention for `b >= 1` (blocks 1,2,3) and
+`src/unet.zig:414` applies it for `block >= 1`. Ground truth: attention lives in
+blocks **0,1,2** (CrossAttnDownBlock2D), and `down_blocks.3` (DownBlock2D) has
+**none**. Loading block 3's attention would throw TensorNotFound on real weights;
+block 0's real attention is never loaded. Additionally each block has **two**
+attention modules (`attentions.0`, `attentions.1`), one per resnet; our code
+loads only `attentions.0` and applies a single self+cross pair after resnet 1.
+
+### C2. UNet down-block downsampler indexing is off by one
+`src/pipeline.zig:247` loads `down_blocks.{b}.downsample.conv` for `b > 0`
+(blocks 1,2,3). Ground truth: downsamplers are on blocks **0,1,2** (`b < 3`),
+and the real name is `down_blocks.{b}.downsamplers.0.conv` (plural
+`downsamplers`, indexed `.0`), not `downsample.conv`. Block 3 has no
+downsampler. The forward (`src/unet.zig:432`) applies `block < 3` but reads
+`downsample_w[block + 1]`, compounding the index error.
+
+### C3. Attention modules are Transformer2DModel — we're missing norm/proj_in/proj_out/FF
+Real attention = `GroupNorm(norm)` → `Conv2d 1x1 (proj_in)` →
+`BasicTransformerBlock` → `Conv2d 1x1 (proj_out)` → `+residual`. The block is
+`LayerNorm(norm1)→attn1(self)→+res`, `LayerNorm(norm2)→attn2(cross)→+res`,
+`LayerNorm(norm3)→GEGLU-ff→+res`. Our `selfAttnForward`/`crossAttnForward`
+(`src/unet.zig:193,241`) use a single LayerNorm and skip `proj_in`/`proj_out`
+entirely, and there is **no FF/GEGLU/norm3 anywhere**. We load `norm` from
+`...transformer_blocks.0.norm` but the real key is `...attentions.0.norm`
+(on the Transformer2DModel itself). Every attention module in the network is
+therefore structurally incomplete.
+
+### C4. ResNet block ordering is inverted (conv before norm)
+Diffusers `ResnetBlock2D.forward` (verified in
+`models/resnet.py:319`, `pre_norm=True`): `norm1 → silu → [down/up] → conv1 →
++temb_proj → norm2 → silu → conv2 → +residual`. Our `resnetForward`
+(`src/unet.zig:136`) and VAE `resnetBlock` (`src/vae.zig:33`) do
+`conv1 → norm1+silu → ... → conv2 → norm2+silu → +res` — the norm/conv order is
+swapped. This is a fundamental divergence in every residual block in the model.
+
+### C5. Per-resnet `time_emb_proj` is missing; temb conditioning is at the wrong norm
+Ground truth: every resnet has `time_emb_proj` (Linear 1280→out_channels), and
+the time embedding is added **after conv1, before norm2** (`hidden + temb →
+norm2`). Our code adds a raw slice of the 1280-dim temb (`time_emb[0..c]`)
+**after norm1, before conv2**, with no projection. Both the projection and the
+insertion point are wrong. The loaders never read `time_emb_proj` at all.
+
+### C6. `conv_shortcut` is dropped whenever in≠out channels
+Diffusers adds a 1x1 `conv_shortcut` on the residual whenever in≠out channels
+(present on `down_blocks.1/2.resnets.0`, `up_blocks.2/3.resnets.0`, and the VAE
+channel-change resnets). Our `resnetForward`/`resnetBlock` only add the
+residual `if (in_c == out_c)` and otherwise discard it (`src/unet.zig:168`,
+`src/vae.zig:57`). The shortcut weights exist in the checkpoint and are never
+loaded. This corrupts every channel-transitioning residual block.
+
+### C7. `time_proj` weight does not exist — loader will fail
+`src/pipeline.zig:228` reads `time_proj.weight`/`bias`. SD1.5 uses
+`time_embedding_type="positional"` → `Timesteps`, which has **no parameters**.
+The real header has no `time_proj` key. Loading real weights throws
+TensorNotFound. Our `timestepEmbedding` also applies a fake elementwise affine
+(`out = lin2 + proj_b + lin2*proj_w`, `src/unet.zig:363`) that has no basis in
+the model.
+
+### C8. Conv-norm output name is wrong
+Real key is `conv_norm_out` (`src/pipeline.zig:220` tries `conv_norm` then
+`group_norm`, neither of which exists). Loading real weights fails here too.
+
+### C9. VAE decoder up-block channels are wrong
+Our `up_channels = [512, 256, 256, 128]` (`src/vae.zig:250`). Real decoder
+up-block output channels are `[512, 512, 256, 128]`; the 512→256 and 256→128
+transitions happen inside resnet 0 of blocks 2 and 3 via `conv_shortcut`. Our
+assumption mis-shapes every decoder resnet after block 1.
+
+### C10. VAE/UNet upsamplers are nearest-only; real ones are nearest + 3x3 conv
+Diffusers `Upsample2D(use_conv=True)` = nearest 2x then `Conv2d 3x3`. Real
+weights contain `up_blocks.{0,1,2}.upsamplers.0.conv` (UNet) and
+`decoder.up_blocks.{0,1,2}.upsamplers.0.conv` (VAE). Our code uses
+`bilinearUp2x`/`upsampleNearest` and never loads these convs. (This also
+overturns the earlier reviewer claim that stock SD1.5 up blocks have no
+upsample conv — they do.)
+
+### C11. Text-encoder attention output projection uses the wrong key
+`src/pipeline.zig` loads the attention output as `self_attn.dense` with a
+`dense_h_to_4h`-style fallback chain, but the real key is
+`self_attn.out_proj`. (q/k/v are correctly `q_proj/k_proj/v_proj`; the MLP
+`fc1/fc2` primary path is correct.) Loading real weights fails on `dense`.
+
+---
+
+## 2. MAJOR findings
+
+### M1. UNet up-path attention placement and skip wiring
+Ground truth `CrossAttnUpBlock2D.forward`: for each (resnet, attn) pair — pop
+the next skip, `concat(cur, skip)`, resnet, attn — then upsampler at the **end**
+of the block. `up_blocks.0` (UpBlock2D) has **no** attention; `up_blocks.1,2,3`
+each have **three** attention modules. Our up path (`src/unet.zig:490`) applies
+attention only after resnet 2 of up blocks 0..1, uses one attention module per
+block, and upsamples after every block including the last. Skip consumption
+order and per-resnet concat also need re-checking against the pop-from-tuple
+semantics.
+
+### M2. Mid-block structure
+Ground truth mid block is `UNetMidBlock2DCrossAttn`-style with `attentions.0`
+as a Transformer2DModel doing self+cross+FF between/around the two resnets. Our
+mid block (`src/unet.zig:445`) does `resnet0 → selfAttn → crossAttn → resnet1`
+with single-head approximations and no FF. The attention-module structure
+(norm/proj_in/proj_out/FF) is missing here too (see C3).
+
+### M3. VAE encoder downsample padding
+Real encoder uses `downsample_padding=0` → asymmetric `F.pad((0,1,0,1))` then
+stride-2 conv (k=3, pad=0). Our `src/vae.zig:161` uses symmetric `padding=1`.
+Different boundary behavior → different latent values at the edges.
+
+### M4. VAE mid-block self-attention omitted
+Real VAE encoder/decoder mid blocks contain `attentions.0` (group_norm +
+query/key/value/proj_attn) self-attention between the two resnets. Our code
+runs the two resnets back-to-back. Documented as a v1 omission in the vae.zig
+header, but it is a real numerical divergence, not a no-op.
+
+### M5. Single-head attention approximation
+SD1.5 UNet attention uses `attention_head_dim=8` → e.g. 320/8=40, 640/8=80,
+1280/8=160 per-head dims across 8 heads (heads = out_channels // head_dim...
+actually `num_attention_heads = num_attention_heads or attention_head_dim` = 8).
+Our `selfAttnForward`/`crossAttnForward` do full-channel single-head attention
+(`src/unet.zig:191`). The text encoder correctly does 12 heads of 64. The UNet
+attention is a meaningful approximation.
+
+### M6. No classifier-free guidance
+`guidance_scale` is accepted but v1 runs a single unconditional pass
+(`Text2ImgOptions.guidance_scale=1.0`). Real SD1.5 prompting relies on CFG
+(typically 7.5). Output will be markedly less prompt-faithful. This is a
+deliberate v1 scope cut but must stay prominent.
+
+---
+
+## 3. MINOR / documented approximations
+
+- **Quant convs skipped.** `quant_conv` (8→8) and `post_quant_conv` (4→4) exist
+  in the VAE weights but are near-identity 1x1 convs; skipping them is a
+  reasonable v1 choice. Document, don't hide.
+- **Scaling factor 0.18215** (VAE latent scaling) — verify against
+  `vae.config.scaling_factor` (SD1.5 uses 0.18215). Currently hardcoded; correct
+  value but should be sourced/documented.
+- **Tokenizer pretokenization.** CLIP BPE needs the standard regex
+  pretokenizer (`'s|'t|'re|'ve|...`) before byte-level BPE; our whitespace
+  splitter is an approximation (tracked in tokenizer.zig).
+- **f32 throughout, CPU-only, no batch>1, no img2img/inpainting** — deliberate
+  v1 scope, already in ARCHITECTURE.md.
+
+---
+
+## 4. What IS correct (verified)
+
+- Conv2d math, zero-padding, stride handling (`src/conv.zig`, golden downsample
+  test).
+- `groupNormInPlace` indexing and GroupNorm semantics (eps 1e-6 for GN in
+  attention/resnet paths matches diffusers `resnet_eps`/`norm_eps` usage).
+- Softmax row, GELU, SiLU (`src/math.zig`).
+- DDIM step formula and linspace betas 0.0001→0.02 (`src/sampler.zig`).
+- Sinusoidal timestep embedding **frequency formula and cos/sin order** match
+  `get_timestep_embedding` with `flip_sin_to_cos=true`, `freq_shift=0`
+  (`src/unet.zig:344`) — the formula is right; only the surrounding
+  `time_proj`/MLP wiring is wrong (C5/C7).
+- CLIP text encoder: 12 layers, 12 heads of 64, `q_proj/k_proj/v_proj`,
+  `fc1/fc2` MLP, `final_layer_norm`, LayerNorm eps 1e-5 — structure correct
+  apart from the `out_proj` naming (C11).
+- safetensors reader bounds-checking and dtype handling.
+- UNet channel progression 320/640/1280/1280 and spatial 64/32/16/8.
+
+---
+
+## 5. Recommended fix order
+
+The loaders fail loudly on real weights (good), so the fastest path to a
+*runnable* real-weights port is to fix the naming/indexing first, then the
+forward-pass structure:
+
+1. **Loader naming/indexing** (C1, C2, C7, C8, C11): correct block indices for
+   attention/downsamplers, `downsamplers.0.conv` plural name, drop `time_proj`,
+   `conv_norm_out`, text-encoder `out_proj`. Add a loader test against a
+   synthetic safetensors file using the real key names.
+2. **ResNet ordering + temb + shortcut** (C4, C5, C6): `norm1→silu→conv1→
+   +time_emb_proj→norm2→silu→conv2→+shortcut-residual`. Load `time_emb_proj`
+   and `conv_shortcut`.
+3. **Attention as Transformer2DModel** (C3, M2, M5): GroupNorm → proj_in →
+   (LN→self-attn, LN→cross-attn, LN→GEGLU-FF) → proj_out → residual, with
+   multi-head (head_dim per block) and the FF net.
+4. **Up-path structure** (M1): per-resnet concat+resnet+attn, upsampler at block
+   end, correct skip pop order, `up_blocks.0` without attention.
+5. **VAE fixes** (C9, C10, M3, M4): decoder channels `[512,512,256,128]`,
+   conv upsamplers, encoder pad-0 asymmetric downsample, mid-block attention.
+6. **Guardrails**: `steps==0` guard in `pipeline.zig`, beta golden test,
+   tokenizer pretokenizer.
+
+Each step should land green (`zig build test`) and be committed separately.
+
+---
+
+## 6. Evidence artifacts
+
+- `.ref/unet_header.json` — real SD1.5 UNet safetensors header (686 keys).
+- `.ref/vae_header.json` — real SD1.5 VAE header (248 keys).
+- `.ref/text_encoder_header.json` — real SD1.5 text encoder header (197 keys).
+- Local `diffusers` 0.38.0 at
+  `/home/lynn/projects/quickie-video/.venv/lib/python3.12/site-packages/diffusers`
+  (ground-truth Python source for `resnet.py`, `unet_2d_blocks.py`,
+  `transformer_2d.py`, `upsampling.py`, `downsampling.py`, `vae.py`,
+  `activations.py`, `embeddings.py`).
+
+These headers were obtained via HTTP range requests on the first ~84 KB of each
+safetensors file (the JSON header), so no multi-GB download was needed.

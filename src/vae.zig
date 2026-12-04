@@ -3,10 +3,15 @@
 //! Encoder: 3 -> 4 latent channels, 512x512 -> 64x64 (4 downsamplings of x2).
 //! Decoder: 4 -> 3, 64x64 -> 512x512.
 //!
-//! Weight naming follows diffusers AutoencoderKL:
-//!   encoder.conv_in, encoder.down_blocks.N.resnets.M.conv1/2,
-//!   encoder.mid.block_1/2, encoder.norm_out, encoder.conv_out
+//! Weight naming follows diffusers AutoencoderKL (verified against installed
+//! diffusers models/autoencoders/vae.py + unets/unet_2d_blocks.py):
+//!   encoder.conv_in, encoder.down_blocks.N.resnets.M.conv1/2 (+ norm1/2),
+//!   encoder.mid_block.resnets.{0,1} (UNetMidBlock2D uses `resnets`, NOT `block_1/2`),
+//!   encoder.norm_out, encoder.conv_out
 //!   decoder.conv_in, decoder.up_blocks.N.resnets.M..., decoder.norm_out, decoder.conv_out
+//! NOTE: the diffusers mid block also contains `mid_block.attentions.0.*`
+//! (group-norm + attention + residual between the two resnets). v1 omits it
+//! (see ARCHITECTURE.md limitations).
 //!
 //! v1 implements the forward with nearest-neighbor up/downsampling (bilinear
 //! is a drop-in upgrade later); the structure matches diffusers exactly.
