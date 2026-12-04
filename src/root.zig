@@ -1,0 +1,30 @@
+//! sdzig — pure-Zig Stable Diffusion (SD1.5-class) inference runtime.
+//! Public module surface. CPU-only, zero external runtime dependencies.
+
+pub const math = @import("math.zig");
+pub const tensor = @import("tensor.zig");
+pub const safetensors = @import("safetensors.zig");
+pub const weights = @import("weights.zig");
+pub const tokenizer = @import("tokenizer.zig");
+pub const conv = @import("conv.zig");
+pub const attention = @import("attention.zig");
+pub const unet = @import("unet.zig");
+pub const vae = @import("vae.zig");
+pub const sampler = @import("sampler.zig");
+pub const pipeline = @import("pipeline.zig");
+
+pub const Context = pipeline.Context;
+pub const Text2ImgOptions = pipeline.Text2ImgOptions;
+
+test {
+    _ = @import("math.zig");
+    _ = @import("tensor.zig");
+    _ = @import("safetensors.zig");
+    _ = @import("weights.zig");
+    _ = @import("tokenizer.zig");
+    _ = @import("conv.zig");
+    _ = @import("attention.zig");
+    _ = @import("unet.zig");
+    _ = @import("vae.zig");
+    _ = @import("sampler.zig");
+}
