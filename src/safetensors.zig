@@ -82,14 +82,13 @@ pub const Reader = struct {
         const header_len = std.mem.readInt(u64, &len_buf, .little);
         if (header_len > file_len - 8) return error.BadHeader;
 
-        const header_json = try allocator.alloc(u8, header_len);
-        errdefer allocator.free(header_json);
-        const hn = try file.readPositionalAll(io, header_json, 8);
-        if (hn != header_len) return error.BadHeader;
-
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
+
+        const header_json = try a.alloc(u8, header_len);
+        const hn = try file.readPositionalAll(io, header_json, 8);
+        if (hn != header_len) return error.BadHeader;
 
         const parsed = try json.parseFromSlice(json.Value, a, header_json, .{
             .ignore_unknown_fields = true,
@@ -288,6 +287,57 @@ pub fn f16ToF32(bits: u16) f32 {
     return @bitCast(v);
 }
 
+// ---------- writer (test support) ----------
+
+/// A tensor to write: name, shape, and f32 data (row-major, C order).
+pub const WriteTensor = struct {
+    name: []const u8,
+    shape: []const u64,
+    data: []const f32,
+};
+
+/// Write a minimal safetensors file (F32 dtype) to `path`. Used by tests to
+/// build synthetic checkpoints with exact diffusers key names. The layout is:
+///   [u64 header_len][header JSON][tensor data, concatenated in write order]
+pub fn writeF32(allocator: std.mem.Allocator, io: std.Io, path: []const u8, tensors: []const WriteTensor) !void {
+    // Build header JSON and compute data offsets.
+    var header = std.array_list.Managed(u8).init(allocator);
+    defer header.deinit();
+    try header.appendSlice("{");
+
+    var data = std.array_list.Managed(u8).init(allocator);
+    defer data.deinit();
+
+    var offset: u64 = 0;
+    for (tensors, 0..) |t, i| {
+        if (i != 0) try header.appendSlice(",");
+        try header.print("\"{s}\":{{\"dtype\":\"F32\",\"shape\":[", .{t.name});
+        for (t.shape, 0..) |d, j| {
+            if (j != 0) try header.appendSlice(",");
+            try header.print("{d}", .{d});
+        }
+        try header.print("],\"data_offsets\":[{d},{d}]}}", .{ offset, offset + @as(u64, @intCast(t.data.len)) * 4 });
+        // Append raw f32 data (little-endian, matches safetensors F32).
+        const bytes = std.mem.sliceAsBytes(t.data);
+        try data.appendSlice(bytes);
+        offset += @as(u64, @intCast(t.data.len)) * 4;
+    }
+    try header.appendSlice("}");
+
+    const header_len: u64 = header.items.len;
+    const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
+        std.debug.print("safetensors: cannot create {s}: {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
+    defer file.close(io);
+
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, header_len, .little);
+    try file.writePositionalAll(io, &len_buf, 0);
+    try file.writePositionalAll(io, header.items, 8);
+    try file.writePositionalAll(io, data.items, 8 + header_len);
+}
+
 // ---------- tests ----------
 
 test "parseDtype" {
@@ -309,4 +359,26 @@ test "f16 conversion golden" {
 test "elemCount" {
     try std.testing.expectEqual(@as(usize, 24), elemCount(&.{ 2, 3, 4 }));
     try std.testing.expectEqual(@as(usize, 1), elemCount(&.{}));
+}
+
+test "writeF32 round-trips through Reader" {
+    const path = "/tmp/sdzig_test_st.safetensors";
+    const tensors = [_]WriteTensor{
+        .{ .name = "a.conv1.weight", .shape = &.{ 2, 3 }, .data = &.{ 1, 2, 3, 4, 5, 6 } },
+        .{ .name = "b.bias", .shape = &.{2}, .data = &.{ 7, 8 } },
+    };
+    try writeF32(std.testing.allocator, std.testing.io, path, &tensors);
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
+
+    var reader = try Reader.open(std.testing.allocator, std.testing.io, path);
+    defer reader.deinit();
+
+    const meta_a = reader.get("a.conv1.weight") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(DType.f32, meta_a.dtype);
+    const data_a = try reader.f32Slice(meta_a);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6 }, data_a);
+
+    const meta_b = reader.get("b.bias") orelse return error.TestUnexpectedResult;
+    const data_b = try reader.f32Slice(meta_b);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 8 }, data_b);
 }
