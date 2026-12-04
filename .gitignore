@@ -3,3 +3,12 @@ zig-out/
 *.o
 *.pdb
 .ref/weights/
+.ref/sd15_unet/
+.ref/oracle_out/
+.ref/*.pt
+.ref/*.bin
+.ref/gn_*.bin
+.ref/ref060/__pycache__/
+.ref/*.sh
+.ref/test_out.txt
+.ref/*_header.json
