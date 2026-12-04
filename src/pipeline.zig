@@ -72,6 +72,7 @@ pub const Context = struct {
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
         if (opts.steps == 0) return error.InvalidSteps;
+        const t_start = std.Io.Timestamp.now(self.io, .real);
         var scratch = unet_mod.Scratch.init(self.allocator);
         defer scratch.deinit();
         const alloc = scratch.allocator();
@@ -83,6 +84,8 @@ pub const Context = struct {
 
         // 1. text embeddings
         const text_emb = try self.embedPrompt(&scratch, prompt);
+        std.debug.print("[timing] text encoder: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+        const t1 = std.Io.Timestamp.now(self.io, .real);
 
         // 2. initial noise (SD1.5 VAE latents are scaled by ~0.18215 in
         // diffusers; the UNet operates on scaled latents)
@@ -94,6 +97,8 @@ pub const Context = struct {
 
         // 3. load UNet weights
         const uw = try loadUnetWeights(self, alloc);
+        std.debug.print("[timing] unet weights: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+        const t2 = std.Io.Timestamp.now(self.io, .real);
 
         // 4. DDIM loop
         const step_dt = @as(f32, @floatFromInt(sampler_mod.num_train_timesteps)) / @as(f32, @floatFromInt(opts.steps));
@@ -108,10 +113,14 @@ pub const Context = struct {
                 .text_emb = text_emb,
                 .text_seq = tokenizer_mod.Tokenizer.context_length,
             };
+            const ts = std.Io.Timestamp.now(self.io, .real);
             try unet_mod.forward(&scratch, uw, input, out_buf);
+            std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
             sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, x);
             t_f -= step_dt;
         }
+        std.debug.print("[timing] ddimer total: {d}ms\n", .{t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+        const t3 = std.Io.Timestamp.now(self.io, .real);
 
         // 5. VAE decode (undo latent scaling first)
         const vw = try loadVaeWeights(self, alloc);
@@ -119,6 +128,8 @@ pub const Context = struct {
         for (x, 0..) |v, idx| x_unscaled[idx] = v / scaling_factor;
         const rgb = try alloc.alloc(f32, 3 * lw.width * lw.height);
         try vae_mod.decode(&scratch, vw, x_unscaled, latent_h, latent_w, rgb);
+        std.debug.print("[timing] vae decode: {d}ms\n", .{t3.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+        std.debug.print("[timing] TOTAL: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
 
         // 6. scale to u8 (SD VAE output is roughly [-1, 1])
         const out = try self.allocator.alloc(u8, lw.width * lw.height * 3);

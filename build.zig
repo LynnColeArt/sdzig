@@ -2,7 +2,13 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // Default to ReleaseFast: the conv/attention kernels are compute-bound and
+    // Debug mode is ~20-50x slower. Override with -Doptimize=Debug if needed.
+    const optimize = b.option(
+        std.builtin.OptimizeMode,
+        "optimize",
+        "Prioritize performance, safety, or binary size",
+    ) orelse .ReleaseFast;
 
     const sd_module = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

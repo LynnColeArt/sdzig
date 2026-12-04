@@ -1,8 +1,9 @@
 //! Conv2d kernels for the UNet/VAE. Runtime-sized buffers, NCHW layout.
 //!
 //! Design note: v1 uses direct convolution with explicit loops. Shapes vary
-//! with resolution so they stay runtime-sized; the inner loops are
-//! allocation-free and the compiler auto-vectorizes the accumulation.
+//! with resolution so they stay runtime-sized. The inner accumulation loop is
+//! allocation-free and auto-vectorizes: padding is applied once up-front (zero
+//! border) so the hot loop has no per-tap boundary branches.
 
 const std = @import("std");
 
@@ -14,13 +15,181 @@ pub const ConvParams = struct {
     padding: usize = 0,
 };
 
+/// Number of worker threads for parallel conv (runtime query).
+pub fn threadCount() usize {
+    return std.Thread.getCpuCount() catch 1;
+}
+
+/// Argument bundle for a parallel conv worker. Each worker computes a contiguous
+/// range of output channels [oc_start, oc_end).
+const WorkerArgs = struct {
+    p: ConvParams,
+    in: []const f32,
+    in_h: usize,
+    in_w: usize,
+    weight: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+    out_h: usize,
+    out_w: usize,
+    padded: ?[]f32, // pre-padded input (when padding > 0)
+    ph: usize,
+    pw: usize,
+    oc_start: usize,
+    oc_end: usize,
+};
+
+fn workerFn(args: *WorkerArgs) void {
+    const p = args.p;
+    const padded = args.padded;
+    for (args.oc_start..args.oc_end) |oc| {
+        const w_base = oc * p.in_c * p.k * p.k;
+        const b = if (args.bias) |bi| bi[oc] else 0;
+        const out_base = oc * args.out_h * args.out_w;
+        for (0..args.out_h) |oy| {
+            for (0..args.out_w) |ox| {
+                var acc: f32 = b;
+                if (padded) |pad| {
+                    const iy0 = oy * p.stride;
+                    const ix0 = ox * p.stride;
+                    for (0..p.in_c) |ic| {
+                        const in_base = ic * args.ph * args.pw;
+                        for (0..p.k) |ky| {
+                            const row: []const f32 = pad[in_base + (iy0 + ky) * args.pw + ix0 ..][0..p.k];
+                            const wrow: []const f32 = args.weight[w_base + (ic * p.k + ky) * p.k ..][0..p.k];
+                            for (row, wrow) |rv, wv| acc += rv * wv;
+                        }
+                    }
+                } else {
+                    for (0..p.in_c) |ic| {
+                        const in_base = ic * args.in_h * args.in_w;
+                        for (0..p.k) |ky| {
+                            const iy = oy * p.stride + ky;
+                            if (iy >= args.in_h) continue;
+                            for (0..p.k) |kx| {
+                                const ix = ox * p.stride + kx;
+                                if (ix >= args.in_w) continue;
+                                acc += args.in[in_base + iy * args.in_w + ix] * args.weight[w_base + (ic * p.k + ky) * p.k + kx];
+                            }
+                        }
+                    }
+                }
+                args.out[out_base + oy * args.out_w + ox] = acc;
+            }
+        }
+    }
+}
+
 /// Direct 2D convolution, NCHW, batch 1. Runtime-parameterized so channel
 /// counts and kernel sizes can vary per call site (UNet blocks differ).
 /// in:  [in_c, in_h, in_w]
 /// weight: [out_c, in_c, k, k]
 /// bias: [out_c] or null
 /// out: [out_c, out_h, out_w]
+///
+/// Parallelizes over output channels when out_c is large enough to benefit and
+/// more than one thread is available. Falls back to a single-threaded path for
+/// small convs (e.g. 1x1 pointwise, tiny channel counts) where spawn overhead
+/// would dominate.
 pub fn conv2d(
+    p: ConvParams,
+    in: []const f32,
+    in_h: usize,
+    in_w: usize,
+    weight: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+) void {
+    const out_h = (in_h + 2 * p.padding - p.k) / p.stride + 1;
+    const out_w = (in_w + 2 * p.padding - p.k) / p.stride + 1;
+
+    // Decide threading: only worth it when there are many output channels and
+    // enough total work. Heuristic: out_c >= 64 and out_h*out_w >= 256.
+    const work = p.out_c * out_h * out_w;
+    const nthreads_avail = threadCount();
+    const use_threads = nthreads_avail > 1 and p.out_c >= 64 and work >= 4096;
+
+    if (!use_threads) {
+        conv2dSerial(p, in, in_h, in_w, weight, bias, out);
+        return;
+    }
+
+    // Pre-pad the input once (shared read-only across workers).
+    var padded_buf: ?[]f32 = null;
+    var ph: usize = in_h;
+    var pw: usize = in_w;
+    if (p.padding > 0) {
+        ph = in_h + 2 * p.padding;
+        pw = in_w + 2 * p.padding;
+        const pad_len = p.in_c * ph * pw;
+        const pad = std.heap.page_allocator.alloc(f32, pad_len) catch {
+            conv2dSerial(p, in, in_h, in_w, weight, bias, out);
+            return;
+        };
+        @memset(pad, 0);
+        for (0..p.in_c) |ic| {
+            for (0..in_h) |y| {
+                const src = in[ic * in_h * in_w + y * in_w ..][0..in_w];
+                const dst = pad[ic * ph * pw + (y + p.padding) * pw + p.padding ..][0..in_w];
+                @memcpy(dst, src);
+            }
+        }
+        padded_buf = pad;
+    }
+
+    const nthreads = @min(nthreads_avail, p.out_c);
+    const chunk = (p.out_c + nthreads - 1) / nthreads;
+    var threads: [64]std.Thread = undefined;
+    var arg_blocks: [64]WorkerArgs = undefined;
+    var nspawned: usize = 0;
+    var spawned_ok = true;
+
+    var oc: usize = 0;
+    while (oc < p.out_c and nspawned < 64) {
+        const oc_end = @min(oc + chunk, p.out_c);
+        arg_blocks[nspawned] = .{
+            .p = p,
+            .in = in,
+            .in_h = in_h,
+            .in_w = in_w,
+            .weight = weight,
+            .bias = bias,
+            .out = out,
+            .out_h = out_h,
+            .out_w = out_w,
+            .padded = padded_buf,
+            .ph = ph,
+            .pw = pw,
+            .oc_start = oc,
+            .oc_end = oc_end,
+        };
+        if (std.Thread.spawn(.{}, workerFn, .{&arg_blocks[nspawned]})) |t| {
+            threads[nspawned] = t;
+            nspawned += 1;
+        } else |_| {
+            spawned_ok = false;
+            break;
+        }
+        oc = oc_end;
+    }
+
+    if (!spawned_ok or nspawned == 0) {
+        // Thread spawn failed: run everything on this thread.
+        if (nspawned > 0) {
+            for (threads[0..nspawned]) |t| t.join();
+        }
+        if (padded_buf) |pad| std.heap.page_allocator.free(pad);
+        conv2dSerial(p, in, in_h, in_w, weight, bias, out);
+        return;
+    }
+
+    // Join all spawned threads (each computed a distinct output-channel range).
+    for (threads[0..nspawned]) |t| t.join();
+    if (padded_buf) |pad| std.heap.page_allocator.free(pad);
+}
+
+/// Single-threaded conv2d (also the fallback path).
+fn conv2dSerial(
     p: ConvParams,
     in: []const f32,
     in_h: usize,
@@ -34,6 +203,103 @@ pub fn conv2d(
     const kh = p.k;
     const kw = p.k;
 
+    if (p.padding == 0 and p.stride == 1) {
+        conv2dNoPad(p, in, in_h, in_w, weight, bias, out);
+        return;
+    }
+
+    // Zero-pad the input once into a contiguous [in_c, in_h+2p, in_w+2p] buffer
+    // so the inner loop is branch-free.
+    const ph = in_h + 2 * p.padding;
+    const pw = in_w + 2 * p.padding;
+    const pad_len = p.in_c * ph * pw;
+    const padded = std.heap.page_allocator.alloc(f32, pad_len) catch {
+        // Fallback: boundary-checked path (only on OOM).
+        conv2dChecked(p, in, in_h, in_w, weight, bias, out);
+        return;
+    };
+    defer std.heap.page_allocator.free(padded);
+    @memset(padded, 0);
+    for (0..p.in_c) |ic| {
+        for (0..in_h) |y| {
+            const src = in[ic * in_h * in_w + y * in_w ..][0..in_w];
+            const dst = padded[ic * ph * pw + (y + p.padding) * pw + p.padding ..][0..in_w];
+            @memcpy(dst, src);
+        }
+    }
+
+    for (0..p.out_c) |oc| {
+        const w_base = oc * p.in_c * kh * kw;
+        const b = if (bias) |bi| bi[oc] else 0;
+        const out_base = oc * out_h * out_w;
+        for (0..out_h) |oy| {
+            const iy0 = oy * p.stride;
+            for (0..out_w) |ox| {
+                const ix0 = ox * p.stride;
+                var acc: f32 = b;
+                for (0..p.in_c) |ic| {
+                    const in_base = ic * ph * pw;
+                    for (0..kh) |ky| {
+                        const row: []const f32 = padded[in_base + (iy0 + ky) * pw + ix0 ..][0..kw];
+                        const wrow: []const f32 = weight[w_base + (ic * kh + ky) * kw ..][0..kw];
+                        for (row, wrow) |rv, wv| acc += rv * wv;
+                    }
+                }
+                out[out_base + oy * out_w + ox] = acc;
+            }
+        }
+    }
+}
+
+/// Fast path: no padding, stride 1. Input rows are already contiguous.
+fn conv2dNoPad(
+    p: ConvParams,
+    in: []const f32,
+    in_h: usize,
+    in_w: usize,
+    weight: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+) void {
+    const out_h = in_h - p.k + 1;
+    const out_w = in_w - p.k + 1;
+    const kh = p.k;
+    const kw = p.k;
+    for (0..p.out_c) |oc| {
+        const w_base = oc * p.in_c * kh * kw;
+        const b = if (bias) |bi| bi[oc] else 0;
+        const out_base = oc * out_h * out_w;
+        for (0..out_h) |oy| {
+            for (0..out_w) |ox| {
+                var acc: f32 = b;
+                for (0..p.in_c) |ic| {
+                    const in_base = ic * in_h * in_w;
+                    for (0..kh) |ky| {
+                        const row: []const f32 = in[in_base + (oy + ky) * in_w + ox ..][0..kw];
+                        const wrow: []const f32 = weight[w_base + (ic * kh + ky) * kw ..][0..kw];
+                        for (row, wrow) |rv, wv| acc += rv * wv;
+                    }
+                }
+                out[out_base + oy * out_w + ox] = acc;
+            }
+        }
+    }
+}
+
+/// Boundary-checked fallback (used only if padding allocation fails).
+fn conv2dChecked(
+    p: ConvParams,
+    in: []const f32,
+    in_h: usize,
+    in_w: usize,
+    weight: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+) void {
+    const out_h = (in_h + 2 * p.padding - p.k) / p.stride + 1;
+    const out_w = (in_w + 2 * p.padding - p.k) / p.stride + 1;
+    const kh = p.k;
+    const kw = p.k;
     for (0..p.out_c) |oc| {
         const w_base = oc * p.in_c * kh * kw;
         const b = if (bias) |bi| bi[oc] else 0;

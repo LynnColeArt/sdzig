@@ -25,3 +25,7 @@ zig-out/
 .ref/sd15_vae_renamed.safetensors
 .ref/CACHEDIR.TAG
 .ref/b2u.zig.txt
+.ref/dbgproj/
+.ref/e2e_*.ppm
+.ref/e2e_*.png
+.ref/e2e_*.log

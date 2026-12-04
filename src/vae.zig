@@ -390,6 +390,7 @@ pub fn decode(scratch: *Scratch, weights: *const VaeWeights, latent: []const f32
 }
 
 pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const f32, h: usize, w: usize, out: []f32, cap: ?*Capture) !void {
+    const t0 = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real);
     // post_quant_conv 4->4 1x1
     const pq = try scratch.allocator().alloc(f32, 4 * h * w);
     {
@@ -403,11 +404,15 @@ pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const 
     const p_in = conv.ConvParams{ .in_c = 4, .out_c = 512, .k = 3, .padding = 1 };
     conv.conv2d(p_in, pq, h, w, weights.dec_conv_in_w, weights.dec_conv_in_b, cur);
     if (cap) |c| try c.record("dec_conv_in", cur);
+    std.debug.print("[vae] conv_in: {d}ms\n", .{t0.durationTo(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real)).toMilliseconds()});
+    const t1 = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real);
 
     // mid: resnet0 -> attention -> resnet1 @ 512 x h
     const m = try scratch.allocator().alloc(f32, 512 * h * w);
     try midForward(scratch, cur, h, w, &weights.dec_mid_resnets[0], &weights.dec_mid_attn, &weights.dec_mid_resnets[1], m, cap, "dec_mid");
     cur = m;
+    std.debug.print("[vae] mid: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real)).toMilliseconds()});
+    const t2 = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real);
     var ch = h;
     var cw = w;
 
@@ -434,6 +439,7 @@ pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const 
             ch = nh;
             cw = nw;
         }
+        std.debug.print("[vae] up block {d} (ch={d}): {d}ms\n", .{ ub, ch, t2.durationTo(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real)).toMilliseconds() });
     }
 
     // conv_norm_out -> silu -> conv_out 128->3
