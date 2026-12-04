@@ -519,11 +519,24 @@ byte-identical to the HF tokenizer.
   merges, lowest-rank pairwise merging, vocab lookup, pad with end_token 49407.
 - **`[\p{N}]` is a single digit**, not `[\p{N}]+`: each digit is its own
   pre-token ("hello123" → hello, 1, 2, 3). Matches HF behavior.
-- 36/36 unit tests pass (parser, merges, contraction handling, padding).
+- **Lowercasing**: HF CLIPTokenizer applies a `Lowercase()` normalizer before
+  BPE (`do_lower_case: true` in tokenizer_config.json); Zig lowercases ASCII
+  before pre-tokenizing.
+- 39/39 unit tests pass (parser, merges, contraction handling, digit
+  splitting, lowercasing, padding).
 
-**Unverified:** prompts with digits or unusual contractions were not compared
-against HF (the validation prompt has neither). The pre-tokenizer handles both
-per the regex spec, but a digit-heavy prompt sweep vs HF remains TODO.
+**Digit / contraction / unicode sweep (2026-12-04):** the original validation
+prompt ("a photo of an astronaut riding a horse on mars") contains no digits,
+contractions, or non-ASCII, so a 6-prompt sweep was run against HF covering
+digits (`42`, `1999`, `3.14%`), ordinals (`1st, 2nd, 3rd, 4th`), contractions
+(`I'm`, `don't`, `believin'`), unicode (`café naïve résumé —`), punctuation
+(`(v2.0)`), and versions. This found **two real bugs** in the Zig tokenizer,
+both now fixed:
+1. **No lowercasing** — `I` stayed uppercase (token 296) instead of `i` (328).
+2. **Digits grouped into runs** — `42` was one word (`42</w>`) instead of
+   `4</w>` + `2</w>`.
+
+After the fixes, all 6 sweep prompts are **0 / 77 mismatches** against HF.
 
 ---
 
@@ -618,10 +631,19 @@ oracle's `attn2` output (max diff 0.000000) on identical inputs, and the
 per-module cache fix above now makes prompt dependence appear end-to-end.
 
 ### Unverified / remaining
-- **768×768 end-to-end** not yet run (latency projected from 256×256 scaling;
-  attention is O(n²) so 768 will be substantially slower than 256).
-- VAE decode is now the dominant cost at 256×256 (112 s of 182 s); its
-  convs are 512/256-channel at high resolution and would benefit most from
-  the blocked-GEMM kernel work.
+- **768×768 end-to-end: run 2026-12-04, 1 step, 12 threads — TOTAL 1571 s
+  (26 min).** Breakdown: text encoder 4.2 s, unet weights 3.8 s, **unet step
+  347 s**, **vae decode 1215 s** (dominant). The VAE decode's up-block convs
+  at high resolution / high channel count are the bottleneck: up block 3
+  (768 ch @ 768²) alone took 1018 s. The output image is valid (768×768,
+  correct dimensions) but low-contrast (std ≈ 14), consistent with CFG=1.0.
+  **The blocked-GEMM conv kernel is now the critical path** — at 4.4 GFLOP/s
+  the VAE decode is ~26 min at 768², far too slow for interactive use.
+- VAE decode is the dominant cost at both 256×256 (112 s of 182 s) and
+  768×768 (1215 s of 1571 s); its convs are 512/768-channel at high
+  resolution and would benefit most from the blocked-GEMM kernel work.
 - Text encoder (4.3 s) and weight load (3.8 s) are now non-trivial fractions
   of short runs; both are single-threaded and could be parallelized.
+- **CFG (guidance_scale > 1.0) is not implemented** (v1 is single-pass);
+  this is what makes SD1.5 follow prompts strongly. Adding CFG doubles UNet
+  cost per step but is essential for prompt fidelity.
