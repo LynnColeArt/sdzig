@@ -193,7 +193,15 @@ fn loadAttnWeights(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix:
 }
 
 fn loadUnetWeights(ctx: *Context, alloc: std.mem.Allocator) !*const unet_mod.Weights {
-    const ws = &ctx.ws;
+    return loadUnetWeightsPublic(&ctx.ws, alloc);
+}
+
+/// Public loader used by the validation harness (and potentially embedders).
+pub fn loadUnetWeightsPublic(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*const unet_mod.Weights {
+    return loadUnetWeightsImpl(ws, alloc);
+}
+
+fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*const unet_mod.Weights {
     var uw_mut = try alloc.create(unet_mod.Weights);
     uw_mut.* = .{
         .conv_in_w = try ws.get("conv_in.weight"),

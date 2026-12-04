@@ -102,7 +102,7 @@ pub const Weights = struct {
     conv_out_b: []const f32,
     conv_norm_w: []const f32, // conv_norm_out (GroupNorm)
     conv_norm_b: []const f32,
-    // time embedding: linear_1 (256->1280), linear_2 (1280->1280). No time_proj.
+    // time embedding: linear_1 (320->1280), linear_2 (1280->1280). No time_proj.
     time_linear1_w: []const f32,
     time_linear1_b: []const f32,
     time_linear2_w: []const f32,
@@ -425,15 +425,19 @@ fn concatChannels(a: []const f32, b: []const f32, ca: usize, cb: usize, h: usize
 /// Output is the raw 1280-dim embedding `temb` (silu is applied inside each
 /// resnet's time_emb_proj, per diffusers v0.6.0).
 fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []f32) !void {
-    const dim_in = 256;
+    // Timesteps(num_channels=320, flip_sin_to_cos=true, freq_shift=0):
+    //   half_dim = 160; freq_i = exp(-log(10000) * i / 160); emb = t * freq_i;
+    //   flip_sin_to_cos=true -> concat [cos(emb), sin(emb)].
+    const dim_in = 320;
     const dim_h = 1280;
     const sinusoidal = try scratch.allocator().alloc(f32, dim_in);
-    const half = dim_in / 2;
+    const half = dim_in / 2; // 160
     const max_period = 10000.0;
     for (0..half) |i| {
         const freq = @exp(-@log(max_period) * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(half)));
-        sinusoidal[i] = @cos(t * freq);
-        sinusoidal[half + i] = @sin(t * freq);
+        const arg = t * freq;
+        sinusoidal[i] = @cos(arg);
+        sinusoidal[half + i] = @sin(arg);
     }
     const hidden = try scratch.allocator().alloc(f32, dim_h);
     for (0..dim_h) |o| {
@@ -450,6 +454,34 @@ fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []
 
 /// Full UNet forward: latent [4, h, w] + timestep + text emb -> noise pred [4, h, w].
 pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out: []f32) !void {
+    try forwardWithCapture(scratch, weights, input, out, null);
+}
+
+/// Public capture-enabled forward (used by the validation harness).
+pub fn forwardWithCapturePublic(scratch: *Scratch, weights: *const Weights, input: UnetInput, out: []f32, cap: ?*Capture) !void {
+    return forwardWithCapture(scratch, weights, input, out, cap);
+}
+
+/// Optional capture sink: records a copy of named tensors for validation.
+pub const Capture = struct {
+    map: std.StringHashMap([]const f32),
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) Capture {
+        return .{ .map = std.StringHashMap([]const f32).init(allocator), .allocator = allocator };
+    }
+    pub fn deinit(self: *Capture) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |v| self.allocator.free(v.*);
+        self.map.deinit();
+    }
+    pub fn record(self: *Capture, name: []const u8, data: []const f32) !void {
+        const copy = try self.allocator.dupe(f32, data);
+        try self.map.put(try self.allocator.dupe(u8, name), copy);
+    }
+};
+
+fn forwardWithCapture(scratch: *Scratch, weights: *const Weights, input: UnetInput, out: []f32, cap: ?*Capture) !void {
     const latent_n = input.latent.len;
     const latent_h: usize = @intFromFloat(@sqrt(@as(f32, @floatFromInt(latent_n)) / 4.0));
     const latent_w: usize = latent_n / (4 * latent_h);
@@ -458,11 +490,13 @@ pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out
 
     const time_emb = try scratch.allocator().alloc(f32, 1280);
     try timestepEmbedding(scratch, weights, input.timestep, time_emb);
+    if (cap) |c| try c.record("time_emb", time_emb);
 
     // --- conv_in: 4 -> 320 ---
     var cur = try scratch.allocator().alloc(f32, 320 * h0 * w0);
     const p_in = conv.ConvParams{ .in_c = 4, .out_c = 320, .k = 3, .padding = 1 };
     conv.conv2d(p_in, input.latent, h0, w0, weights.conv_in_w, weights.conv_in_b, cur);
+    if (cap) |c| try c.record("conv_in", cur);
 
     // --- down blocks ---
     // Each down block b: resnet.0 takes the same-resolution input (cur_c) and
@@ -503,15 +537,21 @@ pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out
                 .shortcut_b = if (has_sc) weights.down_resnets[block][rn].shortcut_b else null,
             };
             try resnetForward(scratch, cur, in_c, c, cur_h, cur_w, time_emb, &rw, r_out);
+            if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.resnet.{d}", .{ block, rn }), r_out);
             cur = r_out;
             cur_c = c;
-            skips[skip_i] = r_out;
-            skip_i += 1;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, c * cur_h * cur_w);
                 try spatialTransformer(scratch, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], a_out);
+                if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.attn.{d}", .{ block, rn }), a_out);
                 cur = a_out;
+                // v0.6.0 stores hidden_states AFTER resnet+attention as the skip.
+                skips[skip_i] = a_out;
+            } else {
+                // DownBlock2D (block 3) has no attention; skip is the resnet output.
+                skips[skip_i] = r_out;
             }
+            skip_i += 1;
         }
         // downsampler (blocks 0..2): same channel, halve spatial; pushed as a skip
         if (block < 3) {
@@ -519,6 +559,7 @@ pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out
             const next_w = cur_w / 2;
             const ds_out = try scratch.allocator().alloc(f32, c * next_h * next_w);
             try downsample2x(scratch, cur, c, cur_h, cur_w, c, weights.downsample_w[block], weights.downsample_b[block], ds_out);
+            if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.downsample", .{block}), ds_out);
             cur = ds_out;
             skips[skip_i] = ds_out;
             skip_i += 1;
@@ -531,12 +572,15 @@ pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out
     const mid_c: usize = 1280;
     const m0 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
     try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, time_emb, &weights.mid_resnets[0], m0);
+    if (cap) |cp| try cp.record("mid.resnet.0", m0);
     cur = m0;
     const ma = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
     try spatialTransformer(scratch, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, ma);
+    if (cap) |cp| try cp.record("mid.attn", ma);
     cur = ma;
     const m1 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
     try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, time_emb, &weights.mid_resnets[1], m1);
+    if (cap) |cp| try cp.record("mid.resnet.1", m1);
     cur = m1;
 
     // --- up blocks ---
@@ -588,11 +632,13 @@ pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out
                 .shortcut_b = weights.up_resnets[ub][rn].shortcut_b,
             };
             try resnetForward(scratch, cur, concat_c, out_c, up_h, up_w, time_emb, &rw, r_out);
+            if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.resnet.{d}", .{ ub, rn }), r_out);
             cur = r_out;
             up_c = out_c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, out_c * up_h * up_w);
                 try spatialTransformer(scratch, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], a_out);
+                if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.attn.{d}", .{ ub, rn }), a_out);
                 cur = a_out;
             }
         }
@@ -609,6 +655,7 @@ pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out
     const gn_out = try scratch.allocator().alloc(f32, up_c * up_h * up_w);
     @memcpy(gn_out, cur);
     groupNormSilu(gn_out, up_c, 32, weights.conv_norm_w, weights.conv_norm_b, gn_eps);
+    if (cap) |cp| try cp.record("conv_norm_out", gn_out);
     const p_out = conv.ConvParams{ .in_c = up_c, .out_c = 4, .k = 3, .padding = 1 };
     conv.conv2d(p_out, gn_out, up_h, up_w, weights.conv_out_w, weights.conv_out_b, out);
 }
@@ -626,7 +673,7 @@ test "timestep embedding finite and shape" {
         .conv_out_b = try a.alloc(f32, 4),
         .conv_norm_w = try a.alloc(f32, 320),
         .conv_norm_b = try a.alloc(f32, 320),
-        .time_linear1_w = try a.alloc(f32, 1280 * 256),
+        .time_linear1_w = try a.alloc(f32, 1280 * 320),
         .time_linear1_b = try a.alloc(f32, 1280),
         .time_linear2_w = try a.alloc(f32, 1280 * 1280),
         .time_linear2_b = try a.alloc(f32, 1280),
@@ -718,7 +765,7 @@ test "full UNet forward on synthetic weights produces finite output" {
         .conv_out_b = try fillRandom(a, 4, 4),
         .conv_norm_w = try fillRandom(a, 320, 5),
         .conv_norm_b = try fillRandom(a, 320, 6),
-        .time_linear1_w = try fillRandom(a, 1280 * 256, 7),
+        .time_linear1_w = try fillRandom(a, 1280 * 320, 7),
         .time_linear1_b = try fillRandom(a, 1280, 8),
         .time_linear2_w = try fillRandom(a, 1280 * 1280, 9),
         .time_linear2_b = try fillRandom(a, 1280, 10),

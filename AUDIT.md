@@ -341,3 +341,44 @@ Each step should land green (`zig build test`) and be committed separately.
 
 These headers were obtained via HTTP range requests on the first ~84 KB of each
 safetensors file (the JSON header), so no multi-GB download was needed.
+---
+
+## 7. Numerical validation against torch oracle (2026-12-04)
+
+**Setup.** Real SD1.5 UNet fp16 weights (`.ref/weights/unet.fp16.safetensors`,
+686 F16 tensors) loaded via `from_pretrained` in diffusers 0.38. Deterministic
+inputs: `sample = randn(1,4,64,64)*0.1` (seed 42), `timestep = 500`,
+`encoder_hidden_states = randn(1,77,768)*0.1` (seed 42). The torch oracle and
+43 stage intermediates were dumped to `.ref/oracle_out/*.bin` (shape line +
+little-endian f32). `sdzig-validate` runs the Zig UNet on the same inputs and
+compares every captured intermediate plus the final output.
+
+**Bugs found and fixed during validation:**
+
+1. **Timestep embedding dim** — `time_embedding.linear_1` is `[1280, 320]`, so
+   the sinusoidal `Timesteps` channel count is **320** (`block_out_channels[0]`),
+   not 256. Fixed `timestepEmbedding` to `dim_in = 320`, `half = 160`.
+   (time_emb now matches oracle to 2e-6.)
+2. **Down-block skip semantics** — v0.6.0 `CrossAttnDownBlock2D.forward` stores
+   `hidden_states` **after resnet + attention** into `output_states`, not the
+   raw resnet output. The Zig code pushed the pre-attention resnet output as the
+   skip, so every up-block concat used the wrong tensor. Fixed to push the
+   post-attention output for blocks 0..2 (block 3 `DownBlock2D` has no attention,
+   so its skip is the resnet output).
+3. **safetensors `__metadata__`** — the reader errored `MissingField` on the
+   `__metadata__` header entry (no `dtype`). Now skips non-tensor entries.
+
+**Result (final UNet output, 16384 elements):**
+
+| metric         | value        |
+|----------------|--------------|
+| max abs diff   | **0.000196** |
+| mean abs diff  | **0.000032** |
+
+Every captured intermediate matches the oracle to ~1e-3 or better (f32 rounding
+from the fp16 weights). `conv_in` is bit-exact. The UNet forward is now a
+**faithful port** of diffusers v0.6.0 `UNet2DConditionModel`.
+
+**Still unverified:** VAE, text encoder, sampler end-to-end, and the full
+text2img pipeline against real weights. The UNet is validated; the remaining
+components still need the same treatment.

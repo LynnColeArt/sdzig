@@ -105,14 +105,17 @@ pub const Reader = struct {
             const val = entry.value_ptr.*;
             if (val != .object) continue;
             const vobj = val.object;
-            const dtype_val = vobj.get("dtype") orelse return error.MissingField;
+            // Skip non-tensor entries (e.g. "__metadata__": {"format": "pt"}).
+            // A real tensor entry always has dtype + shape + data_offsets.
+            if (vobj.get("dtype") == null or vobj.get("data_offsets") == null) continue;
+            const dtype_val = vobj.get("dtype").?;
             const dtype_str = switch (dtype_val) {
                 .string => |s| s,
                 else => return error.BadDtype,
             };
             const dtype = parseDtype(dtype_str);
             const shape_val = vobj.get("shape") orelse return error.MissingField;
-            const off_val = vobj.get("data_offsets") orelse return error.MissingField;
+            const off_val = vobj.get("data_offsets").?;
 
             var shape_buf = std.array_list.Managed(u64).init(a);
             switch (shape_val) {
