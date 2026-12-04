@@ -273,93 +273,113 @@ fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*c
     return uw_mut;
 }
 
+fn loadResnetWeightsVae(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix: []const u8) !vae_mod.ResnetW {
+    return .{
+        .conv1_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv1.weight", .{prefix})),
+        .conv1_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv1.bias", .{prefix})),
+        .gn1_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm1.weight", .{prefix})),
+        .gn1_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm1.bias", .{prefix})),
+        .conv2_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv2.weight", .{prefix})),
+        .conv2_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.conv2.bias", .{prefix})),
+        .gn2_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.weight", .{prefix})),
+        .gn2_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.norm2.bias", .{prefix})),
+        .shortcut_w = try ws.getOptional(try std.fmt.allocPrint(alloc, "{s}.conv_shortcut.weight", .{prefix})),
+        .shortcut_b = try ws.getOptional(try std.fmt.allocPrint(alloc, "{s}.conv_shortcut.bias", .{prefix})),
+    };
+}
+
+fn loadAttnWeightsVae(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix: []const u8) !vae_mod.AttnW {
+    return .{
+        .gn_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.group_norm.weight", .{prefix})),
+        .gn_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.group_norm.bias", .{prefix})),
+        .q_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.query.weight", .{prefix})),
+        .q_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.query.bias", .{prefix})),
+        .k_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.key.weight", .{prefix})),
+        .k_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.key.bias", .{prefix})),
+        .v_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.value.weight", .{prefix})),
+        .v_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.value.bias", .{prefix})),
+        .proj_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_attn.weight", .{prefix})),
+        .proj_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_attn.bias", .{prefix})),
+    };
+}
+
+pub fn loadVaeWeightsPublic(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*const vae_mod.VaeWeights {
+    return loadVaeWeightsImpl(ws, alloc);
+}
+
 fn loadVaeWeights(ctx: *Context, alloc: std.mem.Allocator) !*const vae_mod.VaeWeights {
-    const ws = &ctx.ws;
+    return loadVaeWeightsImpl(&ctx.ws, alloc);
+}
+
+fn loadVaeWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*const vae_mod.VaeWeights {
     var vw_mut = try alloc.create(vae_mod.VaeWeights);
     vw_mut.* = .{
         .enc_conv_in_w = try ws.get("encoder.conv_in.weight"),
         .enc_conv_in_b = try ws.get("encoder.conv_in.bias"),
-        .enc_down_w = undefined,
-        .enc_down_b = undefined,
-        .enc_gn_w = undefined,
-        .enc_gn_b = undefined,
+        .enc_resnets = undefined,
         .enc_ds_w = undefined,
         .enc_ds_b = undefined,
-        .enc_mid_w = undefined,
-        .enc_mid_b = undefined,
-        .enc_mid_gn_w = undefined,
-        .enc_mid_gn_b = undefined,
-        .enc_norm_out_w = try ws.get("encoder.norm_out.weight"),
-        .enc_norm_out_b = try ws.get("encoder.norm_out.bias"),
+        .enc_mid_resnets = undefined,
+        .enc_mid_attn = try loadAttnWeightsVae(ws, alloc, "encoder.mid_block.attentions.0"),
+        .enc_norm_out_w = try ws.get("encoder.conv_norm_out.weight"),
+        .enc_norm_out_b = try ws.get("encoder.conv_norm_out.bias"),
         .enc_conv_out_w = try ws.get("encoder.conv_out.weight"),
         .enc_conv_out_b = try ws.get("encoder.conv_out.bias"),
+        .quant_conv_w = try ws.get("quant_conv.weight"),
+        .quant_conv_b = try ws.get("quant_conv.bias"),
+        .post_quant_conv_w = try ws.get("post_quant_conv.weight"),
+        .post_quant_conv_b = try ws.get("post_quant_conv.bias"),
         .dec_conv_in_w = try ws.get("decoder.conv_in.weight"),
         .dec_conv_in_b = try ws.get("decoder.conv_in.bias"),
+        .dec_mid_resnets = undefined,
+        .dec_mid_attn = try loadAttnWeightsVae(ws, alloc, "decoder.mid_block.attentions.0"),
+        .dec_resnets = undefined,
         .dec_up_w = undefined,
         .dec_up_b = undefined,
-        .dec_gn_w = undefined,
-        .dec_gn_b = undefined,
-        .dec_mid_w = undefined,
-        .dec_mid_b = undefined,
-        .dec_mid_gn_w = undefined,
-        .dec_mid_gn_b = undefined,
-        .dec_norm_out_w = try ws.get("decoder.norm_out.weight"),
-        .dec_norm_out_b = try ws.get("decoder.norm_out.bias"),
+        .dec_norm_out_w = try ws.get("decoder.conv_norm_out.weight"),
+        .dec_norm_out_b = try ws.get("decoder.conv_norm_out.bias"),
         .dec_conv_out_w = try ws.get("decoder.conv_out.weight"),
         .dec_conv_out_b = try ws.get("decoder.conv_out.bias"),
     };
 
-    // encoder down blocks: 4 blocks x 2 resnets x 2 convs
+    // encoder down blocks: 4 x 2 resnets (conv_shortcut optional)
     for (0..4) |b| {
         for (0..2) |rn| {
-            for (0..2) |cv| {
-                const cvstr = if (cv == 0) @as([]const u8, "1") else "2";
-                vw_mut.enc_down_w[b][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.resnets.{d}.conv{s}.weight", .{ b, rn, cvstr }));
-                vw_mut.enc_down_b[b][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.resnets.{d}.conv{s}.bias", .{ b, rn, cvstr }));
-                vw_mut.enc_gn_w[b][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.resnets.{d}.norm{s}.weight", .{ b, rn, cvstr }));
-                vw_mut.enc_gn_b[b][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.resnets.{d}.norm{s}.bias", .{ b, rn, cvstr }));
-            }
+            vw_mut.enc_resnets[b][rn] = try loadResnetWeightsVae(ws, alloc,
+                try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.resnets.{d}", .{ b, rn }));
         }
         if (b < 3) {
-            vw_mut.enc_ds_w[b] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.downsample.conv.weight", .{b}));
-            vw_mut.enc_ds_b[b] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.downsample.conv.bias", .{b}));
+            vw_mut.enc_ds_w[b] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.downsamplers.0.conv.weight", .{b}));
+            vw_mut.enc_ds_b[b] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.downsamplers.0.conv.bias", .{b}));
         } else {
             vw_mut.enc_ds_w[b] = &[_]f32{};
             vw_mut.enc_ds_b[b] = &[_]f32{};
         }
     }
-    // encoder mid: 2 resnets x 2 convs
+    // encoder mid: 2 resnets
     for (0..2) |rn| {
-        for (0..2) |cv| {
-            const cvstr = if (cv == 0) @as([]const u8, "1") else "2";
-            vw_mut.enc_mid_w[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.mid_block.resnets.{d}.conv{s}.weight", .{ rn, cvstr }));
-            vw_mut.enc_mid_b[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.mid_block.resnets.{d}.conv{s}.bias", .{ rn, cvstr }));
-            vw_mut.enc_mid_gn_w[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.mid_block.resnets.{d}.norm{s}.weight", .{ rn, cvstr }));
-            vw_mut.enc_mid_gn_b[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.mid_block.resnets.{d}.norm{s}.bias", .{ rn, cvstr }));
-        }
+        vw_mut.enc_mid_resnets[rn] = try loadResnetWeightsVae(ws, alloc,
+            try std.fmt.allocPrint(alloc, "encoder.mid_block.resnets.{d}", .{rn}));
     }
 
-    // decoder up blocks: 4 blocks x 3 resnets x 2 convs
+    // decoder up blocks: 4 x 3 resnets (conv_shortcut optional)
     for (0..4) |ub| {
         for (0..3) |rn| {
-            for (0..2) |cv| {
-                const cvstr = if (cv == 0) @as([]const u8, "1") else "2";
-                vw_mut.dec_up_w[ub][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.resnets.{d}.conv{s}.weight", .{ ub, rn, cvstr }));
-                vw_mut.dec_up_b[ub][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.resnets.{d}.conv{s}.bias", .{ ub, rn, cvstr }));
-                vw_mut.dec_gn_w[ub][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.resnets.{d}.norm{s}.weight", .{ ub, rn, cvstr }));
-                vw_mut.dec_gn_b[ub][rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.resnets.{d}.norm{s}.bias", .{ ub, rn, cvstr }));
-            }
+            vw_mut.dec_resnets[ub][rn] = try loadResnetWeightsVae(ws, alloc,
+                try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.resnets.{d}", .{ ub, rn }));
+        }
+        if (ub < 3) {
+            vw_mut.dec_up_w[ub] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.upsamplers.0.conv.weight", .{ub}));
+            vw_mut.dec_up_b[ub] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.upsamplers.0.conv.bias", .{ub}));
+        } else {
+            vw_mut.dec_up_w[ub] = &[_]f32{};
+            vw_mut.dec_up_b[ub] = &[_]f32{};
         }
     }
-    // decoder mid: 2 resnets x 2 convs
+    // decoder mid: 2 resnets
     for (0..2) |rn| {
-        for (0..2) |cv| {
-            const cvstr = if (cv == 0) @as([]const u8, "1") else "2";
-            vw_mut.dec_mid_w[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.mid_block.resnets.{d}.conv{s}.weight", .{ rn, cvstr }));
-            vw_mut.dec_mid_b[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.mid_block.resnets.{d}.conv{s}.bias", .{ rn, cvstr }));
-            vw_mut.dec_mid_gn_w[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.mid_block.resnets.{d}.norm{s}.weight", .{ rn, cvstr }));
-            vw_mut.dec_mid_gn_b[rn][cv] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.mid_block.resnets.{d}.norm{s}.bias", .{ rn, cvstr }));
-        }
+        vw_mut.dec_mid_resnets[rn] = try loadResnetWeightsVae(ws, alloc,
+            try std.fmt.allocPrint(alloc, "decoder.mid_block.resnets.{d}", .{rn}));
     }
 
     return vw_mut;

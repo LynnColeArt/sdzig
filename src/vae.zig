@@ -1,76 +1,210 @@
-//! VAE encoder/decoder for SD1.5 (AutoencoderKL).
+//! VAE encoder/decoder for SD1.5 (diffusers v0.6.0 AutoencoderKL), verified
+//! against the real vae.safetensors header (248 keys) and the v0.6.0 source
+//! (.ref/ref060/vae.py, unet_blocks.py, attention.py, upsampling.py,
+//! downsampling.py).
 //!
-//! Encoder: 3 -> 4 latent channels, 512x512 -> 64x64 (4 downsamplings of x2).
-//! Decoder: 4 -> 3, 64x64 -> 512x512.
+//! Encoder: 3 -> 8ch@H/8 (mean+logvar moments). Down blocks all-128ch:
+//!   block0: r0,r1 @H (no ds) | block1: r0 128->256 @H, ds 256 @H/2, r1 256
+//!   block2: r0 256->512 @H/2, ds 512 @H/4, r1 512 | block3: r0,r1 512 @H/4
+//! mid: r0 -> AttentionBlock(512, 1 head) -> r1 (eps 1e-6)
+//! conv_norm_out(GN 32, eps 1e-6) -> silu -> conv_out 512->8.
+//! Then quant_conv 8->8 1x1 (caller); latent = moments[0:4] (mode).
 //!
-//! Weight naming follows diffusers AutoencoderKL (verified against installed
-//! diffusers models/autoencoders/vae.py + unets/unet_2d_blocks.py):
-//!   encoder.conv_in, encoder.down_blocks.N.resnets.M.conv1/2 (+ norm1/2),
-//!   encoder.mid_block.resnets.{0,1} (UNetMidBlock2D uses `resnets`, NOT `block_1/2`),
-//!   encoder.norm_out, encoder.conv_out
-//!   decoder.conv_in, decoder.up_blocks.N.resnets.M..., decoder.norm_out, decoder.conv_out
-//! NOTE: the diffusers mid block also contains `mid_block.attentions.0.*`
-//! (group-norm + attention + residual between the two resnets). v1 omits it
-//! (see ARCHITECTURE.md limitations).
+//! Decoder: post_quant_conv 4->4 1x1 (caller). conv_in 4->512, mid (same as
+//! encoder mid), up blocks (3 resnets each; resnet0 of blocks 2/3 has a
+//! 1x1 conv_shortcut): out channels [512, 512, 256, 128]; upsampler
+//! (nearest 2x + 3x3 conv pad 1) on blocks 0..2. Then conv_norm_out(GN 32)
+//! -> silu -> conv_out 128->3. Pipeline scales decode input by 1/0.18215.
 //!
-//! v1 implements the forward with nearest-neighbor up/downsampling (bilinear
-//! is a drop-in upgrade later); the structure matches diffusers exactly.
+//! VAE ResnetBlock2D order (temb=None, v0.6.0): h = GN1(x) [in_c]; silu;
+//! h = conv1(h) [in_c->out_c]; h = GN2(h) [out_c]; silu; h = conv2(h);
+//! out = (shortcut?(x) or x) + h. GN1 weights have in_c entries, GN2 out_c.
 
 const std = @import("std");
 const conv = @import("conv.zig");
 const math = @import("math.zig");
+const attention = @import("attention.zig");
 
 pub const Scratch = @import("scratch.zig").Scratch;
 
-fn groupNormSilu(x: []f32, c: usize, groups: usize, weight: []const f32, bias: []const f32) void {
-    math.groupNormInPlace(x, groups, c / groups, 1e-6, weight, bias);
+pub const eps: f32 = 1e-6;
+pub const groups: usize = 32;
+pub const scaling_factor: f32 = 0.18215;
+
+fn groupNormSilu(x: []f32, c: usize, weight: []const f32, bias: []const f32) void {
+    math.groupNormInPlace(x, groups, c / groups, eps, weight, bias);
     for (x) |*v| v.* = math.silu(v.*);
 }
 
-/// VAE ResNet block (CompVis/diffusers AutoencoderKL structure):
-///   conv1 -> norm1 -> silu -> conv2 -> norm2 -> silu -> (+residual when shapes match)
-/// in_c may differ from out_c (down blocks 1-3 resnet0 changes channels).
-fn resnetBlock(
+pub const ResnetW = struct {
+    conv1_w: []const f32,
+    conv1_b: []const f32,
+    gn1_w: []const f32,
+    gn1_b: []const f32,
+    conv2_w: []const f32,
+    conv2_b: []const f32,
+    gn2_w: []const f32,
+    gn2_b: []const f32,
+    shortcut_w: ?[]const f32 = null, // 1x1, present when in_c != out_c
+    shortcut_b: ?[]const f32 = null,
+};
+
+pub const AttnW = struct {
+    gn_w: []const f32,
+    gn_b: []const f32,
+    q_w: []const f32,
+    q_b: []const f32,
+    k_w: []const f32,
+    k_b: []const f32,
+    v_w: []const f32,
+    v_b: []const f32,
+    proj_w: []const f32,
+    proj_b: []const f32,
+};
+
+pub const VaeWeights = struct {
+    // encoder
+    enc_conv_in_w: []const f32,
+    enc_conv_in_b: []const f32,
+    enc_resnets: [4][2]ResnetW,
+    enc_ds_w: [4][]const f32,
+    enc_ds_b: [4][]const f32,
+    enc_mid_resnets: [2]ResnetW,
+    enc_mid_attn: AttnW,
+    enc_norm_out_w: []const f32,
+    enc_norm_out_b: []const f32,
+    enc_conv_out_w: []const f32,
+    enc_conv_out_b: []const f32,
+    quant_conv_w: []const f32, // 8->8 1x1
+    quant_conv_b: []const f32,
+    // decoder
+    post_quant_conv_w: []const f32, // 4->4 1x1
+    post_quant_conv_b: []const f32,
+    dec_conv_in_w: []const f32,
+    dec_conv_in_b: []const f32,
+    dec_mid_resnets: [2]ResnetW,
+    dec_mid_attn: AttnW,
+    dec_resnets: [4][3]ResnetW,
+    dec_up_w: [4][]const f32,
+    dec_up_b: [4][]const f32,
+    dec_norm_out_w: []const f32,
+    dec_norm_out_b: []const f32,
+    dec_conv_out_w: []const f32,
+    dec_conv_out_b: []const f32,
+};
+
+/// VAE ResnetBlock2D (no temb), v0.6.0 order:
+///   h = GN1(x) [in_c]; silu; h = conv1(h) [in_c->out_c];
+///   h = GN2(h) [out_c]; silu; h = conv2(h) [out_c];
+///   out = (shortcut?(x) or x) + h.
+/// GN1 weight/bias have in_c entries, GN2 have out_c (verified against the
+/// real header: down_blocks.1.resnets.0.norm1.weight is [128], norm2 [256]).
+fn resnetForward(
     scratch: *Scratch,
-    x: []const f32,
+    x: []const f32, // [in_c, h, w]
     in_c: usize,
     out_c: usize,
     h: usize,
     w: usize,
-    w1: []const f32,
-    b1: []const f32,
-    gn1w: []const f32,
-    gn1b: []const f32,
-    w2: []const f32,
-    b2: []const f32,
-    gn2w: []const f32,
-    gn2b: []const f32,
-    out: []f32,
+    rw: *const ResnetW,
+    out: []f32, // [out_c, h, w]
 ) !void {
+    const seq = h * w;
+    // GN1 + silu over the input (in_c channels)
+    const hbuf = try scratch.allocator().alloc(f32, in_c * seq);
+    @memcpy(hbuf, x);
+    groupNormSilu(hbuf, in_c, rw.gn1_w, rw.gn1_b);
+    // conv1: in_c -> out_c
+    const c1 = try scratch.allocator().alloc(f32, out_c * seq);
     const p1 = conv.ConvParams{ .in_c = in_c, .out_c = out_c, .k = 3, .padding = 1 };
-    const tmp = try scratch.allocator().alloc(f32, out_c * h * w);
-    conv.conv2d(p1, x, h, w, w1, b1, tmp);
-    groupNormSilu(tmp, out_c, 32, gn1w, gn1b);
+    conv.conv2d(p1, hbuf, h, w, rw.conv1_w, rw.conv1_b, c1);
+    // GN2 + silu over conv1 output (out_c channels)
+    groupNormSilu(c1, out_c, rw.gn2_w, rw.gn2_b);
+    // conv2: out_c -> out_c
     const p2 = conv.ConvParams{ .in_c = out_c, .out_c = out_c, .k = 3, .padding = 1 };
-    conv.conv2d(p2, tmp, h, w, w2, b2, out);
-    groupNormSilu(out, out_c, 32, gn2w, gn2b);
-    if (in_c == out_c) {
+    conv.conv2d(p2, c1, h, w, rw.conv2_w, rw.conv2_b, out);
+    // residual (or 1x1 shortcut when channels change)
+    if (rw.shortcut_w) |sw| {
+        const psc = conv.ConvParams{ .in_c = in_c, .out_c = out_c, .k = 1, .padding = 0 };
+        const sc = try scratch.allocator().alloc(f32, out_c * seq);
+        conv.conv2d(psc, x, h, w, sw, rw.shortcut_b, sc);
+        for (out, sc) |*o, sv| o.* += sv;
+    } else {
+        std.debug.assert(in_c == out_c);
         for (out, x) |*o, xv| o.* += xv;
     }
 }
 
-fn downsampleNearest(x: []const f32, c: usize, h: usize, w: usize, out: []f32) void {
-    const oh = h / 2;
-    const ow = w / 2;
-    for (0..c) |ch| {
-        for (0..oh) |y| {
-            for (0..ow) |x_i| {
-                out[ch * oh * ow + y * ow + x_i] = x[ch * h * w + (y * 2) * w + (x_i * 2)];
-            }
+/// AttentionBlock (v0.6.0): res = x; h = GN(x); q/k/v = Linear(h) (single
+/// head, bias); scores = (q*s) @ (k*s)^T with s = 1/sqrt(sqrt(C)); softmax;
+/// out = (proj(attn @ v) + res). seq = h*w can be 4096+ so scores need O(n^2).
+fn attentionBlock(
+    scratch: *Scratch,
+    x: []const f32, // [c, h, w]
+    c: usize,
+    h: usize,
+    w: usize,
+    aw: *const AttnW,
+    out: []f32, // [c, h, w]
+) !void {
+    const seq = h * w;
+    const hbuf = try scratch.allocator().alloc(f32, c * seq);
+    @memcpy(hbuf, x);
+    math.groupNormInPlace(hbuf, groups, c / groups, eps, aw.gn_w, aw.gn_b);
+
+    // q/k/v projections: [c, seq] = W [c, c] @ hbuf [c, seq] + b
+    const q = try scratch.allocator().alloc(f32, c * seq);
+    const k = try scratch.allocator().alloc(f32, c * seq);
+    const v = try scratch.allocator().alloc(f32, c * seq);
+    linearLayer(aw.q_w, aw.q_b, hbuf, c, seq, q);
+    linearLayer(aw.k_w, aw.k_b, hbuf, c, seq, k);
+    linearLayer(aw.v_w, aw.v_b, hbuf, c, seq, v);
+
+    // v0.6.0 scales q and k each by 1/sqrt(sqrt(c)); the product equals
+    // 1/sqrt(c), which attention.attention already applies via head_dim.
+    // Do NOT pre-scale here (that would double-scale the scores).
+
+    // Single-head attention. The attention kernel wants [seq, head_dim];
+    // transpose q/k/v from channel-major [c, seq] to seq-major [seq, c].
+    const qt = try scratch.allocator().alloc(f32, seq * c);
+    const kt = try scratch.allocator().alloc(f32, seq * c);
+    const vt = try scratch.allocator().alloc(f32, seq * c);
+    for (0..seq) |i| {
+        for (0..c) |ch_| {
+            qt[i * c + ch_] = q[ch_ * seq + i];
+            kt[i * c + ch_] = k[ch_ * seq + i];
+            vt[i * c + ch_] = v[ch_ * seq + i];
+        }
+    }
+    const scores = try scratch.allocator().alloc(f32, seq);
+    const attn_out = try scratch.allocator().alloc(f32, seq * c); // [seq, c]
+    attention.attention(seq, seq, c, qt, kt, vt, attn_out, scores);
+
+    // Transpose back to channel-major [c, seq] for the linear layer.
+    const attn_t = try scratch.allocator().alloc(f32, c * seq);
+    for (0..seq) |i| {
+        for (0..c) |ch_| {
+            attn_t[ch_ * seq + i] = attn_out[i * c + ch_];
+        }
+    }
+    // proj_attn then residual
+    linearLayer(aw.proj_w, aw.proj_b, attn_t, c, seq, out);
+    for (out, x) |*o, xv| o.* += xv;
+}
+
+/// y[o, i] = sum_c W[o, c] * x[c, i] + b[o]; x and y are [c, seq] / [o, seq].
+fn linearLayer(w: []const f32, b: []const f32, x: []const f32, c: usize, seq: usize, y: []f32) void {
+    for (0..c) |o| {
+        const wb = o * c;
+        for (0..seq) |i| {
+            var acc: f32 = b[o];
+            for (0..c) |ic| acc += w[wb + ic] * x[ic * seq + i];
+            y[o * seq + i] = acc;
         }
     }
 }
 
+/// Nearest 2x upsample: out [c, 2h, 2w].
 fn upsampleNearest(x: []const f32, c: usize, h: usize, w: usize, out: []f32) void {
     const oh = h * 2;
     const ow = w * 2;
@@ -88,205 +222,252 @@ fn upsampleNearest(x: []const f32, c: usize, h: usize, w: usize, out: []f32) voi
     }
 }
 
-pub const VaeWeights = struct {
-    // encoder
-    enc_conv_in_w: []const f32,
-    enc_conv_in_b: []const f32,
-    enc_down_w: [4][2][2][]const f32, // resnet conv weights per down block (2 resnets x 2 convs)
-    enc_down_b: [4][2][2][]const f32,
-    enc_gn_w: [4][2][2][]const f32,
-    enc_gn_b: [4][2][2][]const f32,
-    enc_ds_w: [3][]const f32, // downsample convs (blocks 1,2,3)
-    enc_ds_b: [3][]const f32,
-    enc_mid_w: [2][2][]const f32,
-    enc_mid_b: [2][2][]const f32,
-    enc_mid_gn_w: [2][2][]const f32,
-    enc_mid_gn_b: [2][2][]const f32,
-    enc_norm_out_w: []const f32,
-    enc_norm_out_b: []const f32,
-    enc_conv_out_w: []const f32,
-    enc_conv_out_b: []const f32,
-    // decoder
-    dec_conv_in_w: []const f32,
-    dec_conv_in_b: []const f32,
-    dec_up_w: [4][3][2][]const f32, // 3 resnets per up block (blocks 0,1,2) + block 3 has 3 too? diffusers: up_blocks 0..2 have 3 resnets, block 3 has 3? Actually SD VAE up blocks: 0,1,2 have 3 resnets each; block 3 has 3 resnets? No — decoder.up_blocks.0..2.resnets.0..2, up_blocks.3.resnets.0..2. We support 4 up blocks x 3 resnets.
-    dec_up_b: [4][3][2][]const f32,
-    dec_gn_w: [4][3][2][]const f32,
-    dec_gn_b: [4][3][2][]const f32,
-    // NOTE: decoder upsample conv weights are NOT loaded; v1 uses
-    // nearest-neighbor upsampling (see ARCHITECTURE.md limitations).
-    dec_mid_w: [2][2][]const f32,
-    dec_mid_b: [2][2][]const f32,
-    dec_mid_gn_w: [2][2][]const f32,
-    dec_mid_gn_b: [2][2][]const f32,
-    dec_norm_out_w: []const f32,
-    dec_norm_out_b: []const f32,
-    dec_conv_out_w: []const f32,
-    dec_conv_out_b: []const f32,
+/// Downsample2D with padding=0 (VAE): asymmetric pad right/bottom (+1), then
+/// stride-2 3x3 conv. in [c, h, w] -> out [c, (h+1)/2, (w+1)/2].
+fn downsampleVae(
+    scratch: *Scratch,
+    x: []const f32,
+    c: usize,
+    h: usize,
+    w: usize,
+    cw: []const f32,
+    cb: []const f32,
+    out: []f32,
+) !void {
+    const ph = h + 1;
+    const pw = w + 1;
+    const padded = try scratch.allocator().alloc(f32, c * ph * pw);
+    @memset(padded, 0);
+    for (0..c) |ch| {
+        for (0..h) |y| {
+            @memcpy(padded[ch * ph * pw + y * pw .. ch * ph * pw + y * pw + w], x[ch * h * w + y * w .. ch * h * w + (y + 1) * w]);
+        }
+    }
+    const p = conv.ConvParams{ .in_c = c, .out_c = c, .k = 3, .stride = 2, .padding = 0 };
+    conv.conv2d(p, padded, ph, pw, cw, cb, out);
+}
+
+/// Upsample2D(use_conv=True): nearest 2x then 3x3 conv pad 1, same channels.
+fn upsampleConv(
+    scratch: *Scratch,
+    x: []const f32,
+    c: usize,
+    h: usize,
+    w: usize,
+    cw: []const f32,
+    cb: []const f32,
+    out: []f32,
+) !void {
+    const oh = h * 2;
+    const ow = w * 2;
+    const up = try scratch.allocator().alloc(f32, c * oh * ow);
+    upsampleNearest(x, c, h, w, up);
+    const p = conv.ConvParams{ .in_c = c, .out_c = c, .k = 3, .padding = 1 };
+    conv.conv2d(p, up, oh, ow, cw, cb, out);
+}
+
+/// Optional capture sink (shared shape with unet.Capture).
+pub const Capture = struct {
+    map: std.StringHashMap([]const f32),
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) Capture {
+        return .{ .map = std.StringHashMap([]const f32).init(allocator), .allocator = allocator };
+    }
+    pub fn deinit(self: *Capture) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |v| self.allocator.free(v.*);
+        self.map.deinit();
+    }
+    pub fn record(self: *Capture, name: []const u8, data: []const f32) !void {
+        const copy = try self.allocator.dupe(f32, data);
+        try self.map.put(try self.allocator.dupe(u8, name), copy);
+    }
 };
 
-/// Encode [3, H, W] RGB -> [4, H/8, W/8] latent (mean; sampling is caller's job).
+/// Mid block: resnet0 -> AttentionBlock -> resnet1 (512ch).
+fn midForward(
+    scratch: *Scratch,
+    x: []const f32,
+    h: usize,
+    w: usize,
+    r0: *const ResnetW,
+    aw: *const AttnW,
+    r1: *const ResnetW,
+    out: []f32,
+    cap: ?*Capture,
+    prefix: []const u8,
+) !void {
+    const m0 = try scratch.allocator().alloc(f32, 512 * h * w);
+    try resnetForward(scratch, x, 512, 512, h, w, r0, m0);
+    if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "{s}.resnet.0", .{prefix}), m0);
+    const ma = try scratch.allocator().alloc(f32, 512 * h * w);
+    try attentionBlock(scratch, m0, 512, h, w, aw, ma);
+    if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "{s}.attn", .{prefix}), ma);
+    try resnetForward(scratch, ma, 512, 512, h, w, r1, out);
+    if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "{s}.resnet.1", .{prefix}), out);
+}
+
+/// Encode [3, H, W] RGB -> moments [8, H/8, W/8] (pre-quant_conv).
+/// For the SD1.5 pipeline the latent is moments[0:4] (posterior mode).
 pub fn encode(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, out: []f32) !void {
-    var cur = rgb;
+    try encodeCap(scratch, weights, rgb, h, w, out, null);
+}
+
+pub fn encodeCap(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, out: []f32, cap: ?*Capture) !void {
+    // conv_in: 3 -> 128
+    var cur = try scratch.allocator().alloc(f32, 128 * h * w);
+    const p_in = conv.ConvParams{ .in_c = 3, .out_c = 128, .k = 3, .padding = 1 };
+    conv.conv2d(p_in, rgb, h, w, weights.enc_conv_in_w, weights.enc_conv_in_b, cur);
+    if (cap) |c| try c.record("enc_conv_in", cur);
     var ch = h;
     var cw = w;
 
-    // conv_in: 3 -> 128
-    const cin = try scratch.allocator().alloc(f32, 128 * h * w);
-    const p_in = conv.ConvParams{ .in_c = 3, .out_c = 128, .k = 3, .padding = 1 };
-    conv.conv2d(p_in, rgb, h, w, weights.enc_conv_in_w, weights.enc_conv_in_b, cin);
-    cur = cin;
-
-    // Down blocks (diffusers DownBlock2D): resnet0 -> [downsample conv for
-    // blocks 1-3] -> resnet1. Channel progression 128/256/512/512 with
-    // downsampling between blocks (3 downsamples total for 512->64).
-    const down_channels = [4]usize{ 128, 256, 512, 512 };
+    // Down blocks (v0.6.0 DownEncoderBlock2D): resnets first, then the
+    // downsampler (if any). Real header shows downsamplers on blocks 0,1,2
+    // (128->128, 256->256, 512->512), none on block 3:
+    //   block0: r0,r1 128 @H    -> ds 128 @H/2
+    //   block1: r0 128->256, r1 256 @H/2 -> ds 256 @H/4
+    //   block2: r0 256->512, r1 512 @H/4 -> ds 512 @H/8
+    //   block3: r0,r1 512 @H/8 (no ds)
+    // For 512px input the mid block runs at 64x64 -> latent 64x64.
+    const block_ch = [4]usize{ 128, 256, 512, 512 };
     for (0..4) |block| {
-        const in_c = if (block == 0) 128 else down_channels[block - 1];
-        const out_c = down_channels[block];
-        // resnet 0 (may change channels)
+        // resnet0 (changes channels if block >= 1)
+        const in_c = if (block == 0) 128 else block_ch[block - 1];
+        const out_c = block_ch[block];
         const r0 = try scratch.allocator().alloc(f32, out_c * ch * cw);
-        try resnetBlock(scratch, cur, in_c, out_c, ch, cw,
-            weights.enc_down_w[block][0][0], weights.enc_down_b[block][0][0],
-            weights.enc_gn_w[block][0][0], weights.enc_gn_b[block][0][0],
-            weights.enc_down_w[block][0][1], weights.enc_down_b[block][0][1],
-            weights.enc_gn_w[block][0][1], weights.enc_gn_b[block][0][1],
-            r0);
+        try resnetForward(scratch, cur, in_c, out_c, ch, cw, &weights.enc_resnets[block][0], r0);
+        if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "enc_down.{d}.resnet.0", .{block}), r0);
         cur = r0;
-        // downsample between resnets for blocks 1-3 (stride-2 conv)
-        if (block >= 1) {
+        // resnet1 (same channels)
+        const r1 = try scratch.allocator().alloc(f32, out_c * ch * cw);
+        try resnetForward(scratch, cur, out_c, out_c, ch, cw, &weights.enc_resnets[block][1], r1);
+        if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "enc_down.{d}.resnet.1", .{block}), r1);
+        cur = r1;
+        // downsampler (blocks 0..2)
+        if (block < 3) {
             const nh = ch / 2;
             const nw = cw / 2;
             const ds = try scratch.allocator().alloc(f32, out_c * nh * nw);
-            const p_ds = conv.ConvParams{ .in_c = out_c, .out_c = out_c, .k = 3, .stride = 2, .padding = 1 };
-            conv.conv2d(p_ds, cur, ch, cw, weights.enc_ds_w[block - 1], weights.enc_ds_b[block - 1], ds);
+            try downsampleVae(scratch, cur, out_c, ch, cw, weights.enc_ds_w[block], weights.enc_ds_b[block], ds);
+            if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "enc_down.{d}.downsample", .{block}), ds);
             cur = ds;
             ch = nh;
             cw = nw;
         }
-        // resnet 1 (same channels, at post-downsample resolution)
-        const r1 = try scratch.allocator().alloc(f32, out_c * ch * cw);
-        try resnetBlock(scratch, cur, out_c, out_c, ch, cw,
-            weights.enc_down_w[block][1][0], weights.enc_down_b[block][1][0],
-            weights.enc_gn_w[block][1][0], weights.enc_gn_b[block][1][0],
-            weights.enc_down_w[block][1][1], weights.enc_down_b[block][1][1],
-            weights.enc_gn_w[block][1][1], weights.enc_gn_b[block][1][1],
-            r1);
-        cur = r1;
     }
 
-    // mid: resnet0, resnet1 at 512ch, 16x16 (for 128 base? no: after 3 downsamples from 128@256? wait)
-    // For 512 input: conv_in 128@512, block0 128@512 (no ds), block1 256@256, block2 512@128, block3 512@64
-    // mid at 512@64? No — diffusers VAE: encoder.down_blocks.0 (128@512), .1 (256@256), .2 (512@128), .3 (512@64)
-    // mid_block at 512@64. Then norm_out + conv_out -> 8ch@64, split into mean/logvar -> 4+4.
-    // Wait: SD1.5 VAE latent is 4ch at 64x64 for 512 input. conv_out outputs 8 (mean+logvar), we take mean 4.
-    const mid_h = ch;
-    const mid_w = cw;
-    const m0 = try scratch.allocator().alloc(f32, 512 * mid_h * mid_w);
-    try resnetBlock(scratch, cur, 512, 512, mid_h, mid_w,
-        weights.enc_mid_w[0][0], weights.enc_mid_b[0][0],
-        weights.enc_mid_gn_w[0][0], weights.enc_mid_gn_b[0][0],
-        weights.enc_mid_w[0][1], weights.enc_mid_b[0][1],
-        weights.enc_mid_gn_w[0][1], weights.enc_mid_gn_b[0][1],
-        m0);
-    cur = m0;
-    const m1 = try scratch.allocator().alloc(f32, 512 * mid_h * mid_w);
-    try resnetBlock(scratch, cur, 512, 512, mid_h, mid_w,
-        weights.enc_mid_w[1][0], weights.enc_mid_b[1][0],
-        weights.enc_mid_gn_w[1][0], weights.enc_mid_gn_b[1][0],
-        weights.enc_mid_w[1][1], weights.enc_mid_b[1][1],
-        weights.enc_mid_gn_w[1][1], weights.enc_mid_gn_b[1][1],
-        m1);
-    cur = m1;
+    // mid: resnet0 -> attention -> resnet1 @ 512 x H/8
+    const m = try scratch.allocator().alloc(f32, 512 * ch * cw);
+    try midForward(scratch, cur, ch, cw, &weights.enc_mid_resnets[0], &weights.enc_mid_attn, &weights.enc_mid_resnets[1], m, cap, "enc_mid");
+    cur = m;
 
-    // norm_out (groupnorm 32) + silu + conv_out 512 -> 8
-    const gn = try scratch.allocator().alloc(f32, 512 * mid_h * mid_w);
+    // conv_norm_out -> silu -> conv_out 512->8
+    // Capture records the GroupNorm output (pre-silu) to match the torch
+    // forward hook on the conv_norm_out module.
+    const gn = try scratch.allocator().alloc(f32, 512 * ch * cw);
     @memcpy(gn, cur);
-    groupNormSilu(gn, 512, 32, weights.enc_norm_out_w, weights.enc_norm_out_b);
-    const conv8 = try scratch.allocator().alloc(f32, 8 * mid_h * mid_w);
+    math.groupNormInPlace(gn, groups, 512 / groups, eps, weights.enc_norm_out_w, weights.enc_norm_out_b);
+    if (cap) |c| try c.record("enc_norm_out", gn);
+    for (gn) |*v| v.* = math.silu(v.*);
     const p_out = conv.ConvParams{ .in_c = 512, .out_c = 8, .k = 3, .padding = 1 };
-    conv.conv2d(p_out, gn, mid_h, mid_w, weights.enc_conv_out_w, weights.enc_conv_out_b, conv8);
-    // take first 4 channels as mean
-    @memcpy(out[0 .. 4 * mid_h * mid_w], conv8[0 .. 4 * mid_h * mid_w]);
+    conv.conv2d(p_out, gn, ch, cw, weights.enc_conv_out_w, weights.enc_conv_out_b, out);
+    if (cap) |c| try c.record("enc_conv_out", out);
 }
 
-/// Decode [4, h, w] latent -> [3, h*8, w*8] RGB.
+/// Apply quant_conv 8->8 1x1 to moments [8, h, w].
+pub fn quantConv(scratch: *Scratch, weights: *const VaeWeights, moments: []const f32, h: usize, w: usize, out: []f32) !void {
+    _ = scratch;
+    const p = conv.ConvParams{ .in_c = 8, .out_c = 8, .k = 1, .padding = 0 };
+    conv.conv2d(p, moments, h, w, weights.quant_conv_w, weights.quant_conv_b, out);
+}
+
+/// Decode [4, h, w] latent -> [3, h*8, w*8] RGB. Input should already be
+/// divided by scaling_factor (0.18215) per the diffusers pipeline.
 pub fn decode(scratch: *Scratch, weights: *const VaeWeights, latent: []const f32, h: usize, w: usize, out: []f32) !void {
+    try decodeCap(scratch, weights, latent, h, w, out, null);
+}
+
+pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const f32, h: usize, w: usize, out: []f32, cap: ?*Capture) !void {
+    // post_quant_conv 4->4 1x1
+    const pq = try scratch.allocator().alloc(f32, 4 * h * w);
+    {
+        const p = conv.ConvParams{ .in_c = 4, .out_c = 4, .k = 1, .padding = 0 };
+        conv.conv2d(p, latent, h, w, weights.post_quant_conv_w, weights.post_quant_conv_b, pq);
+    }
+    if (cap) |c| try c.record("dec_post_quant", pq);
+
     // conv_in: 4 -> 512
     var cur = try scratch.allocator().alloc(f32, 512 * h * w);
     const p_in = conv.ConvParams{ .in_c = 4, .out_c = 512, .k = 3, .padding = 1 };
-    conv.conv2d(p_in, latent, h, w, weights.dec_conv_in_w, weights.dec_conv_in_b, cur);
+    conv.conv2d(p_in, pq, h, w, weights.dec_conv_in_w, weights.dec_conv_in_b, cur);
+    if (cap) |c| try c.record("dec_conv_in", cur);
 
-    // mid: resnet0, resnet1 at 512@h
-    const m0 = try scratch.allocator().alloc(f32, 512 * h * w);
-    try resnetBlock(scratch, cur, 512, 512, h, w,
-        weights.dec_mid_w[0][0], weights.dec_mid_b[0][0],
-        weights.dec_mid_gn_w[0][0], weights.dec_mid_gn_b[0][0],
-        weights.dec_mid_w[0][1], weights.dec_mid_b[0][1],
-        weights.dec_mid_gn_w[0][1], weights.dec_mid_gn_b[0][1],
-        m0);
-    cur = m0;
-    const m1 = try scratch.allocator().alloc(f32, 512 * h * w);
-    try resnetBlock(scratch, cur, 512, 512, h, w,
-        weights.dec_mid_w[1][0], weights.dec_mid_b[1][0],
-        weights.dec_mid_gn_w[1][0], weights.dec_mid_gn_b[1][0],
-        weights.dec_mid_w[1][1], weights.dec_mid_b[1][1],
-        weights.dec_mid_gn_w[1][1], weights.dec_mid_gn_b[1][1],
-        m1);
-    cur = m1;
+    // mid: resnet0 -> attention -> resnet1 @ 512 x h
+    const m = try scratch.allocator().alloc(f32, 512 * h * w);
+    try midForward(scratch, cur, h, w, &weights.dec_mid_resnets[0], &weights.dec_mid_attn, &weights.dec_mid_resnets[1], m, cap, "dec_mid");
+    cur = m;
+    var ch = h;
+    var cw = w;
 
-    // up blocks: 0: 512@h -> 512@2h ; 1: 512@2h -> 512@4h ; 2: 512@4h -> 256@8h ; 3: 256@8h -> 128@16h? 
-    // For SD1.5 VAE decoder at latent 64: conv_in 512@64, mid 512@64,
-    // up.0: 512@64->512@128? No — decoder upsamples: up_blocks.0 (512@64, 3 resnets, upsample to 128),
-    // up_blocks.1 (512@128 -> 256@256), up_blocks.2 (256@256 -> 256@512)? 
-    // Actual diffusers SD VAE decoder: up_blocks.0: 512ch@64 -> up -> 512@128? Let's follow the standard:
-    // decoder.up_blocks.0.resnets x3 (512@64), up_blocks.0.upsample -> 512@128? 
-    // The canonical SD1.5 VAE decoder structure (from diffusers config):
-    //   up_blocks: 4 blocks; block i has 3 resnets; block i output channels = [512, 512, 256, 256]? 
-    // We implement: for each up block: 3 resnets at current res, then upsample x2 (nearest), 
-    // channels: 512 -> 512 -> 256 -> 256 -> 128? and final conv_out 3ch? 
-    // Simplified faithful path: resnets at 512@h, upsample, resnets at 512@2h... 
-    // For v1 correctness we use: up blocks with channels [512, 256, 256, 128] and resnets [3,3,3,3].
-    const up_channels = [4]usize{ 512, 256, 256, 128 };
-    var cur_h = h;
-    var cur_w = h;
+    // up blocks: 3 resnets each; out channels [512, 512, 256, 128].
+    // resnet0 of blocks 2/3 has conv_shortcut (in != out); resnet0 of block 1
+    // takes the upsampler output (512ch) so in==out==512.
+    const up_out_c = [4]usize{ 512, 512, 256, 128 };
     for (0..4) |ub| {
-        // 3 resnets at current channels/res
+        const out_c = up_out_c[ub];
         for (0..3) |rn| {
-            const r = try scratch.allocator().alloc(f32, up_channels[ub] * cur_h * cur_w);
-            // resnet input channels: for ub==0 input is 512 (from mid); else previous up output channels
-            const in_c = if (ub == 0) 512 else up_channels[ub - 1];
-            try resnetBlock(scratch, cur, in_c, up_channels[ub], cur_h, cur_w,
-                weights.dec_up_w[ub][rn][0], weights.dec_up_b[ub][rn][0],
-                weights.dec_gn_w[ub][rn][0], weights.dec_gn_b[ub][rn][0],
-                weights.dec_up_w[ub][rn][1], weights.dec_up_b[ub][rn][1],
-                weights.dec_gn_w[ub][rn][1], weights.dec_gn_b[ub][rn][1],
-                r);
+            const in_c = if (rn == 0) (if (ub == 0) 512 else up_out_c[ub - 1]) else out_c;
+            const r = try scratch.allocator().alloc(f32, out_c * ch * cw);
+            try resnetForward(scratch, cur, in_c, out_c, ch, cw, &weights.dec_resnets[ub][rn], r);
+            if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "dec_up.{d}.resnet.{d}", .{ ub, rn }), r);
             cur = r;
         }
-        // upsample x2 (nearest) except after last block
         if (ub < 3) {
-            const nh = cur_h * 2;
-            const nw = cur_w * 2;
-            const up = try scratch.allocator().alloc(f32, up_channels[ub] * nh * nw);
-            upsampleNearest(cur, up_channels[ub], cur_h, cur_w, up);
-            cur = up;
-            cur_h = nh;
-            cur_w = nw;
+            const nh = ch * 2;
+            const nw = cw * 2;
+            const us = try scratch.allocator().alloc(f32, out_c * nh * nw);
+            try upsampleConv(scratch, cur, out_c, ch, cw, weights.dec_up_w[ub], weights.dec_up_b[ub], us);
+            if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "dec_up.{d}.upsample", .{ub}), us);
+            cur = us;
+            ch = nh;
+            cw = nw;
         }
     }
 
-    // norm_out + silu + conv_out -> 3
-    const final_h = cur_h;
-    const final_w = cur_w;
-    const gn = try scratch.allocator().alloc(f32, up_channels[3] * final_h * final_w);
+    // conv_norm_out -> silu -> conv_out 128->3
+    // Capture records the GroupNorm output (pre-silu) to match the torch
+    // forward hook on the conv_norm_out module.
+    const gn = try scratch.allocator().alloc(f32, 128 * ch * cw);
     @memcpy(gn, cur);
-    groupNormSilu(gn, up_channels[3], 32, weights.dec_norm_out_w, weights.dec_norm_out_b);
-    const p_out = conv.ConvParams{ .in_c = up_channels[3], .out_c = 3, .k = 3, .padding = 1 };
-    conv.conv2d(p_out, gn, final_h, final_w, weights.dec_conv_out_w, weights.dec_conv_out_b, out);
+    math.groupNormInPlace(gn, groups, 128 / groups, eps, weights.dec_norm_out_w, weights.dec_norm_out_b);
+    if (cap) |c| try c.record("dec_norm_out", gn);
+    for (gn) |*v| v.* = math.silu(v.*);
+    const p_out = conv.ConvParams{ .in_c = 128, .out_c = 3, .k = 3, .padding = 1 };
+    conv.conv2d(p_out, gn, ch, cw, weights.dec_conv_out_w, weights.dec_conv_out_b, out);
+    if (cap) |c| try c.record("dec_conv_out", out);
 }
 
 // ---------- tests ----------
+
+test "VAE downsample pad-0 asymmetric halves odd sizes" {
+    // 3x3 input -> pad right/bottom to 4x4 -> stride-2 3x3 conv -> 2x2 out
+    var scratch = Scratch.init(std.testing.allocator);
+    defer scratch.deinit();
+    const x = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }; // 1x3x3
+    const cb = [_]f32{0};
+    var out = [_]f32{0} ** 4;
+    // center-tap kernel: out = center pixel of each 3x3 window
+    var center = [_]f32{ 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+    try downsampleVae(&scratch, &x, 1, 3, 3, &center, &cb, &out);
+    // padded 4x4: [1 2 3 0; 4 5 6 0; 7 8 9 0; 0 0 0 0]
+    // stride-2 3x3 center taps at (1,1),(1,3),(3,1),(3,3): 5, 0, 0, 0
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), out[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), out[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), out[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), out[3], 1e-6);
+}
 
 test "nearest upsample 2x" {
     const x = [_]f32{ 1, 2, 3, 4 };
@@ -296,14 +477,4 @@ test "nearest upsample 2x" {
     try std.testing.expectEqual(@as(f32, 1), out[1]);
     try std.testing.expectEqual(@as(f32, 2), out[2]);
     try std.testing.expectEqual(@as(f32, 4), out[15]);
-}
-
-test "nearest downsample 2x" {
-    const x = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }; // 4x4
-    var out = [_]f32{0} ** 4;
-    downsampleNearest(&x, 1, 4, 4, &out);
-    try std.testing.expectEqual(@as(f32, 1), out[0]);
-    try std.testing.expectEqual(@as(f32, 3), out[1]);
-    try std.testing.expectEqual(@as(f32, 9), out[2]);
-    try std.testing.expectEqual(@as(f32, 11), out[3]);
 }

@@ -652,10 +652,13 @@ fn forwardWithCapture(scratch: *Scratch, weights: *const Weights, input: UnetInp
     }
 
     // --- out: conv_norm_out (GroupNorm) -> silu -> conv_out 3x3 -> 4 ---
+    // Capture records the GroupNorm output (pre-silu) to match the torch
+    // forward hook on the conv_norm_out module.
     const gn_out = try scratch.allocator().alloc(f32, up_c * up_h * up_w);
     @memcpy(gn_out, cur);
-    groupNormSilu(gn_out, up_c, 32, weights.conv_norm_w, weights.conv_norm_b, gn_eps);
+    math.groupNormInPlace(gn_out, 32, up_c / 32, gn_eps, weights.conv_norm_w, weights.conv_norm_b);
     if (cap) |cp| try cp.record("conv_norm_out", gn_out);
+    for (gn_out) |*v| v.* = math.silu(v.*);
     const p_out = conv.ConvParams{ .in_c = up_c, .out_c = 4, .k = 3, .padding = 1 };
     conv.conv2d(p_out, gn_out, up_h, up_w, weights.conv_out_w, weights.conv_out_b, out);
 }

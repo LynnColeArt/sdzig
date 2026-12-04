@@ -40,11 +40,6 @@ pub fn build(b: *std.Build) void {
     val_mod.addImport("sd", sd_module);
     const val_exe = b.addExecutable(.{ .name = "sdzig-validate", .root_module = val_mod });
     b.installArtifact(val_exe);
-    const val_run = b.addRunArtifact(val_exe);
-    val_run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| val_run.addArgs(args);
-    const val_step = b.step("validate", "Run UNet validation against torch oracle");
-    val_step.dependOn(&val_run.step);
 
 
 

@@ -1,13 +1,24 @@
-//! Validation harness: runs the sdzig UNet on the same deterministic inputs as
-//! the torch oracle and compares the final output. Not part of the library.
+//! Validation harness: runs sdzig components on the same deterministic inputs
+//! as the torch oracle and compares outputs stage by stage. Not part of the
+//! library.
 //!
-//! Usage: sdzig-validate <weights_dir> <oracle_dir>
+//! Usage:
+//!   sdzig-validate unet <weights_dir> <oracle_dir>
+//!     weights_dir: dir with .safetensors (unet + text_encoder + vae)
+//!     oracle_dir: dir with sample.bin/enc.bin/timestep.bin/output.bin +
+//!                 per-stage dumps (<stage with . -> _>.bin)
+//!   sdzig-validate vae <weights_dir> <oracle_vae_dir> <oracle_unet_or_none>
+//!     weights_dir: dir with .safetensors
+//!     oracle_vae_dir: dir with input.bin, moments.bin, quant_moments.bin,
+//!                     latent.bin, decoded.bin + per-stage dumps
+//!   (latent.bin is the SD1.5 posterior mode: moments[0:4])
 
 const std = @import("std");
 const sd = @import("sd");
 
 const WeightSet = sd.weights.WeightSet;
 const unet = sd.unet;
+const vae = sd.vae;
 
 fn readF32File(
     io: std.Io,
@@ -31,20 +42,29 @@ fn readF32File(
     return .{ .data = data, .shape = shape, .rank = rank };
 }
 
-pub fn main(init: std.process.Init.Minimal) !void {
-    const alloc = std.heap.page_allocator;
-    const argv = init.args.vector;
-    if (argv.len < 3) {
-        std.debug.print("usage: sdzig-validate <weights_dir> <oracle_dir>\n", .{});
-        std.process.exit(1);
+fn compareSlice(
+    name: []const u8,
+    zd: []const f32,
+    od: []const f32,
+) void {
+    const n2 = @min(zd.len, od.len);
+    var max_abs: f32 = 0;
+    var sum_abs: f32 = 0;
+    for (0..n2) |i| {
+        const d = @abs(zd[i] - od[i]);
+        if (d > max_abs) max_abs = d;
+        sum_abs += d;
     }
-    const weights_dir = std.mem.span(argv[1]);
-    const oracle_dir = std.mem.span(argv[2]);
+    const mean_abs = sum_abs / @as(f32, @floatFromInt(n2));
+    std.debug.print("  {s: <28} n={d: >8} max_abs={d: >12.6} mean_abs={d: >12.6}\n", .{ name, n2, max_abs, mean_abs });
+    std.debug.print("      zig  first5: ", .{});
+    for (0..@min(5, zd.len)) |i| std.debug.print("{d:.6} ", .{zd[i]});
+    std.debug.print("\n      orac first5: ", .{});
+    for (0..@min(5, od.len)) |i| std.debug.print("{d:.6} ", .{od[i]});
+    std.debug.print("\n", .{});
+}
 
-    var threaded = std.Io.Threaded.init(alloc, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
+fn runUnet(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle_dir: []const u8) !void {
     var ws = try WeightSet.loadDir(alloc, io, weights_dir);
     defer ws.deinit();
 
@@ -93,23 +113,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             std.debug.print("  {s}: (no oracle dump)\n", .{name});
             continue;
         };
-        const n2 = @min(zd.len, od.data.len);
-        var max_abs: f32 = 0;
-        var sum_abs: f32 = 0;
-        for (0..n2) |i| {
-            const d = @abs(zd[i] - od.data[i]);
-            if (d > max_abs) max_abs = d;
-            sum_abs += d;
-        }
-        const mean_abs = sum_abs / @as(f32, @floatFromInt(n2));
-        std.debug.print("  {s: <22} n={d: >7} max_abs={d: >12.6} mean_abs={d: >12.6}\n", .{ name, n2, max_abs, mean_abs });
-        if (std.mem.indexOf(u8, name, "down.0.resnet.0") != null or std.mem.indexOf(u8, name, "conv_in") != null or std.mem.indexOf(u8, name, "time_emb") != null) {
-            std.debug.print("      zig  first5: ", .{});
-            for (0..@min(5, zd.len)) |i| std.debug.print("{d:.6} ", .{zd[i]});
-            std.debug.print("\n      orac first5: ", .{});
-            for (0..@min(5, od.data.len)) |i| std.debug.print("{d:.6} ", .{od.data[i]});
-            std.debug.print("\n", .{});
-        }
+        compareSlice(name, zd, od.data);
     }
 
     const oracle_out = try readF32File(io, alloc, out_path);
@@ -129,4 +133,123 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("  max abs diff:  {d}\n", .{max_abs});
     std.debug.print("  mean abs diff: {d}\n", .{sum_abs / @as(f32, @floatFromInt(n))});
     std.debug.print("  max rel diff:  {d}\n", .{max_rel});
+}
+
+fn runVae(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle_vae_dir: []const u8) !void {
+    var ws = try WeightSet.loadDir(alloc, io, weights_dir);
+    defer ws.deinit();
+
+    const vw = try sd.pipeline.loadVaeWeightsPublic(&ws, alloc);
+
+    var scratch = vae.Scratch.init(alloc);
+    defer scratch.deinit();
+
+    // ---- encode: input [3,H,W] -> moments [8,H/8,W/8] ----
+    const input = try readF32File(io, alloc, try std.fs.path.join(alloc, &.{ oracle_vae_dir, "input.bin" }));
+    const ih = input.shape[2];
+    const iw = input.shape[3];
+    std.debug.print("encode input: {d}x{d}x{d}x{d}\n", .{ input.shape[0], input.shape[1], ih, iw });
+
+    const lh = ih / 8;
+    const lw = iw / 8;
+    const moments = try alloc.alloc(f32, 8 * lh * lw);
+    var cap = vae.Capture.init(alloc);
+    defer cap.deinit();
+    try vae.encodeCap(&scratch, vw, input.data, ih, iw, moments, &cap);
+
+    // Compare encode stages
+    var cit = cap.map.iterator();
+    while (cit.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const zd = entry.value_ptr.*;
+        const bin_name = try std.fmt.allocPrint(alloc, "{s}/{s}.bin", .{ oracle_vae_dir, name });
+        const od = readF32File(io, alloc, bin_name) catch {
+            std.debug.print("  {s}: (no oracle dump)\n", .{name});
+            continue;
+        };
+        compareSlice(name, zd, od.data);
+    }
+
+    const orac_moments = try readF32File(io, alloc, try std.fs.path.join(alloc, &.{ oracle_vae_dir, "moments.bin" }));
+    compareSlice("moments", moments, orac_moments.data);
+
+    // ---- quant_conv: moments -> quant_moments ----
+    const quant = try alloc.alloc(f32, 8 * lh * lw);
+    try vae.quantConv(&scratch, vw, moments, lh, lw, quant);
+    const orac_quant = try readF32File(io, alloc, try std.fs.path.join(alloc, &.{ oracle_vae_dir, "quant_moments.bin" }));
+    compareSlice("quant_moments", quant, orac_quant.data);
+
+    // ---- latent = quant_conv(moments)[0:4] (posterior mode, as in the
+    //      diffusers SD pipeline: encode -> quant_conv -> latent_dist.mode)
+    const latent = try alloc.alloc(f32, 4 * lh * lw);
+    for (0..4) |c| {
+        @memcpy(latent[c * lh * lw .. (c + 1) * lh * lw], quant[c * lh * lw .. (c + 1) * lh * lw]);
+    }
+    const orac_latent = try readF32File(io, alloc, try std.fs.path.join(alloc, &.{ oracle_vae_dir, "latent.bin" }));
+    compareSlice("latent", latent, orac_latent.data);
+
+    // ---- decode: latent/scale -> RGB [3, 8H, 8W] ----
+    const scaled = try alloc.alloc(f32, latent.len);
+    for (latent, 0..) |v, i| scaled[i] = v / vae.scaling_factor;
+    const rgb = try alloc.alloc(f32, 3 * lh * 8 * lw * 8);
+    try vae.decodeCap(&scratch, vw, scaled, lh, lw, rgb, &cap);
+
+    // Compare decode stages
+    cit = cap.map.iterator();
+    while (cit.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (std.mem.indexOf(u8, name, "enc_") != null) continue;
+        const zd = entry.value_ptr.*;
+        const bin_name = try std.fmt.allocPrint(alloc, "{s}/{s}.bin", .{ oracle_vae_dir, name });
+        const od = readF32File(io, alloc, bin_name) catch {
+            std.debug.print("  {s}: (no oracle dump)\n", .{name});
+            continue;
+        };
+        compareSlice(name, zd, od.data);
+    }
+
+    const orac_dec = try readF32File(io, alloc, try std.fs.path.join(alloc, &.{ oracle_vae_dir, "decoded.bin" }));
+    const n = @min(rgb.len, orac_dec.data.len);
+    var max_abs: f32 = 0;
+    var sum_abs: f32 = 0;
+    for (0..n) |i| {
+        const d = @abs(rgb[i] - orac_dec.data[i]);
+        if (d > max_abs) max_abs = d;
+        sum_abs += d;
+    }
+    std.debug.print("DECODE OUTPUT (n={d}):\n", .{n});
+    std.debug.print("  max abs diff:  {d}\n", .{max_abs});
+    std.debug.print("  mean abs diff: {d}\n", .{sum_abs / @as(f32, @floatFromInt(n))});
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    const alloc = std.heap.page_allocator;
+    const argv = init.args.vector;
+    if (argv.len < 3) {
+        std.debug.print("usage: sdzig-validate unet <weights_dir> <oracle_dir>\n", .{});
+        std.debug.print("       sdzig-validate vae <weights_dir> <oracle_vae_dir>\n", .{});
+        std.process.exit(1);
+    }
+    const mode = std.mem.span(argv[1]);
+
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    if (std.mem.eql(u8, mode, "unet")) {
+        if (argv.len < 4) {
+            std.debug.print("usage: sdzig-validate unet <weights_dir> <oracle_dir>\n", .{});
+            std.process.exit(1);
+        }
+        try runUnet(alloc, io, std.mem.span(argv[2]), std.mem.span(argv[3]));
+    } else if (std.mem.eql(u8, mode, "vae")) {
+        if (argv.len < 4) {
+            std.debug.print("usage: sdzig-validate vae <weights_dir> <oracle_vae_dir>\n", .{});
+            std.process.exit(1);
+        }
+        try runVae(alloc, io, std.mem.span(argv[2]), std.mem.span(argv[3]));
+    } else {
+        std.debug.print("unknown mode: {s}\n", .{mode});
+        std.process.exit(1);
+    }
 }

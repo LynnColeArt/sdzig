@@ -146,7 +146,7 @@ pub fn groupNormInPlace(
         }
         const inv_std = 1.0 / @sqrt(var_sum / @as(f32, @floatFromInt(per_group)) + eps);
         for (chunk, 0..) |*v, i| {
-            const ch = g * channels_per_group + (i % per_group) / spatial;
+            const ch = g * channels_per_group + i / spatial;
             v.* = (v.* - mean) * inv_std * weight[ch] + bias[ch];
         }
     }

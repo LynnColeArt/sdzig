@@ -4,11 +4,15 @@ zig-out/
 *.pdb
 .ref/weights/
 .ref/sd15_unet/
+.ref/sd15_vae/
 .ref/oracle_out/
+.ref/oracle_vae/
 .ref/*.pt
 .ref/*.bin
+.ref/*.safetensors.bak
 .ref/gn_*.bin
 .ref/ref060/__pycache__/
 .ref/*.sh
 .ref/test_out.txt
 .ref/*_header.json
+.ref/*.log

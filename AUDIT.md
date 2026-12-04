@@ -382,3 +382,75 @@ from the fp16 weights). `conv_in` is bit-exact. The UNet forward is now a
 **Still unverified:** VAE, text encoder, sampler end-to-end, and the full
 text2img pipeline against real weights. The UNet is validated; the remaining
 components still need the same treatment.
+
+## 8. VAE validation against torch oracle (2026-12-04, in progress)
+
+Setup: same recipe as the UNet. Real `vae.safetensors` (248 keys) loaded by
+the rewritten loader; diffusers 0.38 `AutoencoderKL` as torch oracle (weights
+loaded after mechanical rename `query/key/value/proj_attn` → `to_q/to_k/to_v/
+to_out.0`; structure is identical). Oracle at `.ref/oracle_vae/` from a
+256×256 seed-42 input image; encode + decode intermediates dumped via
+forward hooks.
+
+Structure pinned from v0.6.0 source + real header:
+- Encoder down blocks 0..2 each have a `downsamplers.0` conv (pad-0 asymmetric:
+  pad right/bottom +1, then stride-2 3×3); block 3 has none. Channels
+  128/256/512/512; 256px input → 32×32 latent grid.
+- Mid block: resnet0 → `AttentionBlock` (GN 32 eps 1e-6, single head, q/k/v
+  with bias, proj_attn, residual) → resnet1. Scale is `1/sqrt(sqrt(C))`
+  applied to q and k each; product equals `1/sqrt(C)`.
+- ResnetBlock2D order (v0.6.0): **GN1(in_c) → silu → conv1 → GN2(out_c) →
+  silu → conv2 → +residual**. GN1 weight has in_c entries, GN2 has out_c
+  (header-verified: `down_blocks.1.resnets.0.norm1.weight` is [128], norm2
+  [256]).
+- `quant_conv` 8→8 1×1 after encoder; SD1.5 latent = `quant_conv(moments)[0:4]`
+  (posterior mode). Decoder: `post_quant_conv` 4→4 1×1, conv_in 4→512, mid,
+  4 up-blocks (3 resnets each; resnet0 of blocks 2/3 has 1×1 conv_shortcut;
+  upsampler = nearest 2× + 3×3 conv pad 1 on blocks 0..2), conv_norm_out,
+  conv_out 128→3. Decode input divided by scaling_factor 0.18215.
+
+Bugs found and fixed during validation:
+1. **Resnet order was wrong** (conv→norm→silu→conv→norm→silu). Correct
+   v0.6.0 order is norm-first. This also explained the groupNorm channel
+   mismatch panic: GN1 must run over in_c channels, GN2 over out_c.
+2. **Attention double-scaling**: v0.6.0 scales q and k each by
+   `1/sqrt(sqrt(C))`; the shared attention kernel already applies
+   `1/sqrt(head_dim)` = `1/sqrt(C)`. Pre-scaling doubled the effective
+   factor (encoder mid attn was off by up to 33.9 before the fix).
+3. **Harness latent bug**: compared `moments[0:4]` against the oracle's
+   `latent.bin`, but the oracle (and the real pipeline) uses
+   `quant_conv(moments)[0:4]`. Fixed.
+4. **groupNormInPlace channel index**: `(i % per_group) / spatial` overflowed
+   the weight array on the last element of a group; now `i / spatial`.
+   (Identical formula as the UNet; the UNet tests never hit the overflow
+   case because of slice padding — fixed for both.)
+5. **Loader array sizes**: `enc_ds_w`/`dec_up_w` were `[3]` but indexed to 3;
+   now `[4]` with empty-slice sentinel for the last block.
+
+First-pass encode results (before fixes 1–3 landed): conv_in bit-exact;
+all down-block resnets/downsamples match to ≤0.005 max abs (values up to
+~50, i.e. fp16-weight noise); divergence started at the mid attention.
+
+**Final result after fixes (256×256 input, 32×32 latent):**
+
+| stage                  | max abs diff | mean abs diff |
+|------------------------|-------------:|--------------:|
+| enc_conv_in            |      0.000001 |      0.000000 |
+| enc down resnets/ds    |  ≤0.075 (vals ~50) | ≤0.0007 |
+| enc_mid.attn           |      0.081238 |      0.000830 |
+| enc_mid.resnet.1       |      0.110422 |      0.001061 |
+| enc_norm_out           |      0.007311 |      0.000033 |
+| moments / quant_moments|      0.006640 |      0.000170 |
+| latent (post-quant)    |      0.005442 |      0.000141 |
+| dec_conv_in            |      0.009695 |      0.000193 |
+| dec_mid.attn           |      0.011657 |      0.000175 |
+| dec up resnets/upsmpl  |  ≤0.37 (vals ~40) | ≤0.0018 |
+| dec_norm_out           |      0.006476 |      0.000053 |
+| **decoded RGB output** |  **0.001404** |  **0.000043** |
+
+All diffs are at the fp16-weight rounding level (weights are stored fp16,
+loaded to f32; torch oracle runs the same fp16 weights). The VAE encoder and
+decoder are now **faithful ports** of diffusers v0.6.0 `AutoencoderKL`.
+
+Note: the UNet `conv_norm_out` capture had the same post-silu artifact and
+was fixed the same way (record GN output pre-silu to match the torch hook).
