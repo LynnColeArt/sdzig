@@ -61,6 +61,7 @@ src/
   weights.zig     — WeightSet struct: loads .safetensors, maps f32 tensors by name
   safetensors.zig — minimal safetensors reader (JSON header + raw data)
   tokenizer.zig   — CLIP BPE tokenizer (vocab.txt load, byte-level BPE encode)
+  conv.zig        — tiled GEMM convolution for batch-one NCHW tensors
   unet.zig        — UNet forward: conv2d, groupnorm, resblock, attention blocks
   vae.zig         — VAE encoder/decoder forward
   sampler.zig     — DDIM loop + noise schedule (beta schedule from paper)
@@ -78,13 +79,12 @@ tests/
   a comptime-generic triple loop the Zig optimizer can vectorize; no
   heap, no dispatch. This is the same trick small inference engines use
   when they don't want BLAS.
-- Conv2d = im2col into a comptime-sized matrix + Mat mul. GroupNorm =
-  comptime-sized mean/var loops. All kernels are `inline` over the
-  channel dims when shapes are known.
+- `conv2d` views OIHW weights as a matrix with one row per output channel.
+  Each worker packs up to 64 kernel taps × 64 output pixels into a 16 KiB
+  stack buffer. A SIMD microkernel accumulates four output channels × 16
+  pixels at a time. Dense 1×1 convolutions can read the input planes directly.
+- GroupNorm computes the mean and variance over each channel group.
 - Attention: Q·Kᵀ → softmax → ·V over comptime-sized head matrices.
-- The 64×64×4 UNet runs as one big flat tensor; "tiling" happens by
-  processing the image in 8×8 blocks only where cache pressure demands
-  it (v1: measure first, tile later — documented as a follow-up).
 
 ## Weight loading
 

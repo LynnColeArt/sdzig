@@ -647,3 +647,16 @@ per-module cache fix above now makes prompt dependence appear end-to-end.
 - **CFG (guidance_scale > 1.0) is not implemented** (v1 is single-pass);
   this is what makes SD1.5 follow prompts strongly. Adding CFG doubles UNet
   cost per step but is essential for prompt fidelity.
+
+### Blocked GEMM convolution (2026-12-04)
+
+On the Ryzen 5 5600X, median time for a padded 3×3 convolution from 256
+to 256 channels at 64×64 was **579.5 ms** with the direct kernel at `df7d6fa` and
+**16.3 ms** with blocked GEMM (**35.6×**). Both used Zig 0.16.0
+ReleaseFast, 12 threads, the same seeded f32 input, weights and bias,
+and five timed calls after one warm-up. The full output buffers had the
+same hash.
+
+The real-weight UNet check against the saved PyTorch output gave a maximum
+absolute difference of 0.000196 (mean 0.0000323). The VAE encode/decode
+check at 256×256 gave an RGB maximum of 0.001405 (mean 0.0000426).

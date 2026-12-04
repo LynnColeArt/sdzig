@@ -1,9 +1,7 @@
-//! Conv2d kernels for the UNet/VAE. Runtime-sized buffers, NCHW layout.
-//!
-//! Design note: v1 uses direct convolution with explicit loops. Shapes vary
-//! with resolution so they stay runtime-sized. The inner accumulation loop is
-//! allocation-free and auto-vectorizes: padding is applied once up-front (zero
-//! border) so the hot loop has no per-tap boundary branches.
+//! Batch-one NCHW convolution for the UNet and VAE. The OIHW weights are
+//! already a row-major matrix. Pack input patches a cache tile at a time and
+//! multiply across adjacent output pixels, accumulating each dot product in
+//! input-channel, kernel-row, kernel-column order.
 
 const std = @import("std");
 
@@ -29,79 +27,151 @@ pub fn threadCount() usize {
     return std.Thread.getCpuCount() catch 1;
 }
 
-/// Argument bundle for a parallel conv worker. Each worker computes a contiguous
-/// range of output channels [oc_start, oc_end).
-const WorkerArgs = struct {
+const panel_cols = 64;
+const panel_depth = 64;
+const lanes = 16;
+const Vec = @Vector(lanes, f32);
+const Panel = [panel_depth * panel_cols]f32;
+const max_threads = 64;
+
+const Conv = struct {
     p: ConvParams,
-    in: []const f32,
+    input: []const f32,
     in_h: usize,
     in_w: usize,
     weight: []const f32,
     bias: ?[]const f32,
     out: []f32,
-    out_h: usize,
     out_w: usize,
-    padded: ?[]f32, // pre-padded input (when padding > 0)
-    ph: usize,
-    pw: usize,
-    oc_start: usize,
-    oc_end: usize,
-};
+    spatial: usize,
+    depth: usize,
 
-fn workerFn(args: *WorkerArgs) void {
-    const p = args.p;
-    const padded = args.padded;
-    for (args.oc_start..args.oc_end) |oc| {
-        const w_base = oc * p.in_c * p.k * p.k;
-        const b = if (args.bias) |bi| bi[oc] else 0;
-        const out_base = oc * args.out_h * args.out_w;
-        for (0..args.out_h) |oy| {
-            for (0..args.out_w) |ox| {
-                var acc: f32 = b;
-                if (padded) |pad| {
-                    const iy0 = oy * p.stride;
-                    const ix0 = ox * p.stride;
-                    for (0..p.in_c) |ic| {
-                        const in_base = ic * args.ph * args.pw;
-                        for (0..p.k) |ky| {
-                            const row: []const f32 = pad[in_base + (iy0 + ky) * args.pw + ix0 ..][0..p.k];
-                            const wrow: []const f32 = args.weight[w_base + (ic * p.k + ky) * p.k ..][0..p.k];
-                            for (row, wrow) |rv, wv| acc += rv * wv;
-                        }
-                    }
+    /// Lower one [depth, spatial] panel. Copy contiguous row interiors in
+    /// bulk. Border and strided samples use coordinates in the padded image.
+    fn pack(self: *const Conv, dest: *Panel, k0: usize, count: usize, pos: usize, cols: usize) void {
+        const p = self.p;
+        for (0..count) |i_k| {
+            const row = dest[i_k * panel_cols ..][0..panel_cols];
+            const k = k0 + i_k;
+            const ic = k / (p.k * p.k);
+            const ky = k / p.k % p.k;
+            const kx = k % p.k;
+            var oy = pos / self.out_w;
+            var ox = pos % self.out_w;
+            var done: usize = 0;
+            while (done < cols) {
+                const span = @min(cols - done, self.out_w - ox);
+                const dst = row[done..][0..span];
+                const y = oy * p.stride + ky;
+                const x = ox * p.stride + kx;
+                if (y < p.padding or y - p.padding >= self.in_h) {
+                    @memset(dst, 0);
                 } else {
-                    for (0..p.in_c) |ic| {
-                        const in_base = ic * args.in_h * args.in_w;
-                        for (0..p.k) |ky| {
-                            const iy_i = @as(isize, @intCast(oy * p.stride)) + @as(isize, @intCast(ky)) - @as(isize, @intCast(p.padding));
-                            if (iy_i < 0 or iy_i >= @as(isize, @intCast(args.in_h))) continue;
-                            const iy: usize = @intCast(iy_i);
-                            for (0..p.k) |kx| {
-                                const ix_i = @as(isize, @intCast(ox * p.stride)) + @as(isize, @intCast(kx)) - @as(isize, @intCast(p.padding));
-                                if (ix_i < 0 or ix_i >= @as(isize, @intCast(args.in_w))) continue;
-                                const ix: usize = @intCast(ix_i);
-                                acc += args.in[in_base + iy * args.in_w + ix] * args.weight[w_base + (ic * p.k + ky) * p.k + kx];
-                            }
+                    const base = (ic * self.in_h + (y - p.padding)) * self.in_w;
+                    if (p.stride == 1 and x >= p.padding and x - p.padding + span <= self.in_w) {
+                        @memcpy(dst, self.input[base + (x - p.padding) ..][0..span]);
+                    } else {
+                        for (dst, 0..) |*v, i| {
+                            const sx = x + i * p.stride;
+                            v.* = if (sx >= p.padding and sx - p.padding < self.in_w)
+                                self.input[base + (sx - p.padding)]
+                            else
+                                0;
                         }
                     }
                 }
-                args.out[out_base + oy * args.out_w + ox] = acc;
+                done += span;
+                ox = 0;
+                oy += 1;
+            }
+            // The final SIMD load may extend past the last output pixel.
+            @memset(row[cols..], 0);
+        }
+    }
+
+    /// Add W[rows, count] * B[count, lanes] to a register tile. Each input
+    /// vector is shared across output channels. Only the final spatial tile
+    /// needs a partial load/store of the output.
+    fn multiply(
+        self: *const Conv,
+        comptime rows: usize,
+        oc: usize,
+        pos: usize,
+        cols: usize,
+        k0: usize,
+        count: usize,
+        b: []const f32,
+        pitch: usize,
+    ) void {
+        var acc: [rows]Vec = undefined;
+        inline for (0..rows) |r| {
+            const dst = self.out[(oc + r) * self.spatial + pos ..][0..cols];
+            if (cols == lanes) {
+                acc[r] = dst[0..lanes].*;
+            } else {
+                var tmp = [_]f32{0} ** lanes;
+                @memcpy(tmp[0..cols], dst);
+                acc[r] = tmp;
+            }
+        }
+        for (0..count) |k| {
+            const inputs: Vec = b[k * pitch ..][0..lanes].*;
+            inline for (0..rows) |r| {
+                const w: Vec = @splat(self.weight[(oc + r) * self.depth + k0 + k]);
+                acc[r] += w * inputs;
+            }
+        }
+        inline for (0..rows) |r| {
+            const dst = self.out[(oc + r) * self.spatial + pos ..][0..cols];
+            const values: [lanes]f32 = acc[r];
+            @memcpy(dst, values[0..cols]);
+        }
+    }
+
+    fn tile(self: *const Conv, panel: *Panel, pos: usize, oc_start: usize, oc_end: usize) void {
+        const cols = @min(panel_cols, self.spatial - pos);
+        for (oc_start..oc_end) |oc| {
+            const dst = self.out[oc * self.spatial + pos ..][0..cols];
+            @memset(dst, if (self.bias) |bias| bias[oc] else 0);
+        }
+        const pointwise = self.p.k == 1 and self.p.stride == 1 and self.p.padding == 0;
+        var k0: usize = 0;
+        while (k0 < self.depth) : (k0 += panel_depth) {
+            const count = @min(panel_depth, self.depth - k0);
+            // For a dense 1x1 conv the input is already the right-hand matrix.
+            const direct = pointwise and cols % lanes == 0;
+            const pitch = if (direct) self.spatial else panel_cols;
+            const b = if (direct) self.input[k0 * self.spatial + pos ..] else blk: {
+                self.pack(panel, k0, count, pos, cols);
+                break :blk panel[0..];
+            };
+            var col: usize = 0;
+            while (col < cols) : (col += lanes) {
+                const n = @min(lanes, cols - col);
+                var oc = oc_start;
+                while (oc_end - oc >= 4) : (oc += 4) {
+                    self.multiply(4, oc, pos + col, n, k0, count, b[col..], pitch);
+                }
+                while (oc < oc_end) : (oc += 1) {
+                    self.multiply(1, oc, pos + col, n, k0, count, b[col..], pitch);
+                }
             }
         }
     }
-}
 
-/// Direct 2D convolution, NCHW, batch 1. Runtime-parameterized so channel
-/// counts and kernel sizes can vary per call site (UNet blocks differ).
-/// in:  [in_c, in_h, in_w]
-/// weight: [out_c, in_c, k, k]
-/// bias: [out_c] or null
-/// out: [out_c, out_h, out_w]
-///
-/// Parallelizes over output channels when out_c is large enough to benefit and
-/// more than one thread is available. Falls back to a single-threaded path for
-/// small convs (e.g. 1x1 pointwise, tiny channel counts) where spawn overhead
-/// would dominate.
+    fn run(self: *const Conv, first: usize, end: usize, channel_groups: usize) void {
+        var panel: Panel = undefined;
+        for (first..end) |job| {
+            const group = job % channel_groups;
+            const oc_start = group * self.p.out_c / channel_groups;
+            const oc_end = (group + 1) * self.p.out_c / channel_groups;
+            self.tile(&panel, (job / channel_groups) * panel_cols, oc_start, oc_end);
+        }
+    }
+};
+
+/// Batch-one cross-correlation. Input and output are contiguous CHW planes,
+/// weights are [out_c, in_c, k, k], and bias is optional per output channel.
 pub fn conv2d(
     p: ConvParams,
     in: []const f32,
@@ -111,296 +181,43 @@ pub fn conv2d(
     bias: ?[]const f32,
     out: []f32,
 ) void {
-    const out_h = (in_h + 2 * p.padding - p.k) / p.stride + 1;
-    const out_w = (in_w + 2 * p.padding - p.k) / p.stride + 1;
-
-    // Decide threading: only worth it when there are many output channels and
-    // enough total work. Heuristic: out_c >= 64 and out_h*out_w >= 256.
-    const work = p.out_c * out_h * out_w;
-    const nthreads_avail = threadCount();
-    const use_threads = nthreads_avail > 1 and p.out_c >= 64 and work >= 4096;
-
-    if (!use_threads) {
-        conv2dSerial(p, in, in_h, in_w, weight, bias, out);
-        return;
-    }
-
-    // Parallel over output channels: split [0, out_c) into contiguous ranges.
-    const nthreads = @min(nthreads_avail, p.out_c);
-    const chunk = (p.out_c + nthreads - 1) / nthreads;
-    var threads: [64]std.Thread = undefined;
-    var arg_blocks: [64]WorkerArgs = undefined;
-    var nspawned: usize = 0;
-    var spawned_ok = true;
-
-    var oc: usize = 0;
-    while (oc < p.out_c and nspawned < 64) {
-        const oc_end = @min(oc + chunk, p.out_c);
-        arg_blocks[nspawned] = .{
-            .p = p,
-            .in = in,
-            .in_h = in_h,
-            .in_w = in_w,
-            .weight = weight,
-            .bias = bias,
-            .out = out,
-            .out_h = out_h,
-            .out_w = out_w,
-            .padded = null,
-            .ph = 0,
-            .pw = 0,
-            .oc_start = oc,
-            .oc_end = oc_end,
-        };
-        if (std.Thread.spawn(.{}, workerFn, .{&arg_blocks[nspawned]})) |t| {
-            threads[nspawned] = t;
-            nspawned += 1;
-        } else |_| {
-            spawned_ok = false;
-            break;
-        }
-        oc = oc_end;
-    }
-
-    if (!spawned_ok or nspawned == 0) {
-        // Thread spawn failed: run everything on this thread.
-        if (nspawned > 0) {
-            for (threads[0..nspawned]) |t| t.join();
-        }
-        conv2dSerial(p, in, in_h, in_w, weight, bias, out);
-        return;
-    }
-
-    // Join all spawned threads (each computed a distinct output-channel range).
-    for (threads[0..nspawned]) |t| t.join();
-}
-
-/// Single-threaded conv2d (also the fallback path).
-fn conv2dSerial(
-    p: ConvParams,
-    in: []const f32,
-    in_h: usize,
-    in_w: usize,
-    weight: []const f32,
-    bias: ?[]const f32,
-    out: []f32,
-) void {
-    const out_h = (in_h + 2 * p.padding - p.k) / p.stride + 1;
-    const out_w = (in_w + 2 * p.padding - p.k) / p.stride + 1;
-    const kh = p.k;
-    const kw = p.k;
-
-    if (p.padding == 0 and p.stride == 1) {
-        conv2dNoPad(p, in, in_h, in_w, weight, bias, out);
-        return;
-    }
-
-    // Zero-pad the input once into a contiguous [in_c, in_h+2p, in_w+2p] buffer
-    // so the inner loop is branch-free.
-    const ph = in_h + 2 * p.padding;
-    const pw = in_w + 2 * p.padding;
-    const pad_len = p.in_c * ph * pw;
-    const padded = std.heap.page_allocator.alloc(f32, pad_len) catch {
-        // Fallback: boundary-checked path (only on OOM).
-        conv2dChecked(p, in, in_h, in_w, weight, bias, out);
-        return;
+    const out_w = outSize(in_w, p);
+    const spatial = outSize(in_h, p) * out_w;
+    if (p.out_c == 0 or spatial == 0) return;
+    const depth = p.in_c * p.k * p.k;
+    const conv = Conv{
+        .p = p,
+        .input = in,
+        .in_h = in_h,
+        .in_w = in_w,
+        .weight = weight,
+        .bias = bias,
+        .out = out,
+        .out_w = out_w,
+        .spatial = spatial,
+        .depth = depth,
     };
-    defer std.heap.page_allocator.free(padded);
-    @memset(padded, 0);
-    for (0..p.in_c) |ic| {
-        for (0..in_h) |y| {
-            const src = in[ic * in_h * in_w + y * in_w ..][0..in_w];
-            const dst = padded[ic * ph * pw + (y + p.padding) * pw + p.padding ..][0..in_w];
-            @memcpy(dst, src);
-        }
+
+    // Split by pixels so workers can reuse a packed panel across all output
+    // channels. Small latent maps can also split across channel groups.
+    const tiles = std.math.divCeil(usize, spatial, panel_cols) catch unreachable;
+    const macs = spatial *| p.out_c *| depth;
+    const wanted = @min(max_threads, @max(1, macs / (128 * 1024)), threadCount());
+    const groups_per_tile = std.math.divCeil(usize, wanted, tiles) catch unreachable;
+    const groups = @min(groups_per_tile, @max(1, p.out_c / 4));
+    const jobs = tiles * groups;
+    const workers = @min(wanted, jobs);
+    var threads: [max_threads - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    var first: usize = 0;
+    while (spawned + 1 < workers) : (spawned += 1) {
+        const end = (spawned + 1) * jobs / workers;
+        threads[spawned] = std.Thread.spawn(.{}, Conv.run, .{ &conv, first, end, groups }) catch break;
+        first = end;
     }
-
-    // Output-tile parallelism: split rows of the output across threads. Each
-    // worker reads the shared padded input and writes disjoint output rows.
-    // Disabled for now: measurements showed row tiling *slower* than the
-    // out_c-parallel path (38.5s vs 36.5s UNet step at 256x256) — likely
-    // thread-stack/page-fault overhead dominating at these conv sizes. The
-    // out_c path above already uses all cores for large convs; small convs
-    // stay serial where spawn cost would dominate anyway.
-
-    // SIMD inner loop: accumulate 8 taps per vector. kw is usually 3 (not a
-    // multiple of 8), so process full 8-vectors when kw >= 8 and fall back to
-    // scalar for the tail. Most SD convs are 3x3, so the scalar path dominates
-    // here; the vector path helps the 1x1/5x5 cases and any future larger k.
-    if (kw >= 8) {
-        const vkw = kw / 8;
-        for (0..p.out_c) |oc| {
-            const w_base = oc * p.in_c * kh * kw;
-            const b = if (bias) |bi| bi[oc] else 0;
-            const out_base = oc * out_h * out_w;
-            for (0..out_h) |oy| {
-                const iy0 = oy * p.stride;
-                for (0..out_w) |ox| {
-                    const ix0 = ox * p.stride;
-                    var accv: @Vector(8, f32) = @splat(0);
-                    for (0..p.in_c) |ic| {
-                        const in_base = ic * ph * pw;
-                        for (0..kh) |ky| {
-                            const row = padded[in_base + (iy0 + ky) * pw + ix0 ..];
-                            const wrow = weight[w_base + (ic * kh + ky) * kw ..];
-                            for (0..vkw) |vi| {
-                                accv += @as(@Vector(8, f32), row[vi * 8 ..][0..8].*) * @as(@Vector(8, f32), wrow[vi * 8 ..][0..8].*);
-                            }
-                            const tail = kw - vkw * 8;
-                            if (tail != 0) {
-                                var tacc: f32 = 0;
-                                for (vkw * 8..kw) |t| tacc += row[t] * wrow[t];
-                                accv[0] += tacc;
-                            }
-                        }
-                    }
-                    const acc: f32 = b + @reduce(.Add, accv);
-                    out[out_base + oy * out_w + ox] = acc;
-                }
-            }
-        }
-        return;
-    }
-
-    for (0..p.out_c) |oc| {
-        const w_base = oc * p.in_c * kh * kw;
-        const b = if (bias) |bi| bi[oc] else 0;
-        const out_base = oc * out_h * out_w;
-        for (0..out_h) |oy| {
-            const iy0 = oy * p.stride;
-            for (0..out_w) |ox| {
-                const ix0 = ox * p.stride;
-                var acc: f32 = b;
-                for (0..p.in_c) |ic| {
-                    const in_base = ic * ph * pw;
-                    for (0..kh) |ky| {
-                        const row: []const f32 = padded[in_base + (iy0 + ky) * pw + ix0 ..][0..kw];
-                        const wrow: []const f32 = weight[w_base + (ic * kh + ky) * kw ..][0..kw];
-                        for (row, wrow) |rv, wv| acc += rv * wv;
-                    }
-                }
-                out[out_base + oy * out_w + ox] = acc;
-            }
-        }
-    }
-}
-
-/// Args for a row-tiled conv worker (serial padded path).
-const RowArgs = struct {
-    p: ConvParams,
-    padded: []const f32,
-    ph: usize,
-    pw: usize,
-    weight: []const f32,
-    bias: ?[]const f32,
-    out: []f32,
-    out_h: usize,
-    out_w: usize,
-    oy_start: usize,
-    oy_end: usize,
-};
-
-fn rowWorkerFn(args: *RowArgs) void {
-    const p = args.p;
-    const kh = p.k;
-    const kw = p.k;
-    for (0..p.out_c) |oc| {
-        const w_base = oc * p.in_c * kh * kw;
-        const b = if (args.bias) |bi| bi[oc] else 0;
-        const out_base = oc * args.out_h * args.out_w;
-        for (args.oy_start..args.oy_end) |oy| {
-            const iy0 = oy * p.stride;
-            for (0..args.out_w) |ox| {
-                const ix0 = ox * p.stride;
-                var acc: f32 = b;
-                for (0..p.in_c) |ic| {
-                    const in_base = ic * args.ph * args.pw;
-                    for (0..kh) |ky| {
-                        const row: []const f32 = args.padded[in_base + (iy0 + ky) * args.pw + ix0 ..][0..kw];
-                        const wrow: []const f32 = args.weight[w_base + (ic * kh + ky) * kw ..][0..kw];
-                        for (row, wrow) |rv, wv| acc += rv * wv;
-                    }
-                }
-                args.out[out_base + oy * args.out_w + ox] = acc;
-            }
-        }
-    }
-}
-
-/// Fast path: no padding, stride 1. Input rows are already contiguous.
-fn conv2dNoPad(
-    p: ConvParams,
-    in: []const f32,
-    in_h: usize,
-    in_w: usize,
-    weight: []const f32,
-    bias: ?[]const f32,
-    out: []f32,
-) void {
-    const out_h = in_h - p.k + 1;
-    const out_w = in_w - p.k + 1;
-    const kh = p.k;
-    const kw = p.k;
-    for (0..p.out_c) |oc| {
-        const w_base = oc * p.in_c * kh * kw;
-        const b = if (bias) |bi| bi[oc] else 0;
-        const out_base = oc * out_h * out_w;
-        for (0..out_h) |oy| {
-            for (0..out_w) |ox| {
-                var acc: f32 = b;
-                for (0..p.in_c) |ic| {
-                    const in_base = ic * in_h * in_w;
-                    for (0..kh) |ky| {
-                        const row: []const f32 = in[in_base + (oy + ky) * in_w + ox ..][0..kw];
-                        const wrow: []const f32 = weight[w_base + (ic * kh + ky) * kw ..][0..kw];
-                        for (row, wrow) |rv, wv| acc += rv * wv;
-                    }
-                }
-                out[out_base + oy * out_w + ox] = acc;
-            }
-        }
-    }
-}
-
-/// Boundary-checked fallback (used only if padding allocation fails).
-fn conv2dChecked(
-    p: ConvParams,
-    in: []const f32,
-    in_h: usize,
-    in_w: usize,
-    weight: []const f32,
-    bias: ?[]const f32,
-    out: []f32,
-) void {
-    const out_h = (in_h + 2 * p.padding - p.k) / p.stride + 1;
-    const out_w = (in_w + 2 * p.padding - p.k) / p.stride + 1;
-    const kh = p.k;
-    const kw = p.k;
-    for (0..p.out_c) |oc| {
-        const w_base = oc * p.in_c * kh * kw;
-        const b = if (bias) |bi| bi[oc] else 0;
-        const out_base = oc * out_h * out_w;
-        for (0..out_h) |oy| {
-            for (0..out_w) |ox| {
-                var acc: f32 = b;
-                for (0..p.in_c) |ic| {
-                    const in_base = ic * in_h * in_w;
-                    for (0..kh) |ky| {
-                        const iy_i = @as(isize, @intCast(oy * p.stride)) + @as(isize, @intCast(ky)) - @as(isize, @intCast(p.padding));
-                        if (iy_i < 0 or iy_i >= @as(isize, @intCast(in_h))) continue;
-                        const iy: usize = @intCast(iy_i);
-                        for (0..kw) |kx| {
-                            const ix_i = @as(isize, @intCast(ox * p.stride)) + @as(isize, @intCast(kx)) - @as(isize, @intCast(p.padding));
-                            if (ix_i < 0 or ix_i >= @as(isize, @intCast(in_w))) continue;
-                            const ix: usize = @intCast(ix_i);
-                            acc += in[in_base + iy * in_w + ix] * weight[w_base + (ic * kh + ky) * kw + kx];
-                        }
-                    }
-                }
-                out[out_base + oy * out_w + ox] = acc;
-            }
-        }
-    }
+    // The caller owns the final range and any ranges left after a spawn failure.
+    conv.run(first, jobs, groups);
+    for (threads[0..spawned]) |thread| thread.join();
 }
 
 /// Output size helper so callers can preallocate.
@@ -483,4 +300,69 @@ test "conv2d 3x3 stride 2 pad 1 (downsample config)" {
     try std.testing.expectEqual(@as(f32, 57), out[2]);
     // out[3] = window at (1,1)..(3,3): valid (1,1)..(3,3) = 6+7+8+10+11+12+14+15+16 = 99
     try std.testing.expectEqual(@as(f32, 99), out[3]);
+}
+
+/// Compare every output to scalar cross-correlation. Binary fractions keep
+/// the reference dot products exact, including the multi-panel reductions.
+fn checkAgainstScalar(p: ConvParams, h: usize, w: usize, with_bias: bool, threads: usize) !void {
+    const a = std.testing.allocator;
+    const input = try a.alloc(f32, p.in_c * h * w);
+    defer a.free(input);
+    const weights = try a.alloc(f32, p.out_c * p.in_c * p.k * p.k);
+    defer a.free(weights);
+    const bias = try a.alloc(f32, p.out_c);
+    defer a.free(bias);
+    var prng = std.Random.DefaultPrng.init(23);
+    for ([_][]f32{ input, weights, bias }) |buf| {
+        for (buf) |*v| v.* = @as(f32, @floatFromInt(prng.random().intRangeAtMost(i8, -15, 15))) / 16;
+    }
+    const oh = outSize(h, p);
+    const ow = outSize(w, p);
+    const result = try a.alloc(f32, p.out_c * oh * ow);
+    defer a.free(result);
+    @memset(result, std.math.nan(f32));
+
+    const previous = thread_count_override;
+    defer thread_count_override = previous;
+    setThreadCount(threads);
+    conv2d(p, input, h, w, weights, if (with_bias) bias else null, result);
+
+    for (0..p.out_c) |oc| {
+        for (0..oh) |oy| {
+            for (0..ow) |ox| {
+                var expected: f32 = if (with_bias) bias[oc] else 0;
+                for (0..p.in_c) |ic| {
+                    for (0..p.k) |ky| {
+                        const iy: isize = @as(isize, @intCast(oy * p.stride + ky)) - @as(isize, @intCast(p.padding));
+                        if (iy < 0 or iy >= h) continue;
+                        for (0..p.k) |kx| {
+                            const ix: isize = @as(isize, @intCast(ox * p.stride + kx)) - @as(isize, @intCast(p.padding));
+                            if (ix < 0 or ix >= w) continue;
+                            const src = (ic * h + @as(usize, @intCast(iy))) * w + @as(usize, @intCast(ix));
+                            const tap = ((oc * p.in_c + ic) * p.k + ky) * p.k + kx;
+                            expected += input[src] * weights[tap];
+                        }
+                    }
+                }
+                try std.testing.expectEqual(expected, result[(oc * oh + oy) * ow + ox]);
+            }
+        }
+    }
+}
+
+test "GEMM convolution handles spatial, channel and reduction tails" {
+    try checkAgainstScalar(.{ .in_c = 9, .out_c = 7, .k = 3, .padding = 1 }, 7, 19, true, 1);
+    try checkAgainstScalar(.{ .in_c = 6, .out_c = 5, .k = 4, .padding = 3, .stride = 2 }, 7, 31, false, 1);
+    try checkAgainstScalar(.{ .in_c = 5, .out_c = 3, .k = 5 }, 8, 22, true, 1);
+    try checkAgainstScalar(.{ .in_c = 2, .out_c = 5, .k = 1, .padding = 3, .stride = 2 }, 2, 1, true, 1);
+}
+
+test "pointwise GEMM reads dense planes and packs the short final vector" {
+    try checkAgainstScalar(.{ .in_c = 67, .out_c = 9, .k = 1 }, 5, 29, false, 1);
+}
+
+test "GEMM convolution covers every output with multiple workers and oversized thread requests" {
+    const params: ConvParams = .{ .in_c = 77, .out_c = 131, .k = 3, .padding = 1 };
+    try checkAgainstScalar(params, 9, 11, true, 3);
+    try checkAgainstScalar(params, 9, 11, true, 128);
 }
