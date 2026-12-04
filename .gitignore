@@ -16,3 +16,12 @@ zig-out/
 .ref/test_out.txt
 .ref/*_header.json
 .ref/*.log
+.ref/hf_cache/
+.ref/models--*/
+.ref/oracle_te/
+.ref/oracle_te_bidir/
+.ref/sd15_text_encoder/
+.ref/sd15_tokenizer/
+.ref/sd15_vae_renamed.safetensors
+.ref/CACHEDIR.TAG
+.ref/b2u.zig.txt

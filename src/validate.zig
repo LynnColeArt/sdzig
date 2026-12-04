@@ -285,6 +285,39 @@ fn runTe(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle_t
     }
 }
 
+fn runTok(alloc: std.mem.Allocator, io: std.Io, vocab_path: []const u8, oracle_ids_path: []const u8, prompt: []const u8) !void {
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, vocab_path, alloc, .limited(64 * 1024 * 1024));
+    var tok = try sd.tokenizer.Tokenizer.load(alloc, content);
+    defer tok.deinit();
+
+    // Read oracle input_ids (stored as f32, shape [1, 77])
+    const ids_file = try readF32File(io, alloc, oracle_ids_path);
+    const seq = ids_file.shape[1];
+    const oracle_ids = try alloc.alloc(u32, seq);
+    for (0..seq) |i| oracle_ids[i] = @intFromFloat(ids_file.data[i]);
+
+    const zig_ids = try tok.encode(prompt);
+    defer alloc.free(zig_ids);
+
+    std.debug.print("prompt: {s}\n", .{prompt});
+    std.debug.print("oracle ids (n={d}):\n", .{seq});
+    for (oracle_ids) |id| std.debug.print("{d} ", .{id});
+    std.debug.print("\nzig    ids (n={d}):\n", .{zig_ids.len});
+    for (zig_ids) |id| std.debug.print("{d} ", .{id});
+    std.debug.print("\n", .{});
+
+    // Compare
+    var mismatch: usize = 0;
+    const n = @min(seq, zig_ids.len);
+    for (0..n) |i| {
+        if (oracle_ids[i] != zig_ids[i]) {
+            if (mismatch < 10) std.debug.print("  token {d}: oracle={d} zig={d}\n", .{ i, oracle_ids[i], zig_ids[i] });
+            mismatch += 1;
+        }
+    }
+    std.debug.print("mismatches: {d}/{d}\n", .{ mismatch, n });
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const alloc = std.heap.page_allocator;
     const argv = init.args.vector;
@@ -318,6 +351,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
             std.process.exit(1);
         }
         try runTe(alloc, io, std.mem.span(argv[2]), std.mem.span(argv[3]));
+    } else if (std.mem.eql(u8, mode, "tok")) {
+        if (argv.len < 5) {
+            std.debug.print("usage: sdzig-validate tok <vocab_path> <oracle_ids_path> <prompt>\n", .{});
+            std.process.exit(1);
+        }
+        try runTok(alloc, io, std.mem.span(argv[2]), std.mem.span(argv[3]), std.mem.span(argv[4]));
     } else {
         std.debug.print("unknown mode: {s}\n", .{mode});
         std.process.exit(1);
