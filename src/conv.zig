@@ -15,8 +15,17 @@ pub const ConvParams = struct {
     padding: usize = 0,
 };
 
-/// Number of worker threads for parallel conv (runtime query).
+/// Number of worker threads for parallel conv. Settable at runtime via
+/// setThreadCount (the CLI wires SDZIG_THREADS to this); defaults to the
+/// CPU count.
+var thread_count_override: ?usize = null;
+
+pub fn setThreadCount(n: usize) void {
+    thread_count_override = if (n == 0) null else n;
+}
+
 pub fn threadCount() usize {
+    if (thread_count_override) |n| return n;
     return std.Thread.getCpuCount() catch 1;
 }
 
@@ -64,11 +73,13 @@ fn workerFn(args: *WorkerArgs) void {
                     for (0..p.in_c) |ic| {
                         const in_base = ic * args.in_h * args.in_w;
                         for (0..p.k) |ky| {
-                            const iy = oy * p.stride + ky;
-                            if (iy >= args.in_h) continue;
+                            const iy_i = @as(isize, @intCast(oy * p.stride)) + @as(isize, @intCast(ky)) - @as(isize, @intCast(p.padding));
+                            if (iy_i < 0 or iy_i >= @as(isize, @intCast(args.in_h))) continue;
+                            const iy: usize = @intCast(iy_i);
                             for (0..p.k) |kx| {
-                                const ix = ox * p.stride + kx;
-                                if (ix >= args.in_w) continue;
+                                const ix_i = @as(isize, @intCast(ox * p.stride)) + @as(isize, @intCast(kx)) - @as(isize, @intCast(p.padding));
+                                if (ix_i < 0 or ix_i >= @as(isize, @intCast(args.in_w))) continue;
+                                const ix: usize = @intCast(ix_i);
                                 acc += args.in[in_base + iy * args.in_w + ix] * args.weight[w_base + (ic * p.k + ky) * p.k + kx];
                             }
                         }
@@ -114,29 +125,7 @@ pub fn conv2d(
         return;
     }
 
-    // Pre-pad the input once (shared read-only across workers).
-    var padded_buf: ?[]f32 = null;
-    var ph: usize = in_h;
-    var pw: usize = in_w;
-    if (p.padding > 0) {
-        ph = in_h + 2 * p.padding;
-        pw = in_w + 2 * p.padding;
-        const pad_len = p.in_c * ph * pw;
-        const pad = std.heap.page_allocator.alloc(f32, pad_len) catch {
-            conv2dSerial(p, in, in_h, in_w, weight, bias, out);
-            return;
-        };
-        @memset(pad, 0);
-        for (0..p.in_c) |ic| {
-            for (0..in_h) |y| {
-                const src = in[ic * in_h * in_w + y * in_w ..][0..in_w];
-                const dst = pad[ic * ph * pw + (y + p.padding) * pw + p.padding ..][0..in_w];
-                @memcpy(dst, src);
-            }
-        }
-        padded_buf = pad;
-    }
-
+    // Parallel over output channels: split [0, out_c) into contiguous ranges.
     const nthreads = @min(nthreads_avail, p.out_c);
     const chunk = (p.out_c + nthreads - 1) / nthreads;
     var threads: [64]std.Thread = undefined;
@@ -157,9 +146,9 @@ pub fn conv2d(
             .out = out,
             .out_h = out_h,
             .out_w = out_w,
-            .padded = padded_buf,
-            .ph = ph,
-            .pw = pw,
+            .padded = null,
+            .ph = 0,
+            .pw = 0,
             .oc_start = oc,
             .oc_end = oc_end,
         };
@@ -178,14 +167,12 @@ pub fn conv2d(
         if (nspawned > 0) {
             for (threads[0..nspawned]) |t| t.join();
         }
-        if (padded_buf) |pad| std.heap.page_allocator.free(pad);
         conv2dSerial(p, in, in_h, in_w, weight, bias, out);
         return;
     }
 
     // Join all spawned threads (each computed a distinct output-channel range).
     for (threads[0..nspawned]) |t| t.join();
-    if (padded_buf) |pad| std.heap.page_allocator.free(pad);
 }
 
 /// Single-threaded conv2d (also the fallback path).
@@ -228,6 +215,53 @@ fn conv2dSerial(
         }
     }
 
+    // Output-tile parallelism: split rows of the output across threads. Each
+    // worker reads the shared padded input and writes disjoint output rows.
+    // Disabled for now: measurements showed row tiling *slower* than the
+    // out_c-parallel path (38.5s vs 36.5s UNet step at 256x256) — likely
+    // thread-stack/page-fault overhead dominating at these conv sizes. The
+    // out_c path above already uses all cores for large convs; small convs
+    // stay serial where spawn cost would dominate anyway.
+
+    // SIMD inner loop: accumulate 8 taps per vector. kw is usually 3 (not a
+    // multiple of 8), so process full 8-vectors when kw >= 8 and fall back to
+    // scalar for the tail. Most SD convs are 3x3, so the scalar path dominates
+    // here; the vector path helps the 1x1/5x5 cases and any future larger k.
+    if (kw >= 8) {
+        const vkw = kw / 8;
+        for (0..p.out_c) |oc| {
+            const w_base = oc * p.in_c * kh * kw;
+            const b = if (bias) |bi| bi[oc] else 0;
+            const out_base = oc * out_h * out_w;
+            for (0..out_h) |oy| {
+                const iy0 = oy * p.stride;
+                for (0..out_w) |ox| {
+                    const ix0 = ox * p.stride;
+                    var accv: @Vector(8, f32) = @splat(0);
+                    for (0..p.in_c) |ic| {
+                        const in_base = ic * ph * pw;
+                        for (0..kh) |ky| {
+                            const row = padded[in_base + (iy0 + ky) * pw + ix0 ..];
+                            const wrow = weight[w_base + (ic * kh + ky) * kw ..];
+                            for (0..vkw) |vi| {
+                                accv += @as(@Vector(8, f32), row[vi * 8 ..][0..8].*) * @as(@Vector(8, f32), wrow[vi * 8 ..][0..8].*);
+                            }
+                            const tail = kw - vkw * 8;
+                            if (tail != 0) {
+                                var tacc: f32 = 0;
+                                for (vkw * 8..kw) |t| tacc += row[t] * wrow[t];
+                                accv[0] += tacc;
+                            }
+                        }
+                    }
+                    const acc: f32 = b + @reduce(.Add, accv);
+                    out[out_base + oy * out_w + ox] = acc;
+                }
+            }
+        }
+        return;
+    }
+
     for (0..p.out_c) |oc| {
         const w_base = oc * p.in_c * kh * kw;
         const b = if (bias) |bi| bi[oc] else 0;
@@ -246,6 +280,48 @@ fn conv2dSerial(
                     }
                 }
                 out[out_base + oy * out_w + ox] = acc;
+            }
+        }
+    }
+}
+
+/// Args for a row-tiled conv worker (serial padded path).
+const RowArgs = struct {
+    p: ConvParams,
+    padded: []const f32,
+    ph: usize,
+    pw: usize,
+    weight: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+    out_h: usize,
+    out_w: usize,
+    oy_start: usize,
+    oy_end: usize,
+};
+
+fn rowWorkerFn(args: *RowArgs) void {
+    const p = args.p;
+    const kh = p.k;
+    const kw = p.k;
+    for (0..p.out_c) |oc| {
+        const w_base = oc * p.in_c * kh * kw;
+        const b = if (args.bias) |bi| bi[oc] else 0;
+        const out_base = oc * args.out_h * args.out_w;
+        for (args.oy_start..args.oy_end) |oy| {
+            const iy0 = oy * p.stride;
+            for (0..args.out_w) |ox| {
+                const ix0 = ox * p.stride;
+                var acc: f32 = b;
+                for (0..p.in_c) |ic| {
+                    const in_base = ic * args.ph * args.pw;
+                    for (0..kh) |ky| {
+                        const row: []const f32 = args.padded[in_base + (iy0 + ky) * args.pw + ix0 ..][0..kw];
+                        const wrow: []const f32 = args.weight[w_base + (ic * kh + ky) * kw ..][0..kw];
+                        for (row, wrow) |rv, wv| acc += rv * wv;
+                    }
+                }
+                args.out[out_base + oy * args.out_w + ox] = acc;
             }
         }
     }

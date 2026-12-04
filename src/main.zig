@@ -20,6 +20,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const height = if (argv.len > 7) std.fmt.parseInt(usize, std.mem.span(argv[7]), 10) catch 512 else 512;
     const seed = if (argv.len > 8) std.fmt.parseInt(u64, std.mem.span(argv[8]), 10) catch 42 else 42;
 
+    // Optional: SDZIG_DBG_LATENT=<path> dumps the post-DDIM latent to a file.
+    if (std.process.Environ.getPosix(init.environ, "SDZIG_DBG_LATENT")) |env_val| {
+        sd.pipeline.debug_latent_path = env_val;
+    }
+    // Optional: SDZIG_DBG_EMB=<path> dumps the text embedding to a file.
+    if (std.process.Environ.getPosix(init.environ, "SDZIG_DBG_EMB")) |env_val| {
+        sd.pipeline.debug_emb_path = env_val;
+    }
+
+    // Optional thread-count override: SDZIG_THREADS=<n> (0 or unset = auto).
+    if (std.process.Environ.getPosix(init.environ, "SDZIG_THREADS")) |env_val| {
+        if (std.fmt.parseInt(usize, env_val, 10)) |n| {
+            sd.conv.setThreadCount(n);
+        } else |_| {}
+    }
+
+
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();

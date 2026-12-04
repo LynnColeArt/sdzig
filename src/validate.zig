@@ -99,7 +99,7 @@ fn runUnet(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle
     // Capture intermediates for stage-by-stage comparison
     var cap = unet.Capture.init(alloc);
     defer cap.deinit();
-    try unet.forwardWithCapturePublic(&scratch, uw, input, out, &cap);
+    try unet.forwardWithCapturePublic(&scratch, uw, alloc, input, out, &cap);
     std.debug.print("sdzig output: {d} elements\n", .{out.len});
 
     // Compare each captured intermediate against the oracle dump

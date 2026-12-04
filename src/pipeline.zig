@@ -25,6 +25,11 @@ pub const Text2ImgOptions = struct {
     guidance_scale: f32 = 1.0, // v1: single pass (CFG requires double UNet cost)
 };
 
+/// Optional path (set via SDZIG_DBG_LATENT) to dump the post-DDIM latent.
+pub var debug_latent_path: ?[]const u8 = null;
+/// Optional path (set via SDZIG_DBG_EMB) to dump the text embedding.
+pub var debug_emb_path: ?[]const u8 = null;
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -82,8 +87,17 @@ pub const Context = struct {
         const latent_w = lw.width / 8;
         const latent_n = 4 * latent_h * latent_w;
 
-        // 1. text embeddings
-        const text_emb = try self.embedPrompt(&scratch, prompt);
+        // 1. text embeddings (own scratch: freed before the DDIM loop so the
+        // per-run arena does not accumulate every step's intermediates)
+        var te_scratch = unet_mod.Scratch.init(self.allocator);
+        defer te_scratch.deinit();
+        const text_emb = try self.embedPrompt(&te_scratch, prompt);
+        if (debug_emb_path) |dbg_path| {
+            const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
+            defer df.close(self.io);
+            try df.writeStreamingAll(self.io, std.mem.sliceAsBytes(text_emb));
+            std.debug.print("[dbg] dumped embedding to {s}\n", .{dbg_path});
+        }
         std.debug.print("[timing] text encoder: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         const t1 = std.Io.Timestamp.now(self.io, .real);
 
@@ -100,7 +114,9 @@ pub const Context = struct {
         std.debug.print("[timing] unet weights: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         const t2 = std.Io.Timestamp.now(self.io, .real);
 
-        // 4. DDIM loop
+        // 4. DDIM loop. A fresh scratch per step keeps peak memory at one
+        // step's intermediates and avoids arena growth across steps; the
+        // reset cost is negligible next to a forward pass.
         const step_dt = @as(f32, @floatFromInt(sampler_mod.num_train_timesteps)) / @as(f32, @floatFromInt(opts.steps));
         var t_f: f32 = @floatFromInt(sampler_mod.num_train_timesteps - 1);
         const out_buf = try alloc.alloc(f32, latent_n);
@@ -113,13 +129,21 @@ pub const Context = struct {
                 .text_emb = text_emb,
                 .text_seq = tokenizer_mod.Tokenizer.context_length,
             };
+            var step_scratch = unet_mod.Scratch.init(self.allocator);
             const ts = std.Io.Timestamp.now(self.io, .real);
-            try unet_mod.forward(&scratch, uw, input, out_buf);
+            try unet_mod.forward(&step_scratch, uw, self.allocator, input, out_buf);
             std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
             sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, x);
             t_f -= step_dt;
+            step_scratch.deinit();
         }
         std.debug.print("[timing] ddimer total: {d}ms\n", .{t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+        if (debug_latent_path) |dbg_path| {
+            const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
+            defer df.close(self.io);
+            try df.writeStreamingAll(self.io, std.mem.sliceAsBytes(x));
+            std.debug.print("[dbg] dumped latent to {s}\n", .{dbg_path});
+        }
         const t3 = std.Io.Timestamp.now(self.io, .real);
 
         // 5. VAE decode (undo latent scaling first)
@@ -203,16 +227,16 @@ fn loadAttnWeights(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix:
     };
 }
 
-fn loadUnetWeights(ctx: *Context, alloc: std.mem.Allocator) !*const unet_mod.Weights {
+fn loadUnetWeights(ctx: *Context, alloc: std.mem.Allocator) !*unet_mod.Weights {
     return loadUnetWeightsPublic(&ctx.ws, alloc);
 }
 
 /// Public loader used by the validation harness (and potentially embedders).
-pub fn loadUnetWeightsPublic(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*const unet_mod.Weights {
+pub fn loadUnetWeightsPublic(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*unet_mod.Weights {
     return loadUnetWeightsImpl(ws, alloc);
 }
 
-fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*const unet_mod.Weights {
+fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*unet_mod.Weights {
     var uw_mut = try alloc.create(unet_mod.Weights);
     uw_mut.* = .{
         .conv_in_w = try ws.get("conv_in.weight"),

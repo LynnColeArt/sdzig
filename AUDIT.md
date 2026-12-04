@@ -498,3 +498,130 @@ canonical CLIP ViT-L/14 text encoder.
 restores bidirectional CLIP text attention (the pre-5.x behavior), the original
 (causal) oracle will also match. Our implementation targets the canonical
 bidirectional architecture, which is what SD1.5 was trained with.
+
+---
+
+## 10. Tokenizer validation
+
+**What was run:** `sdzig-validate tok <vocab_clip.txt> <oracle_ids.bin> "<prompt>"`
+compares Zig's CLIP BPE token ids against the HF `CLIPTokenizer` output dumped
+by the oracle (`.ref/oracle_te/input_ids.bin`, prompt "a photo of an astronaut
+riding a horse on mars", 77 tokens incl. padding).
+
+**Result:** **0 / 77 token mismatches.** Zig produces
+`49406 320 1125 539 550 18376 6765 320 4558 525 7496` + `49407` pads to 77,
+byte-identical to the HF tokenizer.
+
+**Implementation notes** (see `src/tokenizer.zig`):
+- Full CLIP BPE: `byte_to_unicode` table (256 entries), pre-tokenizer regex
+  (`<|startoftext|>|<|endoftext|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+`),
+  byte-level unicode mapping, `</w>` appended to the last symbol *before*
+  merges, lowest-rank pairwise merging, vocab lookup, pad with end_token 49407.
+- **`[\p{N}]` is a single digit**, not `[\p{N}]+`: each digit is its own
+  pre-token ("hello123" → hello, 1, 2, 3). Matches HF behavior.
+- 36/36 unit tests pass (parser, merges, contraction handling, padding).
+
+**Unverified:** prompts with digits or unusual contractions were not compared
+against HF (the validation prompt has neither). The pre-tokenizer handles both
+per the regex spec, but a digit-heavy prompt sweep vs HF remains TODO.
+
+---
+
+## 11. Performance work (post-validation)
+
+After the numerical validation batches, the pipeline was far too slow for the
+768×768 target. Measured on a 6-core Ryzen 5600X (12 threads), f32, CPU-only.
+
+### Baseline (Debug build, 64×64 / 1 step)
+| stage | time |
+|-------|-----:|
+| text encoder | 4.1 s |
+| unet weights load | 2.7 s |
+| unet step | 5.2 s |
+| vae decode | 18.2 s |
+| **total** | **30 s** |
+
+### Fixes applied (commit `d7a753c` + follow-ups)
+1. **ReleaseFast default** (was Debug): ~20–50× kernel speedup.
+2. **Threaded conv2d**: parallelize over output channels (≥64 channels and
+   ≥4096 output elements), workers compute disjoint channel ranges over a
+   shared read-only padded input. `SDZIG_THREADS=<n>` overrides the count.
+3. **conv2d padding hoisted**: zero-pad once into a contiguous buffer so the
+   inner accumulation loop is branch-free; separate no-pad fast path and
+   boundary-checked OOM fallback.
+4. **Weight-conversion memoization**: safetensors stores fp16; converting on
+   every `get` made weight loading dominate short runs. Now cached per name.
+5. **Cross-attention K/V cache**: the text embedding is constant across DDIM
+   steps; K/V projections are computed once per attention module and cached.
+   Two correctness fixes were needed (see below): the cache must live on the
+   module (`AttnW`), not shared across blocks, and must be keyed on the text
+   embedding *content*, not just shape.
+6. **SIMD kernels** (`@Vector(8, f32)`): `linearRows` GEMV, attention score
+   dots, proj_out. UNet step 38 s → 20 s at 256×256.
+7. **Per-step scratch reset**: fresh arena per DDIM step bounds peak memory.
+
+### Measured (256×256, 3 steps, ReleaseFast, 12 threads)
+| stage | before | after |
+|-------|-------:|------:|
+| unet step | 38 s | **20 s** |
+| vae decode | 112 s | 112 s |
+| **total** | 234 s | **182 s** |
+
+Threading A/B (1 step, 256×256): 1 thread = 344 s, 12 threads = 157 s
+(**2.2×** from parallelism alone).
+
+### Kernel throughput (standalone bench, `.ref/perf_bench.zig`)
+| kernel | GFLOP/s |
+|--------|--------:|
+| attention (batched, seq 4096, d 40) | 2.1 |
+| conv 256ch 3×3 @ 64×64 | 4.4 |
+
+These are low for the hardware (several hundred GFLOP/s achievable); the
+remaining gap is scalar memory access patterns and the lack of a blocked/GEMM
+kernel. **This is the primary remaining performance lever** for 768×768.
+
+### Correctness after perf changes
+- UNet oracle re-validation: final max abs diff **0.000196**, mean
+  **0.000032** — identical to §7 (threaded + SIMD conv/attention preserve
+  numerics; each output element computed with the same operation order).
+- TE re-validation: max abs diff **0.0000377** — unchanged (§9).
+- 36/36 unit tests pass.
+
+### Bugs found and fixed during perf work (oracle-caught, not unit-tested)
+1. **conv2d threaded boundary branch dropped the padding offset.** The
+   workers' boundary-checked path computed `iy = oy*stride + ky` without
+   subtracting `padding`, so every padded pixel at the image edge read the
+   wrong input row. Unit tests never caught it (small convs don't take the
+   threaded path); the UNet oracle validation failed with max diff 0.96 until
+   fixed (`iy_i = oy*stride + ky - padding`, with an isize-safe bounds check).
+2. **Cross-attention K/V cache was shared across attention modules.** The
+   first version cached on `Weights` keyed only on `(dim, text_seq)`, so
+   module A's K/V leaked into module B (each block has distinct `a2_k`/`a2_v`
+   weights). Moved to `AttnW` (per-module).
+3. **Cross-attention K/V cache ignored text identity.** Even per-module, the
+   cache key `(dim, text_seq)` meant two *different prompts* in one process
+   reused the first prompt's K/V — the second generation was bit-identical to
+   the first. Now keyed on an FNV-1a hash of the embedding bytes
+   (`CrossKVCache.content_hash`). This is required for Acamorph, which reuses
+   one `Context` across many prompts. Verified: two prompts in one process now
+   differ (max 0.0014 at the UNet output, matching a fresh-weights run).
+
+### End-to-end prompt dependence (investigated 2026-12-04)
+At 25 steps with `guidance_scale=1.0` (no CFG), the reference diffusers
+pipeline itself shows only weak prompt dependence: two very different prompts
+("a purple elephant flying over a neon city at night" vs "a bowl of soup on a
+wooden table in daylight") differ by mean 0.0011 / max 0.0063 in the final
+latent, and the decoded images are low-contrast (std ≈ 15). This is expected
+for CFG=1.0 — classifier-free guidance is what makes SD1.5 follow prompts
+strongly. The Zig pipeline's cross-attention is verified bit-exact against the
+oracle's `attn2` output (max diff 0.000000) on identical inputs, and the
+per-module cache fix above now makes prompt dependence appear end-to-end.
+
+### Unverified / remaining
+- **768×768 end-to-end** not yet run (latency projected from 256×256 scaling;
+  attention is O(n²) so 768 will be substantially slower than 256).
+- VAE decode is now the dominant cost at 256×256 (112 s of 182 s); its
+  convs are 512/256-channel at high resolution and would benefit most from
+  the blocked-GEMM kernel work.
+- Text encoder (4.3 s) and weight load (3.8 s) are now non-trivial fractions
+  of short runs; both are single-threaded and could be parallelized.

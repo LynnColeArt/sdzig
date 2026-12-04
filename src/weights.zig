@@ -8,6 +8,11 @@ pub const WeightSet = struct {
     readers: std.array_list.Managed(safetensors.Reader),
     allocator: std.mem.Allocator,
     io: std.Io,
+    /// Memoized tensor conversions (name -> f32). The safetensors files store
+    /// fp16; converting on every `get` made weight loading dominate short
+    /// runs (2.5s per image). Converted slices live in this arena, valid for
+    /// the WeightSet's lifetime.
+    cache: std.StringHashMap([]f32),
 
     pub fn loadDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !WeightSet {
         var readers = std.array_list.Managed(safetensors.Reader).init(allocator);
@@ -40,7 +45,12 @@ pub const WeightSet = struct {
             return error.NoWeights;
         }
 
-        return .{ .readers = readers, .allocator = allocator, .io = io };
+        return .{
+            .readers = readers,
+            .allocator = allocator,
+            .io = io,
+            .cache = std.StringHashMap([]f32).init(allocator),
+        };
     }
 
     pub fn deinit(self: *WeightSet) void {
@@ -49,15 +59,23 @@ pub const WeightSet = struct {
             rr.deinit();
         }
         self.readers.deinit();
+        var cit = self.cache.valueIterator();
+        while (cit.next()) |v| self.allocator.free(v.*);
+        self.cache.deinit();
         self.* = undefined;
     }
 
     /// Find a tensor by name across all files. Returns f32 slice (converted
-    /// if needed; valid until WeightSet.deinit).
+    /// if needed; valid until WeightSet.deinit). Converted tensors are
+    /// memoized so repeated `get` calls are O(1) after the first.
     pub fn get(self: *WeightSet, name: []const u8) ![]f32 {
+        if (self.cache.get(name)) |cached| return cached;
         for (self.readers.items) |*reader| {
             if (reader.get(name)) |meta| {
-                return try reader.f32Slice(meta);
+                const converted = try reader.f32Slice(meta);
+                const duped = try self.allocator.dupe(f32, converted);
+                try self.cache.put(try self.allocator.dupe(u8, name), duped);
+                return duped;
             }
         }
         std.debug.print("weights: tensor '{s}' not found\n", .{name});
@@ -68,9 +86,13 @@ pub const WeightSet = struct {
     /// absent. Use for tensors that vary between checkpoint variants
     /// (e.g. conv_norm vs group_norm naming).
     pub fn getOptional(self: *WeightSet, name: []const u8) !?[]f32 {
+        if (self.cache.get(name)) |cached| return cached;
         for (self.readers.items) |*reader| {
             if (reader.get(name)) |meta| {
-                return try reader.f32Slice(meta);
+                const converted = try reader.f32Slice(meta);
+                const duped = try self.allocator.dupe(f32, converted);
+                try self.cache.put(try self.allocator.dupe(u8, name), duped);
+                return duped;
             }
         }
         return null;
@@ -95,9 +117,11 @@ test "WeightSet missing tensor returns error" {
         .readers = std.array_list.Managed(safetensors.Reader).init(std.testing.allocator),
         .allocator = std.testing.allocator,
         .io = std.testing.io,
+        .cache = std.StringHashMap([]f32).init(std.testing.allocator),
     };
     defer {
         ws.readers.deinit();
+        ws.cache.deinit();
     }
     try std.testing.expectError(error.TensorNotFound, ws.get("nonexistent"));
 }

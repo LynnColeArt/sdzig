@@ -75,6 +75,19 @@ pub const AttnW = struct {
     ff_proj_b: []const f32,
     ff_out_w: []const f32, // [dim, inner]
     ff_out_b: []const f32,
+    // Lazily-filled cross-attention K/V projections of the text embedding.
+    // Per-module: each attention block has its own a2_k/a2_v weights, so the
+    // cache lives on the module, not shared across blocks. Constant across DDIM
+    // steps (same text embedding), filled on first use.
+    cross_kv: ?CrossKVCache = null,
+};
+
+/// Cached cross-attention K/V projections for one (dim, text_seq) shape.
+pub const CrossKV = struct {
+    dim: usize,
+    text_seq: usize,
+    k: []f32, // [text_seq, dim]
+    v: []f32, // [text_seq, dim]
 };
 
 /// One ResnetBlock2D. `shortcut` is non-null only where in_c != out_c
@@ -123,6 +136,19 @@ pub const Weights = struct {
     upsample_b: [3][]const f32,
 };
 
+/// Cross-attention K/V cache, shared across all attention modules that use
+/// the same text embedding. Filled on first use; immutable afterwards.
+pub const CrossKVCache = struct {
+    dim: usize,
+    text_seq: usize,
+    /// FNV-1a hash of the text embedding bytes. The cache is only reused when
+    /// the embedding content matches, so two different prompts in one process
+    /// (e.g. an Acamorph Context reused across generations) never share K/V.
+    content_hash: u64,
+    k: []f32,
+    v: []f32,
+};
+
 pub const UnetInput = struct {
     latent: []const f32, // [4, h, w]
     timestep: f32,
@@ -166,12 +192,30 @@ fn tokenLayerNorm(scratch: *Scratch, x: []const f32, seq: usize, c: usize, norm_
 /// Linear projection: out[s, o] = sum_i in[s, i] * w[o, i] (+ b[o]).
 /// in [seq, in_dim], w [out_dim, in_dim], out [seq, out_dim].
 fn linearRows(out: []f32, inp: []const f32, seq: usize, in_dim: usize, out_dim: usize, w: []const f32, bias: ?[]const f32) void {
+    // SIMD GEMV: for each output row o, dot the contiguous input row against
+    // the contiguous weight row in 8-wide vector chunks. Both operands are
+    // contiguous over the reduction dim, so the inner loop vectorizes.
+    const V = @Vector(8, f32);
+    const vdim = in_dim / 8;
+    const tail = in_dim - vdim * 8;
     for (0..seq) |s| {
+        const irow = inp[s * in_dim ..][0..in_dim];
         for (0..out_dim) |o| {
-            var acc: f32 = if (bias) |b| b[o] else 0;
             const wrow = w[o * in_dim ..][0..in_dim];
-            const irow = inp[s * in_dim ..][0..in_dim];
-            for (wrow, irow) |wv, iv| acc += iv * wv;
+            var accv: V = @splat(0);
+            var d: usize = 0;
+            while (d < vdim) : (d += 1) {
+                const wv: V = @as(V, wrow[d * 8 ..][0..8].*);
+                const iv: V = @as(V, irow[d * 8 ..][0..8].*);
+                accv += wv * iv;
+            }
+            var acc: f32 = @reduce(.Add, accv);
+            if (tail != 0) {
+                var tacc: f32 = 0;
+                for (vdim * 8..in_dim) |td| tacc += wrow[td] * irow[td];
+                acc += tacc;
+            }
+            if (bias) |b| acc += b[o];
             out[s * out_dim + o] = acc;
         }
     }
@@ -179,7 +223,7 @@ fn linearRows(out: []f32, inp: []const f32, seq: usize, in_dim: usize, out_dim: 
 
 /// Multi-head attention wrapper. Q [seq_q, dim], K/V [seq_k, dim],
 /// out [seq_q, dim]. heads = num_heads, scale = d_head^-0.5.
-fn attnMultiHead(
+pub fn attnMultiHeadPublic(
     scratch: *Scratch,
     seq_q: usize,
     seq_k: usize,
@@ -190,36 +234,75 @@ fn attnMultiHead(
     out: []f32,
 ) !void {
     const d_head = dim / num_heads;
-    const scores = try scratch.allocator().alloc(f32, seq_k);
+    // Gather all heads into contiguous [num_heads, seq, d_head] blocks in one
+    // pass, run the batched kernel, then scatter back. This avoids the
+    // per-head gather/softmax/scatter round trips of the old loop.
+    const qh = try scratch.allocator().alloc(f32, num_heads * seq_q * d_head);
+    const kh = try scratch.allocator().alloc(f32, num_heads * seq_k * d_head);
+    const vh = try scratch.allocator().alloc(f32, num_heads * seq_k * d_head);
     for (0..num_heads) |h| {
         const off = h * d_head;
-        // Gather per-head Q/K/V into contiguous [seq, d_head] blocks.
-        const qh = try scratch.allocator().alloc(f32, seq_q * d_head);
-        const kh = try scratch.allocator().alloc(f32, seq_k * d_head);
-        const vh = try scratch.allocator().alloc(f32, seq_k * d_head);
-        for (0..seq_q) |s| @memcpy(qh[s * d_head ..][0..d_head], q[s * dim + off ..][0..d_head]);
+        for (0..seq_q) |s| @memcpy(qh[(h * seq_q + s) * d_head ..][0..d_head], q[s * dim + off ..][0..d_head]);
         for (0..seq_k) |s| {
-            @memcpy(kh[s * d_head ..][0..d_head], k[s * dim + off ..][0..d_head]);
-            @memcpy(vh[s * d_head ..][0..d_head], v[s * dim + off ..][0..d_head]);
+            @memcpy(kh[(h * seq_k + s) * d_head ..][0..d_head], k[s * dim + off ..][0..d_head]);
+            @memcpy(vh[(h * seq_k + s) * d_head ..][0..d_head], v[s * dim + off ..][0..d_head]);
         }
-        const oh = try scratch.allocator().alloc(f32, seq_q * d_head);
-        attention.attention(seq_q, seq_k, d_head, qh, kh, vh, oh, scores);
+    }
+    const oh = try scratch.allocator().alloc(f32, num_heads * seq_q * d_head);
+    const scores = try scratch.allocator().alloc(f32, num_heads * seq_k);
+    attention.attentionBatched(num_heads, seq_q, seq_k, d_head, qh, kh, vh, oh, scores);
+    for (0..num_heads) |h| {
+        const off = h * d_head;
         for (0..seq_q) |s| {
-            @memcpy(out[s * dim + off ..][0..d_head], oh[s * d_head ..][0..d_head]);
+            @memcpy(out[s * dim + off ..][0..d_head], oh[(h * seq_q + s) * d_head ..][0..d_head]);
         }
     }
 }
 
 /// BasicTransformerBlock: x += attn1(LN1(x)); x += attn2(LN2(x), ctx); x += FF(LN3(x)).
 /// x is [seq, dim] row-major; ctx is [text_seq, 768].
+/// Return (and on first call, compute) the cached cross-attention K/V
+/// projections for the given text embedding and output dim. `alloc` is the
+/// long-lived weights allocator (the cache must outlive the per-step scratch).
+fn getCrossKV(
+    aw: *AttnW,
+    alloc: std.mem.Allocator,
+    ctx: []const f32,
+    text_seq: usize,
+    dim: usize,
+) !*const CrossKVCache {
+    const hash = fnv1aBytes(std.mem.sliceAsBytes(ctx[0 .. text_seq * cross_dim]));
+    if (aw.cross_kv) |*cached| {
+        if (cached.dim == dim and cached.text_seq == text_seq and cached.content_hash == hash) return cached;
+    }
+    const k = try alloc.alloc(f32, text_seq * dim);
+    const v = try alloc.alloc(f32, text_seq * dim);
+    linearRows(k, ctx, text_seq, cross_dim, dim, aw.a2_k, null);
+    linearRows(v, ctx, text_seq, cross_dim, dim, aw.a2_v, null);
+    aw.cross_kv = .{ .dim = dim, .text_seq = text_seq, .content_hash = hash, .k = k, .v = v };
+    return &aw.cross_kv.?;
+}
+
+/// FNV-1a 64-bit hash over raw bytes; used to identify text embeddings so the
+/// per-module cross-attention K/V cache is only reused for identical content.
+fn fnv1aBytes(bytes: []const u8) u64 {
+    var hash: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        hash ^= b;
+        hash = hash *% 0x100000001b3;
+    }
+    return hash;
+}
+
 fn basicTransformerBlock(
     scratch: *Scratch,
+    alloc: std.mem.Allocator,
     x: []const f32, // [seq, dim]
     seq: usize,
     dim: usize,
     ctx: []const f32,
     text_seq: usize,
-    aw: *const AttnW,
+    aw: *AttnW,
     out: []f32, // [seq, dim]
 ) !void {
     @memcpy(out, x);
@@ -233,7 +316,7 @@ fn basicTransformerBlock(
     linearRows(k1, ln1, seq, dim, dim, aw.a1_k, null);
     linearRows(v1, ln1, seq, dim, dim, aw.a1_v, null);
     const a1 = try scratch.allocator().alloc(f32, seq * dim);
-    try attnMultiHead(scratch, seq, seq, dim, q1, k1, v1, a1);
+    try attnMultiHeadPublic(scratch, seq, seq, dim, q1, k1, v1, a1);
     const a1o = try scratch.allocator().alloc(f32, seq * dim);
     linearRows(a1o, a1, seq, dim, dim, aw.a1_out_w, aw.a1_out_b);
     for (out, a1o) |*o, av| o.* += av;
@@ -242,12 +325,14 @@ fn basicTransformerBlock(
     const ln2 = try tokenLayerNorm(scratch, out, seq, dim, aw.ln2_w, aw.ln2_b);
     const q2 = try scratch.allocator().alloc(f32, seq * dim);
     linearRows(q2, ln2, seq, dim, dim, aw.a2_q, null);
-    const k2 = try scratch.allocator().alloc(f32, text_seq * dim);
-    const v2 = try scratch.allocator().alloc(f32, text_seq * dim);
-    linearRows(k2, ctx, text_seq, cross_dim, dim, aw.a2_k, null);
-    linearRows(v2, ctx, text_seq, cross_dim, dim, aw.a2_v, null);
+    // K/V projections depend only on ctx and the (dim, text_seq) shape, both
+    // constant across DDIM steps: cache them in the Weights struct instead of
+    // recomputing per step (2 x text_seq x 768 x dim MACs saved per block).
+    const kv = try getCrossKV(aw, alloc, ctx, text_seq, dim);
+    const k2 = kv.k;
+    const v2 = kv.v;
     const a2 = try scratch.allocator().alloc(f32, seq * dim);
-    try attnMultiHead(scratch, seq, text_seq, dim, q2, k2, v2, a2);
+    try attnMultiHeadPublic(scratch, seq, text_seq, dim, q2, k2, v2, a2);
     const a2o = try scratch.allocator().alloc(f32, seq * dim);
     linearRows(a2o, a2, seq, dim, dim, aw.a2_out_w, aw.a2_out_b);
     for (out, a2o) |*o, av| o.* += av;
@@ -274,13 +359,14 @@ fn basicTransformerBlock(
 /// tokens [seq, dim]; BasicTransformerBlock; proj_out; out = h + residual.
 fn spatialTransformer(
     scratch: *Scratch,
+    alloc: std.mem.Allocator,
     x: []const f32, // [c, h, w] NCHW
     c: usize,
     h: usize,
     w: usize,
     ctx: []const f32,
     text_seq: usize,
-    aw: *const AttnW,
+    aw: *AttnW,
     out: []f32, // [c, h, w]
 ) !void {
     const seq = h * w;
@@ -289,23 +375,24 @@ fn spatialTransformer(
     const g = try scratch.allocator().alloc(f32, c * seq);
     @memcpy(g, x);
     groupNorm(g, c, groups, aw.norm_w, aw.norm_b, gn_eps);
-    // proj_in: 1x1 conv == per-token linear [c, c]
-    const tok_in = try scratch.allocator().alloc(f32, seq * c);
-    for (0..seq) |s| {
-        for (0..c) |o| {
-            var acc: f32 = aw.proj_in_b[o];
-            for (0..c) |i| acc += g[i * seq + s] * aw.proj_in_w[o * c + i];
-            tok_in[s * c + o] = acc;
-        }
+    // proj_in: 1x1 conv == per-token linear [c, c]. Transpose to token-major
+    // once so the linear and the whole transformer block run on contiguous
+    // rows; proj_out transposes back into NCHW with the residual add.
+    const g_t = try scratch.allocator().alloc(f32, seq * c);
+    for (0..c) |i| {
+        for (0..seq) |s| g_t[s * c + i] = g[i * seq + s];
     }
+    const tok_in = try scratch.allocator().alloc(f32, seq * c);
+    linearRows(tok_in, g_t, seq, c, c, aw.proj_in_w, aw.proj_in_b);
     const tok_out = try scratch.allocator().alloc(f32, seq * c);
-    try basicTransformerBlock(scratch, tok_in, seq, c, ctx, text_seq, aw, tok_out);
-    // proj_out: 1x1 conv == per-token linear [c, c], then + residual (NCHW)
+    try basicTransformerBlock(scratch, alloc, tok_in, seq, c, ctx, text_seq, aw, tok_out);
+    // proj_out: 1x1 conv == per-token linear [c, c] (SIMD via linearRows),
+    // then transpose back to NCHW with the residual add.
+    const proj_out_t = try scratch.allocator().alloc(f32, seq * c);
+    linearRows(proj_out_t, tok_out, seq, c, c, aw.proj_out_w, aw.proj_out_b);
     for (0..seq) |s| {
         for (0..c) |o| {
-            var acc: f32 = aw.proj_out_b[o];
-            for (0..c) |i| acc += tok_out[s * c + i] * aw.proj_out_w[o * c + i];
-            out[o * seq + s] = acc + x[o * seq + s];
+            out[o * seq + s] = proj_out_t[s * c + o] + x[o * seq + s];
         }
     }
 }
@@ -453,13 +540,13 @@ fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []
 }
 
 /// Full UNet forward: latent [4, h, w] + timestep + text emb -> noise pred [4, h, w].
-pub fn forward(scratch: *Scratch, weights: *const Weights, input: UnetInput, out: []f32) !void {
-    try forwardWithCapture(scratch, weights, input, out, null);
+pub fn forward(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32) !void {
+    try forwardWithCapture(scratch, weights, alloc, input, out, null);
 }
 
 /// Public capture-enabled forward (used by the validation harness).
-pub fn forwardWithCapturePublic(scratch: *Scratch, weights: *const Weights, input: UnetInput, out: []f32, cap: ?*Capture) !void {
-    return forwardWithCapture(scratch, weights, input, out, cap);
+pub fn forwardWithCapturePublic(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture) !void {
+    return forwardWithCapture(scratch, weights, alloc, input, out, cap);
 }
 
 /// Optional capture sink: records a copy of named tensors for validation.
@@ -481,7 +568,7 @@ pub const Capture = struct {
     }
 };
 
-fn forwardWithCapture(scratch: *Scratch, weights: *const Weights, input: UnetInput, out: []f32, cap: ?*Capture) !void {
+fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture) !void {
     const latent_n = input.latent.len;
     const latent_h: usize = @intFromFloat(@sqrt(@as(f32, @floatFromInt(latent_n)) / 4.0));
     const latent_w: usize = latent_n / (4 * latent_h);
@@ -542,7 +629,7 @@ fn forwardWithCapture(scratch: *Scratch, weights: *const Weights, input: UnetInp
             cur_c = c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, c * cur_h * cur_w);
-                try spatialTransformer(scratch, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], a_out);
+                try spatialTransformer(scratch, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.attn.{d}", .{ block, rn }), a_out);
                 cur = a_out;
                 // v0.6.0 stores hidden_states AFTER resnet+attention as the skip.
@@ -575,7 +662,7 @@ fn forwardWithCapture(scratch: *Scratch, weights: *const Weights, input: UnetInp
     if (cap) |cp| try cp.record("mid.resnet.0", m0);
     cur = m0;
     const ma = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try spatialTransformer(scratch, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, ma);
+    try spatialTransformer(scratch, alloc, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, ma);
     if (cap) |cp| try cp.record("mid.attn", ma);
     cur = ma;
     const m1 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
@@ -637,7 +724,7 @@ fn forwardWithCapture(scratch: *Scratch, weights: *const Weights, input: UnetInp
             up_c = out_c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, out_c * up_h * up_w);
-                try spatialTransformer(scratch, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], a_out);
+                try spatialTransformer(scratch, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.attn.{d}", .{ ub, rn }), a_out);
                 cur = a_out;
             }
@@ -839,7 +926,7 @@ test "full UNet forward on synthetic weights produces finite output" {
     const latent = try fillRandom(a, 4 * h * w, 500);
     const text_emb = try fillRandom(a, text_seq * cross_dim, 501);
     const out = try a.alloc(f32, 4 * h * w);
-    try forward(&scratch, &wts, .{
+    try forward(&scratch, &wts, a, .{
         .latent = latent,
         .timestep = 500.0,
         .text_emb = text_emb,
