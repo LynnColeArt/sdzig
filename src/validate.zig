@@ -222,12 +222,76 @@ fn runVae(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle_
     std.debug.print("  mean abs diff: {d}\n", .{sum_abs / @as(f32, @floatFromInt(n))});
 }
 
+fn runTe(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle_te_dir: []const u8) !void {
+    var ws = try WeightSet.loadDir(alloc, io, weights_dir);
+    defer ws.deinit();
+
+    const ids_file = try readF32File(io, alloc, try std.fs.path.join(alloc, &.{ oracle_te_dir, "input_ids.bin" }));
+    // input_ids are integers stored as f32; convert back
+    const seq = ids_file.shape[1];
+    const ids = try alloc.alloc(u32, seq);
+    for (0..seq) |i| ids[i] = @intFromFloat(ids_file.data[i]);
+    std.debug.print("te input: seq={d}\n", .{seq});
+
+    var scratch = unet.Scratch.init(alloc);
+    defer scratch.deinit();
+
+    var tecap = sd.pipeline.TeCapture.init(alloc);
+    defer tecap.deinit();
+    const out = try sd.pipeline.textEncoderForwardCapturePublic(&scratch, &ws, ids, &tecap);
+
+    // Per-layer comparison against oracle dumps
+    var cit = tecap.map.iterator();
+    while (cit.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const zd = entry.value_ptr.*;
+        const bin_name = try std.fmt.allocPrint(alloc, "{s}/{s}.bin", .{ oracle_te_dir, name });
+        const od = readF32File(io, alloc, bin_name) catch {
+            std.debug.print("  {s}: (no oracle dump)\n", .{name});
+            continue;
+        };
+        compareSlice(name, zd, od.data);
+    }
+
+    const orac = try readF32File(io, alloc, try std.fs.path.join(alloc, &.{ oracle_te_dir, "output.bin" }));
+    const n = @min(out.len, orac.data.len);
+    var max_abs: f32 = 0;
+    var sum_abs: f32 = 0;
+    for (0..n) |i| {
+        const d = @abs(out[i] - orac.data[i]);
+        if (d > max_abs) max_abs = d;
+        sum_abs += d;
+    }
+    std.debug.print("TE OUTPUT (n={d}):\n", .{n});
+    std.debug.print("  max abs diff:  {d}\n", .{max_abs});
+    std.debug.print("  mean abs diff: {d}\n", .{sum_abs / @as(f32, @floatFromInt(n))});
+    std.debug.print("  zig  first5: ", .{});
+    for (0..@min(5, out.len)) |i| std.debug.print("{d:.6} ", .{out[i]});
+    std.debug.print("\n  orac first5: ", .{});
+    for (0..@min(5, orac.data.len)) |i| std.debug.print("{d:.6} ", .{orac.data[i]});
+    std.debug.print("\n", .{});
+
+    // Per-token diff (dim=768) to localize divergence
+    const dim = 768;
+    std.debug.print("per-token max abs diff:\n", .{});
+    var t: usize = 0;
+    while (t < seq and (t + 1) * dim <= n) : (t += 1) {
+        var tm: f32 = 0;
+        for (t * dim..(t + 1) * dim) |i| {
+            const d = @abs(out[i] - orac.data[i]);
+            if (d > tm) tm = d;
+        }
+        if (tm > 0.01) std.debug.print("  token {d: >2}: {d:.6}\n", .{ t, tm });
+    }
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const alloc = std.heap.page_allocator;
     const argv = init.args.vector;
     if (argv.len < 3) {
         std.debug.print("usage: sdzig-validate unet <weights_dir> <oracle_dir>\n", .{});
         std.debug.print("       sdzig-validate vae <weights_dir> <oracle_vae_dir>\n", .{});
+        std.debug.print("       sdzig-validate te <weights_dir> <oracle_te_dir>\n", .{});
         std.process.exit(1);
     }
     const mode = std.mem.span(argv[1]);
@@ -248,6 +312,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
             std.process.exit(1);
         }
         try runVae(alloc, io, std.mem.span(argv[2]), std.mem.span(argv[3]));
+    } else if (std.mem.eql(u8, mode, "te")) {
+        if (argv.len < 4) {
+            std.debug.print("usage: sdzig-validate te <weights_dir> <oracle_te_dir>\n", .{});
+            std.process.exit(1);
+        }
+        try runTe(alloc, io, std.mem.span(argv[2]), std.mem.span(argv[3]));
     } else {
         std.debug.print("unknown mode: {s}\n", .{mode});
         std.process.exit(1);

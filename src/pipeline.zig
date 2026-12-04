@@ -66,7 +66,7 @@ pub const Context = struct {
     fn embedPrompt(self: *Context, scratch: *unet_mod.Scratch, prompt: []const u8) ![]f32 {
         const ids = try self.tok.encode(prompt);
         defer self.allocator.free(ids);
-        return textEncoderForward(scratch, &self.ws, ids);
+        return textEncoderForwardCap(scratch, &self.ws, ids, null);
     }
 
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
@@ -387,7 +387,35 @@ fn loadVaeWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*co
 
 /// CLIP ViT-L/14 text encoder forward: token+pos embedding -> 12 transformer
 /// layers -> final layer norm -> [77, 768].
-fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, token_ids: []const u32) ![]f32 {
+pub fn textEncoderForwardPublic(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, token_ids: []const u32) ![]f32 {
+    return textEncoderForwardCap(scratch, ws, token_ids, null);
+}
+
+pub fn textEncoderForwardCapturePublic(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, token_ids: []const u32, cap: *TeCapture) ![]f32 {
+    return textEncoderForwardCap(scratch, ws, token_ids, cap);
+}
+
+/// Optional per-layer capture for validation: records each layer output and
+/// the final norm output under keys "layer.0".."layer.11", "final_ln".
+pub const TeCapture = struct {
+    map: std.StringHashMap([]const f32),
+    allocator: std.mem.Allocator,
+    pub fn init(allocator: std.mem.Allocator) TeCapture {
+        return .{ .map = std.StringHashMap([]const f32).init(allocator), .allocator = allocator };
+    }
+    pub fn deinit(self: *TeCapture) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |v| self.allocator.free(v.*);
+        self.map.deinit();
+    }
+    pub fn record(self: *TeCapture, name: []const u8, data: []const f32) !void {
+        const copy = try self.allocator.dupe(f32, data);
+        try self.map.put(try self.allocator.dupe(u8, name), copy);
+    }
+};
+
+fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, token_ids: []const u32, cap: ?*TeCapture) ![]f32 {
+    const alloc = scratch.allocator();
     const seq = token_ids.len;
     const dim = 768;
     const layers = 12;
@@ -409,6 +437,7 @@ fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, to
             x[s * dim + d] = tok_w[id * dim + d] + pos_w[s * dim + d];
         }
     }
+    if (cap) |c| try c.record("embeddings", x);
 
     // transformer layers
     for (0..layers) |l| {
@@ -440,6 +469,7 @@ fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, to
         // layernorm1
         const xn = try scratch.allocator().alloc(f32, seq * dim);
         layerNorm(x, xn, seq, dim, ln1_w, ln1_b);
+        if (cap) |c| if (l == 0) try c.record("L0.ln1", xn);
         // separate q/k/v projections (diffusers CLIPTextModel)
         const q_out = try scratch.allocator().alloc(f32, seq * dim);
         const k_out = try scratch.allocator().alloc(f32, seq * dim);
@@ -458,6 +488,13 @@ fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, to
                 q_out[s * dim + o] = qa;
                 k_out[s * dim + o] = ka;
                 v_out[s * dim + o] = va;
+            }
+        }
+        if (cap) |c| {
+            if (l == 0) {
+                try c.record("L0.q", q_out);
+                try c.record("L0.k", k_out);
+                try c.record("L0.v", v_out);
             }
         }
         // attention per head (12 heads, dim 64)
@@ -481,6 +518,7 @@ fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, to
                 }
             }
         }
+        if (cap) |c| if (l == 0) try c.record("L0.att", attn_out);
         // proj + residual
         const proj = try scratch.allocator().alloc(f32, seq * dim);
         for (0..seq) |s| {
@@ -490,17 +528,22 @@ fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, to
                 proj[s * dim + o] = acc + x[s * dim + o];
             }
         }
+        if (cap) |c| {
+            if (l == 0) try c.record("L0.proj_res", proj);
+        }
         // layernorm2 + MLP
         const xn2 = try scratch.allocator().alloc(f32, seq * dim);
         layerNorm(proj, xn2, seq, dim, ln2_w, ln2_b);
+        if (cap) |c| if (l == 0) try c.record("L0.ln2", xn2);
         const hidden = try scratch.allocator().alloc(f32, seq * 4 * dim);
         for (0..seq) |s| {
             for (0..4 * dim) |o| {
                 var acc: f32 = fc1_b[o];
                 for (0..dim) |i| acc += xn2[s * dim + i] * fc1_w[o * dim + i];
-                hidden[s * 4 * dim + o] = math.gelu(acc);
+                hidden[s * 4 * dim + o] = math.geluExact(acc);
             }
         }
+        if (cap) |c| if (l == 0) try c.record("L0.mlp1", hidden);
         const out = try scratch.allocator().alloc(f32, seq * dim);
         for (0..seq) |s| {
             for (0..dim) |o| {
@@ -509,12 +552,15 @@ fn textEncoderForward(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, to
                 out[s * dim + o] = acc + proj[s * dim + o];
             }
         }
+        if (cap) |c| if (l == 0) try c.record("L0.mlp2_res", out);
         x = out;
+        if (cap) |c| try c.record(try std.fmt.allocPrint(alloc, "layer.{d}", .{l}), x);
     }
 
     // final layer norm
     const result = try scratch.allocator().alloc(f32, seq * dim);
     layerNorm(x, result, seq, dim, ln_final_w, ln_final_b);
+    if (cap) |c| try c.record("final_ln", result);
     return result;
 }
 

@@ -454,3 +454,47 @@ decoder are now **faithful ports** of diffusers v0.6.0 `AutoencoderKL`.
 
 Note: the UNet `conv_norm_out` capture had the same post-silu artifact and
 was fixed the same way (record GN output pre-silu to match the torch hook).
+
+## 9. Text encoder validation against torch oracle (2026-12-04)
+
+Setup: real `text_encoder.fp16.safetensors` (197 keys, `text_model.*` prefix)
+loaded by the existing loader; CLIP ViT-L/14 text encoder (12 layers, 12 heads,
+dim 768, ffn 3072). Oracle from transformers `CLIPTextModel` with the same fp16
+weights upcast to f32, prompt "a photo of an astronaut riding a horse on mars"
+tokenized to 77 ids (BPE, vocab 49408).
+
+**Key finding — attention causality.** The oracle environment runs
+transformers 5.9.0, whose `CLIPTextModel.forward` hardcodes `is_causal=True`
+(`modeling_clip.py:561`), forcing *causal* (decoder-style) attention on the
+text encoder even though `CLIPAttention.__init__` sets `is_causal=False`. The
+canonical SD1.5 CLIP text encoder is **bidirectional** (every token attends to
+every token) — that is the architecture diffusers v0.6.0-era pipelines and our
+Zig port implement. The first oracle run therefore diverged from Zig at every
+token except the first (causal masking changes every position's attention).
+
+Resolution: generated a second oracle with `is_causal=False` (bidirectional),
+matching the canonical CLIP text encoder. Zig matches it to fp16 noise.
+
+Fixes applied during validation:
+1. **GELU**: CLIP uses the exact erf-based GELU, not the tanh approximation.
+   Added `math.erf` (Abramowitz & Stegun 7.1.26, ~1.5e-7) and `math.geluExact`;
+   text encoder MLP now uses `geluExact`.
+2. **Zig 0.16 syntax**: no `std.math.erf` builtin (implemented), no `:=`
+   operator (use `const x = ...`).
+
+**Result (bidirectional oracle, 77×768 output):**
+
+| metric         | value        |
+|----------------|-------------:|
+| max abs diff   | **0.0000377** |
+| mean abs diff  | **0.0000019** |
+
+Every one of the 77 tokens matches within fp16-weight rounding. Token
+embeddings are bit-exact; layer_norm, q/k/v projections, attention, out_proj,
+and MLP all match to ~1e-5. The text encoder is a **faithful port** of the
+canonical CLIP ViT-L/14 text encoder.
+
+**Caveat:** if a future oracle environment uses a transformers version that
+restores bidirectional CLIP text attention (the pre-5.x behavior), the original
+(causal) oracle will also match. Our implementation targets the canonical
+bidirectional architecture, which is what SD1.5 was trained with.

@@ -111,6 +111,21 @@ pub fn softmaxRow(row: []f32) void {
     for (row) |*v| v.* *= inv;
 }
 
+/// Error function (Abramowitz & Stegun 7.1.26, max error 1.5e-7).
+pub fn erf(x: f32) f32 {
+    const sign: f32 = if (x < 0) -1.0 else 1.0;
+    const ax = @abs(x);
+    const t = 1.0 / (1.0 + 0.3275911 * ax);
+    const y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * @exp(-ax * ax);
+    return sign * y;
+}
+
+/// Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2))). This is what CLIP text
+/// encoder (transformers) uses; diffusers' default is the tanh approximation.
+pub fn geluExact(x: f32) f32 {
+    return 0.5 * x * (1.0 + erf(x / @sqrt(2.0)));
+}
+
 pub fn gelu(x: f32) f32 {
     // tanh approximation, matches diffusers' gelu(approximate='tanh')
     const c: f32 = @sqrt(2.0 / std.math.pi);
