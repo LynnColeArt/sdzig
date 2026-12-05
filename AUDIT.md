@@ -660,3 +660,48 @@ same hash.
 The real-weight UNet check against the saved PyTorch output gave a maximum
 absolute difference of 0.000196 (mean 0.0000323). The VAE encode/decode
 check at 256×256 gave an RGB maximum of 0.001405 (mean 0.0000426).
+
+### DDIM schedule fix + classifier-free guidance (2026-12-04)
+
+**Two DDIM bugs found by comparing against the diffusers SD1.5 oracle:**
+
+1. **Timestep schedule.** The Zig loop used uniform spacing starting at
+   t=999: `[999, 799, 599, 399, 199]` for 5 steps. diffusers
+   `DDIMScheduler` defaults to `timestep_spacing="leading"` with
+   `steps_offset=1`, giving `timesteps[i] = (n-1-i)*(1000//n)+1`, i.e.
+   `[801, 601, 401, 201, 1]` for 5 steps. The old schedule never denoised
+   below t=199, so the latent stayed at noise std ≈0.18 instead of
+   converging to a clean image (final latent std 0.18 vs oracle 0.06).
+
+2. **Previous-step alpha.** `ddimStep` used `alphas_cumprod[t-1]`;
+   diffusers uses `prev_timestep = t - 1000//n` and
+   `final_alpha_cumprod` (= `alphas_cumprod[0]`) when that goes below 0.
+   Added an explicit `prev_t` parameter.
+
+**CFG implemented** (`guidance_scale > 1.0`): two UNet passes per step
+(conditional + empty-prompt unconditional), combined as
+`eps = eps_uncond + scale*(eps_cond - eps_uncond)`. The unconditional
+embedding is computed once; its cross-attention K/V cache stays warm
+across steps (the per-module content-hash cache handles this correctly).
+
+**Verification.** A subtle oracle trap: the installed transformers 5.9.0
+`CLIPTextModel.forward` hardcodes `is_causal=True`, but the canonical SD1.5
+CLIP text encoder is bidirectional. Oracle runs must override the forward
+with `attention_mask=None, is_causal=False` (verified to reproduce
+`.ref/oracle_te_bidir/output.bin` to 0.000000). With the correct
+bidirectional oracle and the **same initial latent**, Zig's 5-step CFG
+DDIM matches the oracle (f32 UNet) at every step:
+
+| step | t   | zig latent std | oracle std | max abs diff |
+|-----:|----:|---------------:|-----------:|-------------:|
+|    0 | 801 |       0.10963  |    0.10965 |     0.000198 |
+|    1 | 601 |       0.07224  |    0.07227 |     0.000193 |
+|    2 | 401 |       0.05853  |    0.05855 |     0.000206 |
+|    3 | 201 |       0.06225  |    0.06226 |     0.000221 |
+|    4 |   1 |       0.06228  |    0.06229 |     0.000216 |
+
+(The earlier "0.0216 final diff" was purely the different initial noise —
+Zig's xoshiro RNG vs torch's RNG — not a pipeline bug.)
+
+UNet (0.000196) and VAE (0.001405) oracle checks re-run unchanged after
+these edits; 42/42 unit tests pass.
