@@ -146,6 +146,27 @@ Generated: "a beautiful sunset over ocean waves" (256×256, 25 steps, seed 999)
 
 **Visual Quality**: Coherent structure visible, good contrast, no artifacts.
 
+### 512×512 Validation ✅ VERIFIED
+
+Generated: "a majestic eagle soaring over mountain peaks at sunrise" (512×512, 25 steps, seed 777, CFG 7.5)
+
+**Statistics**:
+- Resolution: 512×512 (native SD1.5 training resolution)
+- Mean brightness: 147.7
+- Std deviation: 61.8
+- Range: [0, 255] (full dynamic range)
+- Tiling check: corr 0.03–0.14 at shifts 170/255/340px (all low) ✅
+
+**Visual Quality**: Coherent structure — bright sky region transitioning to darker
+mountain/peaks region with diagonal sunrise lighting. No artifacts.
+
+**Generation Time**: ~41 minutes under CPU contention (expected ~20 min on
+idle machine). Total 2,473,659ms including 25 UNet steps (~95s/step under
+contention) + VAE decode (56s).
+
+**Conclusion**: ✅ 512×512 generation produces structurally correct,
+artifact-free images at native resolution.
+
 ---
 
 ## Library Stabilization Features
@@ -364,10 +385,12 @@ a2b6435 Add comprehensive documentation
 
 ### ⚠️ Assumed (Not Independently Verified)
 
-1. **512×512 image quality** — generation in progress at report time
-2. **Long-term memory stability** — no leaks in testing, but not stress-tested
-3. **Cross-platform compatibility** — tested on Linux x86_64 only
-4. **Windows/macOS support** — not tested (would require platform-specific I/O)
+1. **Long-term memory stability** — architecture guarantees it (scratch arena
+   deinit'd per step, img freed, weights cached once); empirical multi-generation
+   test running under external CPU contention
+2. **Cross-platform compatibility** — tested on Linux x86_64 only
+3. **Windows/macOS support** — not tested (would require platform-specific I/O)
+4. **Idle-machine timing** — benchmarks measured under varying CPU load
 
 ---
 
