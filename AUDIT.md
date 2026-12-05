@@ -1,3 +1,5 @@
+> Historical development record. Several early conclusions, including bidirectional CLIP and exact GELU, were superseded. See [current verification](FINAL_REPORT.md).
+
 # SD1.5 Runtime Audit — sdzig
 
 **Date:** 2026-12-04

@@ -1,193 +1,67 @@
-# sdzig — Pure-Zig Stable Diffusion Runtime
+# sdzig
 
-A complete, zero-dependency text-to-image generation library written entirely in Zig. Implements Stable Diffusion 1.5 from scratch with CPU-only inference, achieving numerical accuracy comparable to the official diffusers implementation.
+A native Zig 0.16 library for Stable Diffusion 1.5 text-to-image inference. The CPU path runs on Linux x86_64. The optional OpenCL backend runs convolutions and UNet matrix projections on a GPU. Text encoding, attention score calculation, sampling and other operations run on the CPU.
 
-## Features
+## Build and generate
 
-- **Pure Zig**: No external runtime dependencies (no C, no Python, no GPU libraries)
-- **CPU-Only**: Optimized for AMD64 with SIMD acceleration (AVX2)
-- **SD 1.5 Compatible**: Loads standard diffusers/HuggingFace checkpoint format
-- **Numerically Accurate**: Validated against PyTorch oracle (max diff < 0.1 for identical inputs)
-- **Full Pipeline**: Text encoding → UNet denoising → VAE decoding
-- **Classifier-Free Guidance**: Support for positive and negative prompts
-- **DDIM Sampling**: 25-step DDIM with proper timestep scheduling
-- **Memory Efficient**: Arena-based scratch allocation, cached weights
-
-## Quick Start
-
-### Building
-
-```bash
-# Set Zig cache directory
-export ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache
-
-# Build library, CLI, and demo
-zig build
-
-# Run tests
+```sh
 zig build test
+zig build -Dopencl=true
+./zig-out/bin/sdzig /models/sd15 /models/sd15/tokenizer/vocab.json \
+    "a mountain lake" lake.ppm 25 512 512 42 7.5 "blurry"
 ```
 
-### Command-Line Usage
+A CPU build uses plain `zig build`. Building the GPU plugin requires the OpenCL development headers and loader. Running it requires a GPU with an OpenCL driver. Select the built plugin for the CLI with the following environment variable.
 
-```bash
-# Generate an image (512x512, 25 steps, CFG 7.5, seed 42)
-./zig-out/bin/sdzig \
-  /path/to/weights \
-  /path/to/vocab.txt \
-  "a photo of an astronaut riding a horse on mars" \
-  output.ppm \
-  25 512 512 42 7.5
-
-# With negative prompt
-./zig-out/bin/sdzig \
-  /path/to/weights \
-  /path/to/vocab.txt \
-  "a portrait of a person" \
-  portrait.ppm \
-  25 512 512 42 7.5 "blurry, low quality"
+```sh
+export SDZIG_GPU_PLUGIN="$PWD/zig-out/lib/libsdzig-opencl.so"
 ```
 
-### Demo Application
+Use a trusted plugin from the same build as the application. An explicit request for a GPU reports an error if the loader, GPU or kernel is unavailable. The CLI reports completed GPU dispatches when generation succeeds.
 
-```bash
-# Interactive demo (generates 512x512 image)
-./zig-out/bin/sdzig-demo \
-  /path/to/weights \
-  /path/to/vocab.txt \
-  "a serene mountain landscape at sunset" \
-  mountain.ppm
+Supply an SD 1.5 Diffusers directory containing `text_encoder/model.safetensors`, `unet/diffusion_pytorch_model.safetensors` and `vae/diffusion_pytorch_model.safetensors`. Each component also accepts its `.fp16.safetensors` filename. The original flat directory of component weights works too. Tokenizer inputs can be a combined `tokenizer.json`, `vocab.json` with its sibling `merges.txt`, or the legacy combined text file. This implementation uses SD 1.5's causal CLIP, QuickGELU and scaled-linear DDIM scheduler. A checkpoint with different architecture or scheduler settings needs separate validation.
+
+## Embed in Actamorph
+
+Add sdzig as a Zig package dependency (for sibling checkouts, `.sdzig = .{ .path = "../test-project" }` in the host's `build.zig.zon` dependencies). Import its public module in the host build.
+
+```zig
+const diffusion = b.dependency("sdzig", .{ .target = target, .optimize = optimize });
+host_module.addImport("sd", diffusion.module("sd"));
 ```
 
-## Library Usage
+The host can keep one context on a generation worker and pass its result to the texture or image importer. Build and ship the optional plugin separately with the application.
 
 ```zig
 const sd = @import("sd");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const allocator = gpa.allocator();
-    
-    var threaded = std.Io.Threaded.init(allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    
-    // Load model (weights loaded once, cached for reuse)
-    var ctx = try sd.Context.init(
-        allocator,
-        io,
-        "/path/to/weights",
-        "/path/to/vocab.txt"
-    );
-    defer ctx.deinit();
-    
-    // Generate image
-    const opts = sd.Text2ImgOptions{
-        .width = 512,
-        .height = 512,
-        .steps = 25,
-        .seed = 42,
-        .guidance_scale = 7.5,
-        .negative_prompt = "blurry, low quality",
-    };
-    
-    const img = try ctx.text2img("a cat sitting on a mat", opts);
-    defer allocator.free(img);
-    
-    // Save to file
-    try sd.pipeline.writePpm(io, allocator, "cat.ppm", img, 512, 512);
-}
+// allocator and io are supplied by the host.
+var ctx = try sd.Context.init(allocator, io, model_dir, tokenizer_path);
+defer ctx.deinit();
+if (gpu_plugin_path) |path| try ctx.enableGpu(path);
+const image = try ctx.text2img(prompt, .{
+    .width = 512, .height = 512, .steps = 25, .seed = 42,
+    .guidance_scale = 7.5, .negative_prompt = "blurry",
+});
+defer allocator.free(image);
+// image contains tightly packed RGB8. Row stride is width * 3 bytes.
 ```
 
-## Architecture
+- Serialize calls on a context, including switching backends and teardown. Use an independent context per concurrent worker and budget host and device memory for each. Weights are converted lazily. GPU buffers for immutable weights live until GPU shutdown. Call `ctx.disableGpu()` between jobs to release them and continue on CPU.
+- Width and height are positive multiples of eight, up to 4096. Available RAM and VRAM constrain practical sizes. Steps range from 1 to 999. Guidance above 1 enables the second UNet pass and negative conditioning.
+- `progress_callback(step, total, user_data)` runs synchronously on the worker after each step. Return false to receive `error.Cancelled`. Dispatch UI updates onto the host UI thread. Cancellation takes effect at a step boundary. The context remains reusable.
+- Set the process-wide debugging hooks or CPU thread override before starting workers. These settings are shared. The CLI exposes `SDZIG_THREADS`, `SDZIG_DBG_LATENT`, `SDZIG_DBG_EMB`, `SDZIG_DBG_INIT_LATENT`, `SDZIG_LOAD_INIT_LATENT` and `SDZIG_DBG_STEPS`.
 
-### Pipeline Stages
+## Verification
 
-1. **Tokenization**: CLIP BPE tokenizer (77 token context)
-2. **Text Encoding**: 12-layer CLIP transformer (causal attention)
-3. **Initial Latent**: Standard normal noise (std ≈ 1.0)
-4. **DDIM Loop**: 25-step denoising with UNet
-5. **VAE Decoding**: 4-channel latent → 3-channel RGB
-
-### Key Components
-
-- **`src/pipeline.zig`**: Main orchestration (Context, text2img)
-- **`src/unet.zig`**: UNet architecture with ResNet blocks and attention
-- **`src/vae.zig`**: VAE encoder/decoder with group norm
-- **`src/tokenizer.zig`**: CLIP BPE tokenizer
-- **`src/sampler.zig`**: DDIM scheduler and RNG
-- **`src/conv.zig`**: Optimized convolution kernels (AVX2)
-- **`src/attention.zig`**: Multi-head attention with causal masking
-- **`src/math.zig`**: SIMD-accelerated math operations
-
-### Weight Format
-
-Weights are loaded from a directory containing:
-- `text_encoder/`: CLIP text encoder weights
-- `unet/`: UNet denoising model weights  
-- `vae/`: VAE encoder/decoder weights
-
-All weights in float32 format (converted from fp16 if needed).
-
-## Validation
-
-The implementation has been validated against the official diffusers/HuggingFace implementation:
-
-- **Text Encoder**: Max diff 0.00004 (causal attention verified)
-- **Initial Latent**: Std 0.994 (matches oracle 0.994)
-- **DDIM Loop**: Per-step latent diff 0.000018 → 0.0067 (25 steps)
-- **VAE Decode**: Stage-by-stage match to 0.0002 max diff
-- **End-to-End**: Image correlation 0.948 with identical init latent
-
-See `AUDIT.md` for detailed validation results.
-
-## Performance
-
-On AMD Ryzen 5 5600X (6c/12t):
-
-- **256×256, 25 steps**: ~330 seconds
-- **512×512, 25 steps**: ~1200 seconds (~20 minutes)
-- **Model loading**: ~500ms
-- **Text encoding**: ~5 seconds
-- **UNet forward**: ~12 seconds per step (512×512)
-
-## Limitations
-
-- **CPU-only**: No GPU acceleration (by design for v1)
-- **SD 1.5 only**: Not compatible with SD 2.x or SDXL
-- **Fixed resolution**: Supports multiples of 8, up to 4096×4096
-- **No img2img**: Text-to-image only in current version
-
-## Development
-
-### Running Tests
-
-```bash
+```sh
 zig build test
+zig build integration -- /models/sd15 /models/sd15/tokenizer/vocab.json
+zig build integration -- /models/sd15 /models/sd15/tokenizer/vocab.json \
+    "$PWD/zig-out/lib/libsdzig-opencl.so"
+python tools/compare_diffusers.py /models/sd15 ./zig-out/bin/sdzig /tmp/sdzig-reference
 ```
 
-### Validation Harness
+The native consumer checks rectangular RGB output, deterministic reuse, negative conditioning, cancellation, stable host allocation counts after warmup and complete teardown. The Python reference check uses PyTorch, Diffusers, Transformers, NumPy and Pillow with local model files. It saves the actual initial noise, verifies the encoder activation, and compares embeddings, final latents and decoded RGB pixels.
 
-```bash
-# Compare UNet output against PyTorch oracle
-./zig-out/bin/sdzig-validate unet /path/to/weights /path/to/oracle_dumps
-```
-
-### Debug Environment Variables
-
-- `SDZIG_THREADS`: Number of threads (default: auto-detect)
-- `SDZIG_DBG_LATENT`: Dump final latent to file
-- `SDZIG_DBG_EMB`: Dump text embedding to file
-- `SDZIG_DBG_INIT_LATENT`: Dump initial noise to file
-- `SDZIG_LOAD_INIT_LATENT`: Load external init latent
-- `SDZIG_DBG_STEPS`: Dump per-step latents
-
-## License
-
-This project is provided as-is for educational and research purposes.
-
-## Acknowledgments
-
-- Based on the Stable Diffusion 1.5 architecture by Stability AI and CompVis
-- Validated against HuggingFace diffusers implementation
-- CLIP text encoder from OpenAI's CLIP model
+[Measured results](FINAL_REPORT.md) · [Architecture](ARCHITECTURE.md) · [Historical development audit](AUDIT.md)
