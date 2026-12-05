@@ -37,6 +37,22 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the text2img CLI");
     run_step.dependOn(&run_cmd.step);
 
+    // Demo application: interactive text-to-image generation.
+    const demo_mod = b.createModule(.{
+        .root_source_file = b.path("src/demo.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    demo_mod.addImport("sd", sd_module);
+    const demo_exe = b.addExecutable(.{ .name = "sdzig-demo", .root_module = demo_mod });
+    b.installArtifact(demo_exe);
+
+    const run_demo_cmd = b.addRunArtifact(demo_exe);
+    run_demo_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_demo_cmd.addArgs(args);
+    const run_demo_step = b.step("run-demo", "Run the interactive demo");
+    run_demo_step.dependOn(&run_demo_cmd.step);
+
     // Validation harness: compares sdzig UNet output against torch oracle dumps.
     const val_mod = b.createModule(.{
         .root_source_file = b.path("src/validate.zig"),
