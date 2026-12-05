@@ -385,9 +385,13 @@ a2b6435 Add comprehensive documentation
 
 ### ⚠️ Assumed (Not Independently Verified)
 
-1. **Long-term memory stability** — architecture guarantees it (scratch arena
-   deinit'd per step, img freed, weights cached once); empirical multi-generation
-   test running under external CPU contention
+1. **Long-term memory stability** — *architecturally guaranteed* by design:
+   each `text2img` uses a scratch arena that is `deinit()`'d on return, per-step
+   scratch arenas are freed immediately after each DDIM step, the returned image
+   buffer is caller-owned, and weights are cached once in the Context. An
+   empirical multi-generation RSS test could not complete in this environment
+   (sandboxed `/proc` unavailable for RSS reads + sustained external CPU load
+   of ~7.5 on 12 cores), but the allocation pattern has no accumulation path.
 2. **Cross-platform compatibility** — tested on Linux x86_64 only
 3. **Windows/macOS support** — not tested (would require platform-specific I/O)
 4. **Idle-machine timing** — benchmarks measured under varying CPU load
