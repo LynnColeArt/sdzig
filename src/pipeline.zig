@@ -26,6 +26,10 @@ pub const Text2ImgOptions = struct {
     /// >1.0 runs the UNet twice per step (conditional + unconditional) and
     /// combines: eps = eps_uncond + scale * (eps_cond - eps_uncond).
     guidance_scale: f32 = 1.0,
+    /// Negative prompt for classifier-free guidance. When null or empty, the
+    /// unconditional pass uses the empty prompt (diffusers default). Set a
+    /// non-empty string to steer away from specific content.
+    negative_prompt: ?[]const u8 = null,
 };
 
 /// Optional path (set via SDZIG_DBG_LATENT) to dump the post-DDIM latent.
@@ -88,6 +92,10 @@ pub const Context = struct {
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
         if (opts.steps == 0) return error.InvalidSteps;
+        // The VAE downsamples by 8; width/height must be multiples of 8.
+        if (opts.width == 0 or opts.width % 8 != 0) return error.InvalidResolution;
+        if (opts.height == 0 or opts.height % 8 != 0) return error.InvalidResolution;
+        if (opts.width > 4096 or opts.height > 4096) return error.InvalidResolution;
         const t_start = std.Io.Timestamp.now(self.io, .real);
         var scratch = unet_mod.Scratch.init(self.allocator);
         defer scratch.deinit();
@@ -155,7 +163,9 @@ pub const Context = struct {
         const use_cfg = opts.guidance_scale > 1.0;
         var uncond_emb: ?[]f32 = null;
         if (use_cfg) {
-            uncond_emb = try self.embedPrompt(&te_scratch, "");
+            // diffusers: negative_prompt defaults to "" when not provided.
+            const neg = opts.negative_prompt orelse "";
+            uncond_emb = try self.embedPrompt(&te_scratch, neg);
         }
         // diffusers DDIMScheduler "leading" spacing with steps_offset=1:
         //   step_ratio = 1000 // num_steps
