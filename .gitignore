@@ -29,3 +29,13 @@ zig-out/
 .ref/e2e_*.ppm
 .ref/e2e_*.png
 .ref/e2e_*.log
+
+# External model checkpoints (the tokenizer fixtures use small .bin files).
+*.safetensors
+*.safetensors.bak
+*.ckpt
+*.pt
+*.pth
+*.gguf
+*.onnx
+pytorch_model*.bin

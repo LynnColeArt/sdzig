@@ -65,3 +65,7 @@ python tools/compare_diffusers.py /models/sd15 ./zig-out/bin/sdzig /tmp/sdzig-re
 The native consumer checks rectangular RGB output, deterministic reuse, negative conditioning, cancellation, stable host allocation counts after warmup and complete teardown. The Python reference check uses PyTorch, Diffusers, Transformers, NumPy and Pillow with local model files. It saves the actual initial noise, verifies the encoder activation, and compares embeddings, final latents and decoded RGB pixels.
 
 [Measured results](FINAL_REPORT.md) · [Architecture](ARCHITECTURE.md) · [Historical development audit](AUDIT.md)
+
+## License
+
+sdzig is available under the [MIT License](LICENSE). The bundled Hugging Face Diffusers reference sources in `.ref/`, including `.ref/ref060/`, retain their upstream notices and [Apache License 2.0](LICENSES/Apache-2.0.txt). Supply model weights separately under the checkpoint provider’s terms.
