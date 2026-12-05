@@ -33,6 +33,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (std.process.Environ.getPosix(init.environ, "SDZIG_DBG_INIT_LATENT")) |env_val| {
         sd.pipeline.debug_init_latent_path = env_val;
     }
+    // Optional: SDZIG_LOAD_INIT_LATENT=<path> loads an external init latent.
+    if (std.process.Environ.getPosix(init.environ, "SDZIG_LOAD_INIT_LATENT")) |env_val| {
+        sd.pipeline.debug_init_latent_load_path = env_val;
+    }
     // Optional: SDZIG_DBG_STEPS=<prefix> dumps per-step latent as <prefix>.<i>.bin.
     if (std.process.Environ.getPosix(init.environ, "SDZIG_DBG_STEPS")) |env_val| {
         sd.pipeline.debug_steps_path = env_val;

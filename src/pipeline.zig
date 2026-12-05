@@ -34,6 +34,9 @@ pub var debug_latent_path: ?[]const u8 = null;
 pub var debug_emb_path: ?[]const u8 = null;
 /// Optional path (set via SDZIG_DBG_INIT_LATENT) to dump the initial noise.
 pub var debug_init_latent_path: ?[]const u8 = null;
+/// Optional path (set via SDZIG_LOAD_INIT_LATENT) to load an external init
+/// latent (f32, length = latent_n) instead of generating from the seed.
+pub var debug_init_latent_load_path: ?[]const u8 = null;
 /// Optional path prefix (set via SDZIG_DBG_STEPS) to dump per-step latent as
 /// <prefix>.<i>.bin for each DDIM step i.
 pub var debug_steps_path: ?[]const u8 = null;
@@ -109,13 +112,26 @@ pub const Context = struct {
         std.debug.print("[timing] text encoder: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         const t1 = std.Io.Timestamp.now(self.io, .real);
 
-        // 2. initial noise (SD1.5 VAE latents are scaled by ~0.18215 in
-        // diffusers; the UNet operates on scaled latents)
-        const scaling_factor: f32 = 0.18215;
+        // 2. initial noise. The UNet operates on the SCALED latent space
+        // (latent * vae.scaling_factor). diffusers initializes the denoising
+        // latent as randn * scheduler.init_noise_sigma, and DDIM's
+        // init_noise_sigma is 1.0 — i.e. plain standard normal, NOT multiplied
+        // by the VAE scaling factor. The VAE scaling_factor (0.18215) is applied
+        // only at the encode/decode boundary (see step 5 below).
+        const scaling_factor: f32 = vae_mod.scaling_factor;
         var rng = sampler_mod.Rng.init(opts.seed);
         const x = try alloc.alloc(f32, latent_n);
-        sampler_mod.fillNoise(&rng, x);
-        for (x) |*v| v.* *= scaling_factor;
+        if (debug_init_latent_load_path) |load_path| {
+            // Validation hook: load an externally-provided init latent (raw f32,
+            // length latent_n) instead of generating from the seed. Used to
+            // compare against an oracle with identical starting noise.
+            const raw = try std.Io.Dir.cwd().readFileAlloc(self.io, load_path, self.allocator, .limited(latent_n * @sizeOf(f32) + 1024));
+            defer self.allocator.free(raw);
+            std.debug.assert(raw.len >= latent_n * @sizeOf(f32));
+            @memcpy(std.mem.sliceAsBytes(x), raw[0 .. latent_n * @sizeOf(f32)]);
+        } else {
+            sampler_mod.fillNoise(&rng, x);
+        }
         if (debug_init_latent_path) |dbg_path| {
             const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
             defer df.close(self.io);
@@ -221,11 +237,19 @@ pub const Context = struct {
         std.debug.print("[timing] vae decode: {d}ms\n", .{t3.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         std.debug.print("[timing] TOTAL: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
 
-        // 6. scale to u8 (SD VAE output is roughly [-1, 1])
+        // 6. scale to u8 (SD VAE output is roughly [-1, 1]).
+        // vae.decode emits channel-planar CHW [3, H, W]; PPM/PNG want
+        // pixel-interleaved HWC [H, W, 3]. Transpose while converting so the
+        // channels land in the right pixel slots (writing CHW flat as HWC
+        // scrambles the image into a tiled artifact).
         const out = try self.allocator.alloc(u8, lw.width * lw.height * 3);
-        for (rgb, 0..) |v, idx| {
-            const clamped = @max(-1.0, @min(1.0, v));
-            out[idx] = @intFromFloat(@round((clamped + 1.0) * 127.5));
+        const plane = lw.width * lw.height;
+        for (0..plane) |p| {
+            for (0..3) |c| {
+                const v = rgb[c * plane + p];
+                const clamped = @max(-1.0, @min(1.0, v));
+                out[p * 3 + c] = @intFromFloat(@round((clamped + 1.0) * 127.5));
+            }
         }
         return out;
     }
@@ -610,6 +634,13 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
                     var dot: f32 = 0;
                     for (0..head_dim) |d| dot += q_out[s * dim + off + d] * k_out[j * dim + off + d];
                     scores[j] = dot / @sqrt(@as(f32, @floatFromInt(head_dim)));
+                }
+                // CLIP text encoder is CAUSAL (OpenAI CLIP build_attention_mask:
+                // fill -inf then triu_(1) keeps -inf in the strict upper triangle).
+                // Token s attends only to keys j <= s. Mask j > s to -inf so the
+                // softmax assigns them zero weight.
+                if (s + 1 < seq) {
+                    @memset(scores[s + 1 .. seq], -std.math.inf(f32));
                 }
                 math.softmaxRow(scores[0..seq]);
                 for (0..head_dim) |d| {
