@@ -710,4 +710,4 @@ these edits; 42/42 unit tests pass.
 
 ### Replaying the historical tokenizer and kernel checks
 
-From the repository root, run `zig build`, then `python3 .ref/tok_sweep.py ./zig-out/bin/sdzig-validate /path/to/vocab_clip.txt` using the legacy combined CLIP text vocabulary. The six checked-in fixtures contain 77 expected token IDs apiece. The kernel benchmark uses deterministic synthetic tensors. Run `zig build-exe -O ReleaseFast --dep sd -Mroot=.ref/perf_bench.zig -Msd=src/root.zig -femit-bin=/tmp/sdzig-kernel-bench` and then `/tmp/sdzig-kernel-bench`.
+From the repository root, run `zig build`, then `sh tests/tokenizer-fixtures.sh /path/to/vocab_clip.txt` using the legacy combined CLIP text vocabulary. The six checked-in fixtures contain 77 expected token IDs apiece. The kernel benchmark uses deterministic synthetic tensors. Run `zig build-exe -O ReleaseFast --dep sd -Mroot=.ref/perf_bench.zig -Msd=src/root.zig -femit-bin=/tmp/sdzig-kernel-bench` and then `/tmp/sdzig-kernel-bench`.

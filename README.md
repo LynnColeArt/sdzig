@@ -59,13 +59,12 @@ zig build test
 zig build integration -- /models/sd15 /models/sd15/tokenizer/vocab.json
 zig build integration -- /models/sd15 /models/sd15/tokenizer/vocab.json \
     "$PWD/zig-out/lib/libsdzig-opencl.so"
-python tools/compare_diffusers.py /models/sd15 ./zig-out/bin/sdzig /tmp/sdzig-reference
 ```
 
-The native consumer checks rectangular RGB output, deterministic reuse, negative conditioning, cancellation, stable host allocation counts after warmup and complete teardown. The Python reference check uses PyTorch, Diffusers, Transformers, NumPy and Pillow with local model files. It saves the actual initial noise, verifies the encoder activation, and compares embeddings, final latents and decoded RGB pixels.
+The native consumer checks rectangular RGB output, deterministic reuse, negative conditioning, cancellation, stable host allocation counts after warmup and complete teardown. The verification report includes the fixed input and command for replaying the 256×256 comparison.
 
 [Measured results](FINAL_REPORT.md) · [Architecture](ARCHITECTURE.md) · [Historical development audit](AUDIT.md)
 
 ## License
 
-sdzig is available under the [MIT License](LICENSE). The bundled Hugging Face Diffusers reference sources in `.ref/`, including `.ref/ref060/`, retain their upstream notices and [Apache License 2.0](LICENSES/Apache-2.0.txt). Supply model weights separately under the checkpoint provider’s terms.
+sdzig is available under the [MIT License](LICENSE). Supply model weights separately under the checkpoint provider’s terms.

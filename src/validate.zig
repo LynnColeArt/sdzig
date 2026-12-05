@@ -317,6 +317,7 @@ fn runTok(alloc: std.mem.Allocator, io: std.Io, vocab_path: []const u8, oracle_i
         }
     }
     std.debug.print("mismatches: {d}/{d}\n", .{ mismatch, n });
+    if (mismatch != 0 or seq != zig_ids.len) return error.TokenMismatch;
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {

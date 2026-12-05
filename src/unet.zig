@@ -5,7 +5,7 @@
 //!
 //! Ground truth verified against:
 //!   - the real SD1.5 safetensors key inventory (.ref/unet_header.json, 686 keys)
-//!   - diffusers v0.6.0 source (.ref/ref060/*.py)
+//!   - upstream Diffusers v0.6.0 model sources
 //!   - the real unet/config.json (attention_head_dim=8, norm_eps=1e-5,
 //!     norm_num_groups=32, block_out_channels=[320,640,1280,1280],
 //!     downsample_padding=1, layers_per_block=2)

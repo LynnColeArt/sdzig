@@ -1,7 +1,5 @@
 //! VAE encoder/decoder for SD1.5 (diffusers v0.6.0 AutoencoderKL), verified
-//! against the real vae.safetensors header (248 keys) and the v0.6.0 source
-//! (.ref/ref060/vae.py, unet_blocks.py, attention.py, upsampling.py,
-//! downsampling.py).
+//! against the real vae.safetensors header (248 keys) and the upstream v0.6.0 model sources.
 //!
 //! Encoder: 3 -> 8ch@H/8 (mean+logvar moments). Down blocks all-128ch:
 //!   block0: r0,r1 @H (no ds) | block1: r0 128->256 @H, ds 256 @H/2, r1 256
