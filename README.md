@@ -21,9 +21,9 @@ Use a trusted plugin from the same build as the application. An explicit request
 
 Supply an SD 1.5 Diffusers directory containing `text_encoder/model.safetensors`, `unet/diffusion_pytorch_model.safetensors` and `vae/diffusion_pytorch_model.safetensors`. Each component also accepts its `.fp16.safetensors` filename. The original flat directory of component weights works too. Tokenizer inputs can be a combined `tokenizer.json`, `vocab.json` with its sibling `merges.txt`, or the legacy combined text file. This implementation uses SD 1.5's causal CLIP, QuickGELU and scaled-linear DDIM scheduler. A checkpoint with different architecture or scheduler settings needs separate validation.
 
-## Embed in Actamorph
+## Use sdzig in a Zig application
 
-Add sdzig as a Zig package dependency (for sibling checkouts, `.sdzig = .{ .path = "../test-project" }` in the host's `build.zig.zon` dependencies). Import its public module in the host build.
+Add sdzig as a Zig package dependency (for sibling checkouts, `.sdzig = .{ .path = "../sdzig" }` in the host's `build.zig.zon` dependencies). Import its public module in the host build.
 
 ```zig
 const diffusion = b.dependency("sdzig", .{ .target = target, .optimize = optimize });
