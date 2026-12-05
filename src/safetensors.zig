@@ -25,10 +25,10 @@ pub const DType = enum {
 
 pub fn parseDtype(s: []const u8) DType {
     const table = .{
-        .{ "F32", DType.f32 },   .{ "F64", DType.f64 },
-        .{ "F16", DType.f16 },   .{ "BF16", DType.bf16 },
-        .{ "I64", DType.i64 },   .{ "I32", DType.i32 },
-        .{ "U32", DType.u32 },   .{ "U8", DType.u8 },
+        .{ "F32", DType.f32 },    .{ "F64", DType.f64 },
+        .{ "F16", DType.f16 },    .{ "BF16", DType.bf16 },
+        .{ "I64", DType.i64 },    .{ "I32", DType.i32 },
+        .{ "U32", DType.u32 },    .{ "U8", DType.u8 },
         .{ "BOOL", DType.bool_ },
     };
     inline for (table) |pair| {
@@ -65,7 +65,7 @@ pub const Reader = struct {
     arena: std.heap.ArenaAllocator,
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Reader {
-        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
             std.debug.print("safetensors: cannot open {s}: {s}\n", .{ path, @errorName(err) });
             return err;
         };
@@ -228,12 +228,8 @@ pub const Reader = struct {
                 for (raw, 0..) |v, i| out[i] = f16ToF32(v);
             },
             .bf16 => {
-                const raw = std.mem.bytesAsSlice(u32, base[0 .. count * 4]);
-                for (raw, 0..) |v, i| {
-                    var buf: [4]u8 align(4) = .{ 0, 0, 0, 0 };
-                    std.mem.writeInt(u32, &buf, v << 16, .little);
-                    out[i] = @as(*const f32, @ptrCast(&buf)).*;
-                }
+                const raw = std.mem.bytesAsSlice(u16, base[0 .. count * 2]);
+                for (raw, 0..) |v, i| out[i] = @bitCast(@as(u32, v) << 16);
             },
             .i64 => {
                 const raw = std.mem.bytesAsSlice(i64, base[0 .. count * 8]);

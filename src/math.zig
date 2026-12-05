@@ -120,8 +120,7 @@ pub fn erf(x: f32) f32 {
     return sign * y;
 }
 
-/// Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2))). This is what CLIP text
-/// encoder (transformers) uses; diffusers' default is the tanh approximation.
+/// Erf-based GELU. SD 1.5 CLIP uses QuickGELU in its text MLP.
 pub fn geluExact(x: f32) f32 {
     return 0.5 * x * (1.0 + erf(x / @sqrt(2.0)));
 }

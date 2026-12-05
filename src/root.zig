@@ -17,6 +17,7 @@ pub const Context = pipeline.Context;
 pub const Text2ImgOptions = pipeline.Text2ImgOptions;
 
 test {
+    _ = @import("pipeline.zig");
     _ = @import("math.zig");
     _ = @import("tensor.zig");
     _ = @import("safetensors.zig");

@@ -1,0 +1,7 @@
+.{
+    .name = .sdzig,
+    .version = "0.1.0",
+    .fingerprint = 0xf29bc4c5391bfa21,
+    .minimum_zig_version = "0.16.0",
+    .paths = .{ "src", "tests", "tools", "FINAL_REPORT.md", "ARCHITECTURE.md", "AUDIT.md", "build.zig", "build.zig.zon", "README.md" },
+}

@@ -65,9 +65,11 @@ pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     ws: weights_mod.WeightSet,
+    gpu: ?@import("gpu.zig").Backend = null,
+    weight_arena: std.heap.ArenaAllocator,
     tok: tokenizer_mod.Tokenizer,
     schedule: sampler_mod.Schedule,
-    
+
     /// Cached weight structures (loaded once, reused across generations).
     /// These hold pointers into ws.cache, so they remain valid as long as ws lives.
     cached_unet_weights: ?*unet_mod.Weights = null,
@@ -83,7 +85,17 @@ pub const Context = struct {
             std.debug.print("pipeline: cannot read vocab {s}: {s}\n", .{ vocab_path, @errorName(err) });
             return err;
         };
-        const tok = try tokenizer_mod.Tokenizer.load(allocator, vocab_content);
+        defer allocator.free(vocab_content);
+        const tok = if (std.mem.endsWith(u8, vocab_path, ".json")) blk: {
+            if (std.mem.eql(u8, std.fs.path.basename(vocab_path), "vocab.json")) {
+                const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(vocab_path) orelse ".", "merges.txt" });
+                defer allocator.free(path);
+                const merges = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
+                defer allocator.free(merges);
+                break :blk try tokenizer_mod.Tokenizer.loadJson(allocator, vocab_content, merges);
+            }
+            break :blk try tokenizer_mod.Tokenizer.loadJson(allocator, vocab_content, null);
+        } else try tokenizer_mod.Tokenizer.load(allocator, vocab_content);
         errdefer {
             var t = tok;
             t.deinit();
@@ -92,14 +104,27 @@ pub const Context = struct {
             .allocator = allocator,
             .io = io,
             .ws = ws,
+            .weight_arena = std.heap.ArenaAllocator.init(allocator),
             .tok = tok,
             .schedule = sampler_mod.Schedule.initScaledLinear(),
         };
     }
 
+    /// Load the optional sdzig OpenCL plugin. Call between generations.
+    pub fn enableGpu(self: *Context, plugin_path: []const u8) !void {
+        const backend = try @import("gpu.zig").Backend.init(plugin_path);
+        if (self.gpu) |*old| old.deinit();
+        self.gpu = backend;
+    }
+
+    pub fn disableGpu(self: *Context) void {
+        if (self.gpu) |*gpu| gpu.deinit();
+        self.gpu = null;
+    }
+
     pub fn deinit(self: *Context) void {
-        // Note: cached_unet_weights and cached_vae_weights point into ws.cache,
-        // which is freed by ws.deinit(). We don't own them separately.
+        self.disableGpu();
+        self.weight_arena.deinit();
         self.ws.deinit();
         self.tok.deinit();
         self.* = undefined;
@@ -108,7 +133,11 @@ pub const Context = struct {
     /// Get or load UNet weights (cached after first call).
     fn getUnetWeights(self: *Context) !*unet_mod.Weights {
         if (self.cached_unet_weights) |uw| return uw;
-        const uw = try loadUnetWeights(self, self.allocator);
+        var temp = std.heap.ArenaAllocator.init(self.allocator);
+        defer temp.deinit();
+        const loaded = try loadUnetWeights(self, temp.allocator());
+        const uw = try self.weight_arena.allocator().create(unet_mod.Weights);
+        uw.* = loaded.*;
         self.cached_unet_weights = uw;
         return uw;
     }
@@ -116,7 +145,11 @@ pub const Context = struct {
     /// Get or load VAE weights (cached after first call).
     fn getVaeWeights(self: *Context) !*const vae_mod.VaeWeights {
         if (self.cached_vae_weights) |vw| return vw;
-        const vw = try loadVaeWeights(self, self.allocator);
+        var temp = std.heap.ArenaAllocator.init(self.allocator);
+        defer temp.deinit();
+        const loaded = try loadVaeWeights(self, temp.allocator());
+        const vw = try self.weight_arena.allocator().create(vae_mod.VaeWeights);
+        vw.* = loaded.*;
         self.cached_vae_weights = vw;
         return vw;
     }
@@ -128,13 +161,25 @@ pub const Context = struct {
         return textEncoderForwardCap(scratch, &self.ws, ids, null);
     }
 
+    fn retainEmbedding(self: *Context, prompt: []const u8, dest: std.mem.Allocator) ![]f32 {
+        var encoder_scratch = unet_mod.Scratch.init(self.allocator);
+        defer encoder_scratch.deinit();
+        return dest.dupe(f32, try self.embedPrompt(&encoder_scratch, prompt));
+    }
+
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
-        if (opts.steps == 0) return error.InvalidSteps;
+        if (opts.steps == 0 or opts.steps >= sampler_mod.num_train_timesteps) return error.InvalidSteps;
         // The VAE downsamples by 8; width/height must be multiples of 8.
         if (opts.width == 0 or opts.width % 8 != 0) return error.InvalidResolution;
         if (opts.height == 0 or opts.height % 8 != 0) return error.InvalidResolution;
         if (opts.width > 4096 or opts.height > 4096) return error.InvalidResolution;
+        if (!std.math.isFinite(opts.guidance_scale)) return error.InvalidGuidance;
+        const backend = @import("gpu.zig");
+        const previous = backend.active;
+        backend.active = if (self.gpu) |*gpu| gpu else null;
+        defer backend.active = previous;
+        if (self.gpu) |*gpu| gpu.failed = false;
         const t_start = std.Io.Timestamp.now(self.io, .real);
         var scratch = unet_mod.Scratch.init(self.allocator);
         defer scratch.deinit();
@@ -145,11 +190,8 @@ pub const Context = struct {
         const latent_w = lw.width / 8;
         const latent_n = 4 * latent_h * latent_w;
 
-        // 1. text embeddings (own scratch: freed before the DDIM loop so the
-        // per-run arena does not accumulate every step's intermediates)
-        var te_scratch = unet_mod.Scratch.init(self.allocator);
-        defer te_scratch.deinit();
-        const text_emb = try self.embedPrompt(&te_scratch, prompt);
+        // Keep only the final embedding across sampling steps.
+        const text_emb = try self.retainEmbedding(prompt, alloc);
         if (debug_emb_path) |dbg_path| {
             const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
             defer df.close(self.io);
@@ -174,7 +216,7 @@ pub const Context = struct {
             // compare against an oracle with identical starting noise.
             const raw = try std.Io.Dir.cwd().readFileAlloc(self.io, load_path, self.allocator, .limited(latent_n * @sizeOf(f32) + 1024));
             defer self.allocator.free(raw);
-            std.debug.assert(raw.len >= latent_n * @sizeOf(f32));
+            if (raw.len != latent_n * @sizeOf(f32)) return error.InvalidLatent;
             @memcpy(std.mem.sliceAsBytes(x), raw[0 .. latent_n * @sizeOf(f32)]);
         } else {
             sampler_mod.fillNoise(&rng, x);
@@ -204,7 +246,7 @@ pub const Context = struct {
         if (use_cfg) {
             // diffusers: negative_prompt defaults to "" when not provided.
             const neg = opts.negative_prompt orelse "";
-            uncond_emb = try self.embedPrompt(&te_scratch, neg);
+            uncond_emb = try self.retainEmbedding(neg, alloc);
         }
         // diffusers DDIMScheduler "leading" spacing with steps_offset=1:
         //   step_ratio = 1000 // num_steps
@@ -224,25 +266,27 @@ pub const Context = struct {
                 {
                     const input = unet_mod.UnetInput{
                         .latent = x,
+                        .shape = .{ .h = latent_h, .w = latent_w },
                         .timestep = @floatFromInt(t_idx),
                         .text_emb = text_emb,
                         .text_seq = tokenizer_mod.Tokenizer.context_length,
                     };
                     var step_scratch = unet_mod.Scratch.init(self.allocator);
-                    try unet_mod.forward(&step_scratch, uw, self.allocator, input, out_buf);
-                    step_scratch.deinit();
+                    defer step_scratch.deinit();
+                    try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, out_buf);
                 }
                 // Unconditional pass (empty prompt)
                 {
                     const input = unet_mod.UnetInput{
                         .latent = x,
+                        .shape = .{ .h = latent_h, .w = latent_w },
                         .timestep = @floatFromInt(t_idx),
                         .text_emb = uncond_emb.?,
                         .text_seq = tokenizer_mod.Tokenizer.context_length,
                     };
                     var step_scratch = unet_mod.Scratch.init(self.allocator);
-                    try unet_mod.forward(&step_scratch, uw, self.allocator, input, eps_uncond);
-                    step_scratch.deinit();
+                    defer step_scratch.deinit();
+                    try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, eps_uncond);
                 }
                 // Combine: eps = eps_uncond + scale * (eps_cond - eps_uncond)
                 const scale = opts.guidance_scale;
@@ -250,25 +294,30 @@ pub const Context = struct {
             } else {
                 const input = unet_mod.UnetInput{
                     .latent = x,
+                    .shape = .{ .h = latent_h, .w = latent_w },
                     .timestep = @floatFromInt(t_idx),
                     .text_emb = text_emb,
                     .text_seq = tokenizer_mod.Tokenizer.context_length,
                 };
                 var step_scratch = unet_mod.Scratch.init(self.allocator);
-                try unet_mod.forward(&step_scratch, uw, self.allocator, input, out_buf);
-                step_scratch.deinit();
+                defer step_scratch.deinit();
+                try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, out_buf);
             }
             std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
+            if (self.gpu) |gpu| if (gpu.failed) return error.GpuDispatchFailed;
             sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t_idx, x);
             if (debug_steps_path) |dbg_path| {
                 const sp = try std.fmt.allocPrint(self.allocator, "{s}.{d}.bin", .{ dbg_path, i });
+                defer self.allocator.free(sp);
                 const df = try std.Io.Dir.cwd().createFile(self.io, sp, .{});
                 defer df.close(self.io);
                 try df.writeStreamingAll(self.io, std.mem.sliceAsBytes(x));
-                self.allocator.free(sp);
             }
             // Progress callback: allow GUI to update and support cancellation.
             if (opts.progress_callback) |cb| {
+                const current = backend.active;
+                backend.active = null;
+                defer backend.active = current;
                 const should_continue = cb(i, opts.steps, opts.progress_user_data);
                 if (!should_continue) {
                     std.debug.print("[info] generation cancelled at step {d}/{d}\n", .{ i + 1, opts.steps });
@@ -293,6 +342,8 @@ pub const Context = struct {
         try vae_mod.decode(&scratch, vw, x_unscaled, latent_h, latent_w, rgb);
         std.debug.print("[timing] vae decode: {d}ms\n", .{t3.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         std.debug.print("[timing] TOTAL: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+
+        if (self.gpu) |gpu| if (gpu.failed) return error.GpuDispatchFailed;
 
         // 6. scale to u8 (SD VAE output is roughly [-1, 1]).
         // vae.decode emits channel-planar CHW [3, H, W]; PPM/PNG want
@@ -470,18 +521,27 @@ fn loadResnetWeightsVae(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, pr
     };
 }
 
+fn vaeProjection(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix: []const u8, old_suffix: []const u8, new_suffix: []const u8) ![]f32 {
+    const legacy = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ prefix, old_suffix });
+    defer alloc.free(legacy);
+    if (try ws.getOptional(legacy)) |tensor| return tensor;
+    const current = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ prefix, new_suffix });
+    defer alloc.free(current);
+    return ws.get(current);
+}
+
 fn loadAttnWeightsVae(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, prefix: []const u8) !vae_mod.AttnW {
     return .{
         .gn_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.group_norm.weight", .{prefix})),
         .gn_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.group_norm.bias", .{prefix})),
-        .q_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.query.weight", .{prefix})),
-        .q_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.query.bias", .{prefix})),
-        .k_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.key.weight", .{prefix})),
-        .k_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.key.bias", .{prefix})),
-        .v_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.value.weight", .{prefix})),
-        .v_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.value.bias", .{prefix})),
-        .proj_w = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_attn.weight", .{prefix})),
-        .proj_b = try ws.get(try std.fmt.allocPrint(alloc, "{s}.proj_attn.bias", .{prefix})),
+        .q_w = try vaeProjection(ws, alloc, prefix, "query.weight", "to_q.weight"),
+        .q_b = try vaeProjection(ws, alloc, prefix, "query.bias", "to_q.bias"),
+        .k_w = try vaeProjection(ws, alloc, prefix, "key.weight", "to_k.weight"),
+        .k_b = try vaeProjection(ws, alloc, prefix, "key.bias", "to_k.bias"),
+        .v_w = try vaeProjection(ws, alloc, prefix, "value.weight", "to_v.weight"),
+        .v_b = try vaeProjection(ws, alloc, prefix, "value.bias", "to_v.bias"),
+        .proj_w = try vaeProjection(ws, alloc, prefix, "proj_attn.weight", "to_out.0.weight"),
+        .proj_b = try vaeProjection(ws, alloc, prefix, "proj_attn.bias", "to_out.0.bias"),
     };
 }
 
@@ -527,8 +587,7 @@ fn loadVaeWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*co
     // encoder down blocks: 4 x 2 resnets (conv_shortcut optional)
     for (0..4) |b| {
         for (0..2) |rn| {
-            vw_mut.enc_resnets[b][rn] = try loadResnetWeightsVae(ws, alloc,
-                try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.resnets.{d}", .{ b, rn }));
+            vw_mut.enc_resnets[b][rn] = try loadResnetWeightsVae(ws, alloc, try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.resnets.{d}", .{ b, rn }));
         }
         if (b < 3) {
             vw_mut.enc_ds_w[b] = try ws.get(try std.fmt.allocPrint(alloc, "encoder.down_blocks.{d}.downsamplers.0.conv.weight", .{b}));
@@ -540,15 +599,13 @@ fn loadVaeWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*co
     }
     // encoder mid: 2 resnets
     for (0..2) |rn| {
-        vw_mut.enc_mid_resnets[rn] = try loadResnetWeightsVae(ws, alloc,
-            try std.fmt.allocPrint(alloc, "encoder.mid_block.resnets.{d}", .{rn}));
+        vw_mut.enc_mid_resnets[rn] = try loadResnetWeightsVae(ws, alloc, try std.fmt.allocPrint(alloc, "encoder.mid_block.resnets.{d}", .{rn}));
     }
 
     // decoder up blocks: 4 x 3 resnets (conv_shortcut optional)
     for (0..4) |ub| {
         for (0..3) |rn| {
-            vw_mut.dec_resnets[ub][rn] = try loadResnetWeightsVae(ws, alloc,
-                try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.resnets.{d}", .{ ub, rn }));
+            vw_mut.dec_resnets[ub][rn] = try loadResnetWeightsVae(ws, alloc, try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.resnets.{d}", .{ ub, rn }));
         }
         if (ub < 3) {
             vw_mut.dec_up_w[ub] = try ws.get(try std.fmt.allocPrint(alloc, "decoder.up_blocks.{d}.upsamplers.0.conv.weight", .{ub}));
@@ -560,8 +617,7 @@ fn loadVaeWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*co
     }
     // decoder mid: 2 resnets
     for (0..2) |rn| {
-        vw_mut.dec_mid_resnets[rn] = try loadResnetWeightsVae(ws, alloc,
-            try std.fmt.allocPrint(alloc, "decoder.mid_block.resnets.{d}", .{rn}));
+        vw_mut.dec_mid_resnets[rn] = try loadResnetWeightsVae(ws, alloc, try std.fmt.allocPrint(alloc, "decoder.mid_block.resnets.{d}", .{rn}));
     }
 
     return vw_mut;
@@ -729,7 +785,7 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
             for (0..4 * dim) |o| {
                 var acc: f32 = fc1_b[o];
                 for (0..dim) |i| acc += xn2[s * dim + i] * fc1_w[o * dim + i];
-                hidden[s * 4 * dim + o] = math.geluExact(acc);
+                hidden[s * 4 * dim + o] = acc / (1.0 + @exp(-1.702 * acc));
             }
         }
         if (cap) |c| if (l == 0) try c.record("L0.mlp1", hidden);
@@ -781,4 +837,16 @@ pub fn writePpm(io: std.Io, allocator: std.mem.Allocator, path: []const u8, rgb:
     try buf.appendSlice(header);
     try buf.appendSlice(rgb);
     try file.writeStreamingAll(io, buf.items);
+}
+
+test "reject invalid sampling options before loading model weights" {
+    var ctx: Context = undefined;
+    for ([_]usize{ 0, 1000, 1001 }) |steps| {
+        try std.testing.expectError(error.InvalidSteps, ctx.text2img("test", .{ .steps = steps }));
+    }
+    for ([_]usize{ 0, 63, 4104 }) |dimension| {
+        try std.testing.expectError(error.InvalidResolution, ctx.text2img("test", .{ .width = dimension }));
+        try std.testing.expectError(error.InvalidResolution, ctx.text2img("test", .{ .height = dimension }));
+    }
+    try std.testing.expectError(error.InvalidGuidance, ctx.text2img("test", .{ .guidance_scale = std.math.nan(f32) }));
 }

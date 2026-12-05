@@ -50,18 +50,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
         } else |_| {}
     }
 
-
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
     var ctx = try sd.Context.init(alloc, io, weights_dir, vocab_path);
     defer ctx.deinit();
+    if (std.process.Environ.getPosix(init.environ, "SDZIG_GPU_PLUGIN")) |path| try ctx.enableGpu(path);
 
     std.debug.print("generating: {s} ({d}x{d}, {d} steps, seed {d}, cfg {d})\n", .{ prompt, width, height, steps, seed, guidance_scale });
     const img = try ctx.text2img(prompt, .{ .steps = steps, .seed = seed, .width = width, .height = height, .guidance_scale = guidance_scale, .negative_prompt = negative_prompt });
     defer alloc.free(img);
 
+    if (ctx.gpu) |gpu| std.debug.print("OpenCL dispatches: {d}\n", .{gpu.dispatches});
     try sd.pipeline.writePpm(io, alloc, out_path, img, width, height);
     std.debug.print("wrote {s}\n", .{out_path});
 }

@@ -43,6 +43,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const load_start = std.Io.Timestamp.now(io, .real);
     var ctx = try sd.Context.init(alloc, io, weights_dir, vocab_path);
     defer ctx.deinit();
+    if (std.process.Environ.getPosix(init.environ, "SDZIG_GPU_PLUGIN")) |path| try ctx.enableGpu(path);
     
     const load_time = load_start.durationTo(std.Io.Timestamp.now(io, .real)).toMilliseconds();
     std.debug.print("Model loaded in {d}ms\n\n", .{load_time});

@@ -10,11 +10,19 @@ pub fn build(b: *std.Build) void {
         "Prioritize performance, safety, or binary size",
     ) orelse .ReleaseFast;
 
-    const sd_module = b.createModule(.{
+    const sd_module = b.addModule("sd", .{
+        .link_libc = true,
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+
+    if (b.option(bool, "opencl", "Build the optional OpenCL GPU plugin") orelse false) {
+        const native = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        native.addCSourceFile(.{ .file = b.path("src/gpu/opencl.c") });
+        native.linkSystemLibrary("OpenCL", .{});
+        b.installArtifact(b.addLibrary(.{ .name = "sdzig-opencl", .linkage = .dynamic, .root_module = native }));
+    }
 
     const lib = b.addLibrary(.{
         .name = "sdzig",
@@ -63,7 +71,15 @@ pub fn build(b: *std.Build) void {
     const val_exe = b.addExecutable(.{ .name = "sdzig-validate", .root_module = val_mod });
     b.installArtifact(val_exe);
 
-
+    const consumer = b.addExecutable(.{ .name = "sdzig-consumer", .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/consumer.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    consumer.root_module.addImport("sd", sd_module);
+    const run_consumer = b.addRunArtifact(consumer);
+    if (b.args) |args| run_consumer.addArgs(args);
+    b.step("integration", "Check Context reuse, cancellation and ownership with real weights").dependOn(&run_consumer.step);
 
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

@@ -80,7 +80,7 @@ fn runUnet(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle
 
     std.debug.print("inputs: sample {d}x{d}x{d}x{d}, enc {d}x{d}x{d}, timestep={d}\n", .{
         sample.shape[0], sample.shape[1], sample.shape[2], sample.shape[3],
-        enc.shape[0],  enc.shape[1],      enc.shape[2],  timestep,
+        enc.shape[0],    enc.shape[1],    enc.shape[2],    timestep,
     });
 
     var scratch = unet.Scratch.init(alloc);
@@ -90,6 +90,7 @@ fn runUnet(alloc: std.mem.Allocator, io: std.Io, weights_dir: []const u8, oracle
 
     const input = unet.UnetInput{
         .latent = sample.data,
+        .shape = .{ .h = sample.shape[2], .w = sample.shape[3] },
         .timestep = timestep,
         .text_emb = enc.data,
         .text_seq = enc.shape[1],

@@ -24,7 +24,7 @@ pub const WeightSet = struct {
             readers.deinit();
         }
 
-        const dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
+        const dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
             std.debug.print("weights: cannot open dir {s}: {s}\n", .{ dir_path, @errorName(err) });
             return err;
         };
@@ -32,19 +32,30 @@ pub const WeightSet = struct {
 
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (entry.kind != .file) continue;
+            if (entry.kind != .file and entry.kind != .sym_link) continue;
             if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
             const full = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
             defer allocator.free(full);
-            const reader = try safetensors.Reader.open(allocator, io, full);
+            var reader = try safetensors.Reader.open(allocator, io, full);
+            errdefer reader.deinit();
             try readers.append(reader);
         }
 
         if (readers.items.len == 0) {
-            std.debug.print("weights: no .safetensors files found in {s}\n", .{dir_path});
-            return error.NoWeights;
+            for ([_][]const u8{ "text_encoder", "unet", "vae" }, [_][]const u8{ "model", "diffusion_pytorch_model", "diffusion_pytorch_model" }) |component, stem| {
+                for ([_][]const u8{ ".safetensors", ".fp16.safetensors" }) |suffix| {
+                    const path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}{s}", .{ dir_path, component, stem, suffix });
+                    defer allocator.free(path);
+                    var reader = safetensors.Reader.open(allocator, io, path) catch |err| switch (err) {
+                        error.FileNotFound => continue,
+                        else => return err,
+                    };
+                    errdefer reader.deinit();
+                    try readers.append(reader);
+                    break;
+                } else return error.NoWeights;
+            }
         }
-
         return .{
             .readers = readers,
             .allocator = allocator,
@@ -59,8 +70,7 @@ pub const WeightSet = struct {
             rr.deinit();
         }
         self.readers.deinit();
-        var cit = self.cache.valueIterator();
-        while (cit.next()) |v| self.allocator.free(v.*);
+
         self.cache.deinit();
         self.* = undefined;
     }
@@ -69,15 +79,7 @@ pub const WeightSet = struct {
     /// if needed; valid until WeightSet.deinit). Converted tensors are
     /// memoized so repeated `get` calls are O(1) after the first.
     pub fn get(self: *WeightSet, name: []const u8) ![]f32 {
-        if (self.cache.get(name)) |cached| return cached;
-        for (self.readers.items) |*reader| {
-            if (reader.get(name)) |meta| {
-                const converted = try reader.f32Slice(meta);
-                const duped = try self.allocator.dupe(f32, converted);
-                try self.cache.put(try self.allocator.dupe(u8, name), duped);
-                return duped;
-            }
-        }
+        if (try self.getOptional(name)) |tensor| return tensor;
         std.debug.print("weights: tensor '{s}' not found\n", .{name});
         return error.TensorNotFound;
     }
@@ -90,9 +92,8 @@ pub const WeightSet = struct {
         for (self.readers.items) |*reader| {
             if (reader.get(name)) |meta| {
                 const converted = try reader.f32Slice(meta);
-                const duped = try self.allocator.dupe(f32, converted);
-                try self.cache.put(try self.allocator.dupe(u8, name), duped);
-                return duped;
+                try self.cache.put(meta.name, converted);
+                return converted;
             }
         }
         return null;

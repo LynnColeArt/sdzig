@@ -55,7 +55,6 @@ const byte_to_unicode_table = [256]u21{
     0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF,
 };
 
-
 /// utf-8 encode a codepoint into buf; returns length or error.
 fn utf8Encode(cp: u21, buf: []u8) ?usize {
     if (cp < 0x80) {
@@ -97,60 +96,109 @@ pub const Tokenizer = struct {
     pub const context_length: usize = 77;
     const end_of_word_suffix: []const u8 = "</w>";
 
-    /// Parse a vocab.txt buffer. File IO is the caller's job (Zig 0.16 Io API).
-    ///
-    /// Canonical CLIP format (as in openai/clip's bpe_simple_vocab_16e6.txt):
-    ///   - merge lines "left right" (rank = order in file)
-    ///   - a `#version: 0.2 -` marker line
-    ///   - vocab lines "token id"
-    /// We also accept vocab-before-merge ordering for robustness.
-    pub fn load(allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
-        var vocab = std.StringHashMap(u32).init(allocator);
-        var merges = std.StringHashMap(u32).init(allocator);
-        var tokens_list = std.array_list.Managed([]const u8).init(allocator);
+    fn empty(allocator: std.mem.Allocator) Tokenizer {
+        return .{ .vocab = .init(allocator), .merges = .init(allocator), .id_to_token = &.{}, .allocator = allocator };
+    }
 
+    fn putOwned(self: *Tokenizer, map: *std.StringHashMap(u32), key: []const u8, value: u32) !void {
+        if (map.getPtr(key)) |existing| {
+            existing.* = value;
+            return;
+        }
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        try map.put(owned, value);
+    }
+
+    fn indexVocabulary(self: *Tokenizer) !void {
+        var length: usize = 0;
+        var entries = self.vocab.iterator();
+        while (entries.next()) |entry| {
+            if (entry.value_ptr.* > end_token_id) return error.InvalidVocabulary;
+            length = @max(length, @as(usize, entry.value_ptr.*) + 1);
+        }
+        self.id_to_token = try self.allocator.alloc([]const u8, length);
+        @memset(self.id_to_token, "");
+        entries = self.vocab.iterator();
+        while (entries.next()) |entry| self.id_to_token[entry.value_ptr.*] = entry.key_ptr.*;
+    }
+
+    /// Load the original combined text vocabulary.
+    pub fn load(allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+        var tok = empty(allocator);
+        errdefer tok.deinit();
         var lines = std.mem.splitScalar(u8, content, '\n');
         var rank: u32 = 0;
         while (lines.next()) |raw_line| {
             const line = std.mem.trimEnd(u8, raw_line, "\r");
-            if (line.len == 0) continue;
-            if (std.mem.startsWith(u8, line, "#")) continue; // #version marker
-            // Distinguish vocab line "token id" from merge line "left right":
-            // a vocab line's last field parses as u32.
+            if (std.mem.startsWith(u8, line, "#version:")) continue;
             var it = std.mem.tokenizeScalar(u8, line, ' ');
             const first = it.next() orelse continue;
             const second = it.next() orelse continue;
-            if (it.next() != null) continue; // more than 2 fields: skip
+            if (it.next() != null) continue;
             if (std.fmt.parseInt(u32, second, 10)) |id| {
-                // vocab line "token id"
-                try vocab.put(try allocator.dupe(u8, first), id);
-                while (tokens_list.items.len <= id) {
-                    try tokens_list.append("");
-                }
-                tokens_list.items[id] = try allocator.dupe(u8, first);
+                try tok.putOwned(&tok.vocab, first, id);
             } else |_| {
-                // merge line "left right"
-                try merges.put(try allocator.dupe(u8, line), rank);
+                try tok.putOwned(&tok.merges, line, rank);
                 rank += 1;
             }
         }
+        try tok.indexVocabulary();
+        return tok;
+    }
 
-        return .{
-            .vocab = vocab,
-            .merges = merges,
-            .id_to_token = try tokens_list.toOwnedSlice(),
-            .allocator = allocator,
-        };
+    /// Hugging Face tokenizer.json, or vocab.json paired with the supplied merges.txt.
+    pub fn loadJson(allocator: std.mem.Allocator, content: []const u8, merge_text: ?[]const u8) !Tokenizer {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidVocabulary;
+        const model = if (merge_text == null) parsed.value.object.get("model") else null;
+        if (model) |m| if (m != .object) return error.InvalidVocabulary;
+        const vocab = if (model) |m| m.object.get("vocab") orelse return error.InvalidVocabulary else parsed.value;
+        if (vocab != .object) return error.InvalidVocabulary;
+        var tok = empty(allocator);
+        errdefer tok.deinit();
+        var entries = vocab.object.iterator();
+        while (entries.next()) |entry| {
+            const value = entry.value_ptr.*;
+            if (value != .integer or value.integer < 0 or value.integer > end_token_id) return error.InvalidVocabulary;
+            try tok.putOwned(&tok.vocab, entry.key_ptr.*, @intCast(value.integer));
+        }
+        if (model) |m| {
+            const merges = m.object.get("merges") orelse return error.InvalidVocabulary;
+            if (merges != .array) return error.InvalidVocabulary;
+            for (merges.array.items, 0..) |pair, rank| {
+                if (pair == .string) {
+                    try tok.putOwned(&tok.merges, pair.string, @intCast(rank));
+                } else {
+                    if (pair != .array or pair.array.items.len != 2) return error.InvalidVocabulary;
+                    const parts = pair.array.items;
+                    if (parts[0] != .string or parts[1] != .string) return error.InvalidVocabulary;
+                    const key = try std.mem.join(allocator, " ", &.{ parts[0].string, parts[1].string });
+                    defer allocator.free(key);
+                    try tok.putOwned(&tok.merges, key, @intCast(rank));
+                }
+            }
+        } else {
+            var lines = std.mem.tokenizeAny(u8, merge_text orelse return error.MissingMerges, "\r\n");
+            var rank: u32 = 0;
+            while (lines.next()) |line| {
+                if (std.mem.startsWith(u8, line, "#version:")) continue;
+                try tok.putOwned(&tok.merges, line, rank);
+                rank += 1;
+            }
+        }
+        try tok.indexVocabulary();
+        return tok;
     }
 
     pub fn deinit(self: *Tokenizer) void {
         var vit = self.vocab.keyIterator();
-        while (vit.next()) |k| self.allocator.free(k.*);
+        while (vit.next()) |key| self.allocator.free(key.*);
         self.vocab.deinit();
         var mit = self.merges.keyIterator();
-        while (mit.next()) |k| self.allocator.free(k.*);
+        while (mit.next()) |key| self.allocator.free(key.*);
         self.merges.deinit();
-        for (self.id_to_token) |t| self.allocator.free(t);
         self.allocator.free(self.id_to_token);
         self.* = undefined;
     }
@@ -184,6 +232,7 @@ pub const Tokenizer = struct {
         @memset(out, end_token_id);
         const n = @min(ids.items.len, context_length);
         @memcpy(out[0..n], ids.items[0..n]);
+        out[context_length - 1] = end_token_id;
         return out;
     }
 
@@ -462,4 +511,11 @@ test "byte_to_unicode identity for printable ascii" {
     try std.testing.expectEqual(@as(u21, 'z'), byte_to_unicode_table['z']);
     try std.testing.expectEqual(@as(u21, '0'), byte_to_unicode_table['0']);
     try std.testing.expectEqual(@as(u21, 0x100), byte_to_unicode_table[0]);
+}
+
+test "split Hugging Face vocabulary accepts the token model and numeric merge symbols" {
+    var tokenizer = try Tokenizer.loadJson(std.testing.allocator, "{\"model\":1,\"a</w>\":2}", "#version: 0.2\na 1\n");
+    defer tokenizer.deinit();
+    try std.testing.expectEqual(@as(u32, 1), tokenizer.vocab.get("model").?);
+    try std.testing.expectEqual(@as(u32, 0), tokenizer.merges.get("a 1").?);
 }

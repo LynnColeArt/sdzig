@@ -184,6 +184,16 @@ pub fn conv2d(
     const out_w = outSize(in_w, p);
     const spatial = outSize(in_h, p) * out_w;
     if (p.out_c == 0 or spatial == 0) return;
+    if (@import("gpu.zig").active) |gpu| {
+        if (!gpu.failed) {
+            const rc = gpu.convolve(gpu.handle, in.ptr, weight.ptr, if (bias) |b| b.ptr else null, out.ptr, @intCast(in_h), @intCast(in_w), @intCast(p.in_c), @intCast(p.out_c), @intCast(p.k), @intCast(p.stride), @intCast(p.padding), 0);
+            if (rc == 0) {
+                gpu.dispatches += 1;
+                return;
+            }
+            gpu.failed = true;
+        }
+    }
     const depth = p.in_c * p.k * p.k;
     const conv = Conv{
         .p = p,

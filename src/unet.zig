@@ -80,6 +80,7 @@ pub const AttnW = struct {
     // cache lives on the module, not shared across blocks. Constant across DDIM
     // steps (same text embedding), filled on first use.
     cross_kv: ?CrossKVCache = null,
+    previous_kv: ?CrossKVCache = null,
 };
 
 /// Cached cross-attention K/V projections for one (dim, text_seq) shape.
@@ -150,6 +151,7 @@ pub const CrossKVCache = struct {
 };
 
 pub const UnetInput = struct {
+    shape: ?struct { h: usize, w: usize } = null,
     latent: []const f32, // [4, h, w]
     timestep: f32,
     text_emb: []const f32, // [text_seq, 768]
@@ -192,6 +194,16 @@ fn tokenLayerNorm(scratch: *Scratch, x: []const f32, seq: usize, c: usize, norm_
 /// Linear projection: out[s, o] = sum_i in[s, i] * w[o, i] (+ b[o]).
 /// in [seq, in_dim], w [out_dim, in_dim], out [seq, out_dim].
 fn linearRows(out: []f32, inp: []const f32, seq: usize, in_dim: usize, out_dim: usize, w: []const f32, bias: ?[]const f32) void {
+    if (@import("gpu.zig").active) |gpu| {
+        if (!gpu.failed) {
+            const rc = gpu.convolve(gpu.handle, inp.ptr, w.ptr, if (bias) |b| b.ptr else null, out.ptr, 1, @intCast(seq), @intCast(in_dim), @intCast(out_dim), 1, 1, 0, 1);
+            if (rc == 0) {
+                gpu.dispatches += 1;
+                return;
+            }
+            gpu.failed = true;
+        }
+    }
     // SIMD GEMV: for each output row o, dot the contiguous input row against
     // the contiguous weight row in 8-wide vector chunks. Both operands are
     // contiguous over the reduction dim, so the inner loop vectorizes.
@@ -275,8 +287,19 @@ fn getCrossKV(
     if (aw.cross_kv) |*cached| {
         if (cached.dim == dim and cached.text_seq == text_seq and cached.content_hash == hash) return cached;
     }
-    const k = try alloc.alloc(f32, text_seq * dim);
-    const v = try alloc.alloc(f32, text_seq * dim);
+    if (aw.previous_kv) |*previous| {
+        if (previous.dim == dim and previous.text_seq == text_seq and previous.content_hash == hash) return previous;
+    }
+    const count = text_seq * dim;
+    const reuse = if (aw.previous_kv) |previous| previous.k.len == count else false;
+    const k = if (reuse) aw.previous_kv.?.k else try alloc.alloc(f32, count);
+    errdefer if (!reuse) alloc.free(k);
+    const v = if (reuse) aw.previous_kv.?.v else try alloc.alloc(f32, count);
+    if (!reuse) if (aw.previous_kv) |old| {
+        alloc.free(old.k);
+        alloc.free(old.v);
+    };
+    aw.previous_kv = aw.cross_kv;
     linearRows(k, ctx, text_seq, cross_dim, dim, aw.a2_k, null);
     linearRows(v, ctx, text_seq, cross_dim, dim, aw.a2_v, null);
     aw.cross_kv = .{ .dim = dim, .text_seq = text_seq, .content_hash = hash, .k = k, .v = v };
@@ -347,7 +370,7 @@ fn basicTransformerBlock(
         for (0..inner_dim) |i| {
             const a = proj[s * inner_dim * 2 + i];
             const gate = proj[s * inner_dim * 2 + inner_dim + i];
-            gated[s * inner_dim + i] = a * math.gelu(gate);
+            gated[s * inner_dim + i] = a * math.geluExact(gate);
         }
     }
     const ff_out = try scratch.allocator().alloc(f32, seq * dim);
@@ -467,29 +490,24 @@ fn downsample2x(
     conv.conv2d(p, x, h, w, cw, cb, out);
 }
 
-/// Upsample2D (UNet up blocks): nearest 2x then 3x3 conv pad 1 (use_conv=True).
-fn upsample2x(
+/// Resize to the corresponding skip shape with nearest-neighbor interpolation, then convolve.
+fn upsampleTo(
     scratch: *Scratch,
     x: []const f32, // [c, h, w]
     c: usize,
     h: usize,
     w: usize,
+    oh: usize,
+    ow: usize,
     cw: []const f32,
     cb: []const f32,
-    out: []f32, // [c, 2h, 2w]
+    out: []f32, // [c, oh, ow]
 ) !void {
-    const up = try scratch.allocator().alloc(f32, c * h * 2 * w * 2);
-    const oh = h * 2;
-    const ow = w * 2;
+    const up = try scratch.allocator().alloc(f32, c * oh * ow);
     for (0..c) |ch| {
-        for (0..h) |y| {
-            for (0..w) |x_i| {
-                const v = x[ch * h * w + y * w + x_i];
-                for (0..2) |dy| {
-                    for (0..2) |dx| {
-                        up[ch * oh * ow + (y * 2 + dy) * ow + (x_i * 2 + dx)] = v;
-                    }
-                }
+        for (0..oh) |y| {
+            for (0..ow) |col| {
+                up[(ch * oh + y) * ow + col] = x[(ch * h + y * h / oh) * w + col * w / ow];
             }
         }
     }
@@ -570,10 +588,11 @@ pub const Capture = struct {
 
 fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture) !void {
     const latent_n = input.latent.len;
-    const latent_h: usize = @intFromFloat(@sqrt(@as(f32, @floatFromInt(latent_n)) / 4.0));
-    const latent_w: usize = latent_n / (4 * latent_h);
-    const h0 = latent_h;
-    const w0 = latent_w;
+    const side = std.math.sqrt(latent_n / 4);
+    const h0 = if (input.shape) |shape| shape.h else side;
+    const w0 = if (input.shape) |shape| shape.w else side;
+    if (h0 == 0 or w0 == 0 or latent_n % 4 != 0 or latent_n / 4 / h0 != w0 or latent_n / 4 % h0 != 0 or out.len != latent_n) return error.InvalidLatentShape;
+    var skip_shapes: [3][2]usize = undefined;
 
     const time_emb = try scratch.allocator().alloc(f32, 1280);
     try timestepEmbedding(scratch, weights, input.timestep, time_emb);
@@ -642,8 +661,9 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
         }
         // downsampler (blocks 0..2): same channel, halve spatial; pushed as a skip
         if (block < 3) {
-            const next_h = cur_h / 2;
-            const next_w = cur_w / 2;
+            skip_shapes[block] = .{ cur_h, cur_w };
+            const next_h = (cur_h + 1) / 2;
+            const next_w = (cur_w + 1) / 2;
             const ds_out = try scratch.allocator().alloc(f32, c * next_h * next_w);
             try downsample2x(scratch, cur, c, cur_h, cur_w, c, weights.downsample_w[block], weights.downsample_b[block], ds_out);
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.downsample", .{block}), ds_out);
@@ -730,11 +750,12 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             }
         }
         if (has_upsample) {
-            const us_out = try scratch.allocator().alloc(f32, out_c * up_h * 2 * up_w * 2);
-            try upsample2x(scratch, cur, out_c, up_h, up_w, weights.upsample_w[ub], weights.upsample_b[ub], us_out);
+            const size = skip_shapes[2 - ub];
+            const us_out = try scratch.allocator().alloc(f32, out_c * size[0] * size[1]);
+            try upsampleTo(scratch, cur, out_c, up_h, up_w, size[0], size[1], weights.upsample_w[ub], weights.upsample_b[ub], us_out);
             cur = us_out;
-            up_h *= 2;
-            up_w *= 2;
+            up_h = size[0];
+            up_w = size[1];
         }
     }
 
