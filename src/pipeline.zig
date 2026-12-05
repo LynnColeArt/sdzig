@@ -51,6 +51,11 @@ pub const Context = struct {
     ws: weights_mod.WeightSet,
     tok: tokenizer_mod.Tokenizer,
     schedule: sampler_mod.Schedule,
+    
+    /// Cached weight structures (loaded once, reused across generations).
+    /// These hold pointers into ws.cache, so they remain valid as long as ws lives.
+    cached_unet_weights: ?*unet_mod.Weights = null,
+    cached_vae_weights: ?*const vae_mod.VaeWeights = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, weights_dir: []const u8, vocab_path: []const u8) !Context {
         const ws = try weights_mod.WeightSet.loadDir(allocator, io, weights_dir);
@@ -77,9 +82,27 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
+        // Note: cached_unet_weights and cached_vae_weights point into ws.cache,
+        // which is freed by ws.deinit(). We don't own them separately.
         self.ws.deinit();
         self.tok.deinit();
         self.* = undefined;
+    }
+
+    /// Get or load UNet weights (cached after first call).
+    fn getUnetWeights(self: *Context) !*unet_mod.Weights {
+        if (self.cached_unet_weights) |uw| return uw;
+        const uw = try loadUnetWeights(self, self.allocator);
+        self.cached_unet_weights = uw;
+        return uw;
+    }
+
+    /// Get or load VAE weights (cached after first call).
+    fn getVaeWeights(self: *Context) !*const vae_mod.VaeWeights {
+        if (self.cached_vae_weights) |vw| return vw;
+        const vw = try loadVaeWeights(self, self.allocator);
+        self.cached_vae_weights = vw;
+        return vw;
     }
 
     /// Tokenize + embed prompt through the CLIP text encoder.
@@ -146,8 +169,8 @@ pub const Context = struct {
             try df.writeStreamingAll(self.io, std.mem.sliceAsBytes(x));
         }
 
-        // 3. load UNet weights
-        const uw = try loadUnetWeights(self, alloc);
+        // 3. load UNet weights (cached in Context after first call)
+        const uw = try self.getUnetWeights();
         std.debug.print("[timing] unet weights: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         const t2 = std.Io.Timestamp.now(self.io, .real);
 
@@ -238,8 +261,8 @@ pub const Context = struct {
         }
         const t3 = std.Io.Timestamp.now(self.io, .real);
 
-        // 5. VAE decode (undo latent scaling first)
-        const vw = try loadVaeWeights(self, alloc);
+        // 5. VAE decode (undo latent scaling first; weights cached in Context)
+        const vw = try self.getVaeWeights();
         const x_unscaled = try alloc.alloc(f32, latent_n);
         for (x, 0..) |v, idx| x_unscaled[idx] = v / scaling_factor;
         const rgb = try alloc.alloc(f32, 3 * lw.width * lw.height);
