@@ -17,6 +17,17 @@ const vae_mod = @import("vae.zig");
 const sampler_mod = @import("sampler.zig");
 const math = @import("math.zig");
 
+/// Progress callback signature. Called after each DDIM step with:
+///   - current_step: 0-indexed step number (0 to steps-1)
+///   - total_steps: total number of steps
+///   - user_data: opaque pointer passed through from options
+/// Return true to continue generation, false to cancel.
+pub const ProgressCallback = *const fn (
+    current_step: usize,
+    total_steps: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) bool;
+
 pub const Text2ImgOptions = struct {
     width: usize = 512,
     height: usize = 512,
@@ -30,6 +41,11 @@ pub const Text2ImgOptions = struct {
     /// unconditional pass uses the empty prompt (diffusers default). Set a
     /// non-empty string to steer away from specific content.
     negative_prompt: ?[]const u8 = null,
+    /// Optional progress callback. Called after each DDIM step. Return false
+    /// from the callback to cancel generation early.
+    progress_callback: ?ProgressCallback = null,
+    /// Opaque user data passed to progress_callback.
+    progress_user_data: ?*anyopaque = null,
 };
 
 /// Optional path (set via SDZIG_DBG_LATENT) to dump the post-DDIM latent.
@@ -250,6 +266,14 @@ pub const Context = struct {
                 defer df.close(self.io);
                 try df.writeStreamingAll(self.io, std.mem.sliceAsBytes(x));
                 self.allocator.free(sp);
+            }
+            // Progress callback: allow GUI to update and support cancellation.
+            if (opts.progress_callback) |cb| {
+                const should_continue = cb(i, opts.steps, opts.progress_user_data);
+                if (!should_continue) {
+                    std.debug.print("[info] generation cancelled at step {d}/{d}\n", .{ i + 1, opts.steps });
+                    return error.Cancelled;
+                }
             }
         }
         std.debug.print("[timing] ddimer total: {d}ms\n", .{t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
