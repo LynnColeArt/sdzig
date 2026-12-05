@@ -22,13 +22,21 @@ pub const Text2ImgOptions = struct {
     height: usize = 512,
     steps: usize = 25,
     seed: u64 = 42,
-    guidance_scale: f32 = 1.0, // v1: single pass (CFG requires double UNet cost)
+    /// Classifier-free guidance scale. 1.0 = single UNet pass (no guidance);
+    /// >1.0 runs the UNet twice per step (conditional + unconditional) and
+    /// combines: eps = eps_uncond + scale * (eps_cond - eps_uncond).
+    guidance_scale: f32 = 1.0,
 };
 
 /// Optional path (set via SDZIG_DBG_LATENT) to dump the post-DDIM latent.
 pub var debug_latent_path: ?[]const u8 = null;
 /// Optional path (set via SDZIG_DBG_EMB) to dump the text embedding.
 pub var debug_emb_path: ?[]const u8 = null;
+/// Optional path (set via SDZIG_DBG_INIT_LATENT) to dump the initial noise.
+pub var debug_init_latent_path: ?[]const u8 = null;
+/// Optional path prefix (set via SDZIG_DBG_STEPS) to dump per-step latent as
+/// <prefix>.<i>.bin for each DDIM step i.
+pub var debug_steps_path: ?[]const u8 = null;
 
 pub const Context = struct {
     allocator: std.mem.Allocator,
@@ -68,7 +76,7 @@ pub const Context = struct {
     }
 
     /// Tokenize + embed prompt through the CLIP text encoder.
-    fn embedPrompt(self: *Context, scratch: *unet_mod.Scratch, prompt: []const u8) ![]f32 {
+    pub fn embedPrompt(self: *Context, scratch: *unet_mod.Scratch, prompt: []const u8) ![]f32 {
         const ids = try self.tok.encode(prompt);
         defer self.allocator.free(ids);
         return textEncoderForwardCap(scratch, &self.ws, ids, null);
@@ -108,6 +116,11 @@ pub const Context = struct {
         const x = try alloc.alloc(f32, latent_n);
         sampler_mod.fillNoise(&rng, x);
         for (x) |*v| v.* *= scaling_factor;
+        if (debug_init_latent_path) |dbg_path| {
+            const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
+            defer df.close(self.io);
+            try df.writeStreamingAll(self.io, std.mem.sliceAsBytes(x));
+        }
 
         // 3. load UNet weights
         const uw = try loadUnetWeights(self, alloc);
@@ -117,25 +130,78 @@ pub const Context = struct {
         // 4. DDIM loop. A fresh scratch per step keeps peak memory at one
         // step's intermediates and avoids arena growth across steps; the
         // reset cost is negligible next to a forward pass.
-        const step_dt = @as(f32, @floatFromInt(sampler_mod.num_train_timesteps)) / @as(f32, @floatFromInt(opts.steps));
-        var t_f: f32 = @floatFromInt(sampler_mod.num_train_timesteps - 1);
+        //
+        // Classifier-free guidance (scale > 1): run the UNet twice per step,
+        // once with the prompt embedding and once with the empty-prompt
+        // embedding, then combine eps = eps_uncond + scale*(eps_cond - eps_uncond).
+        // The unconditional embedding is constant across steps, so it is
+        // computed once (and its cross-attention K/V cache stays warm).
+        const use_cfg = opts.guidance_scale > 1.0;
+        var uncond_emb: ?[]f32 = null;
+        if (use_cfg) {
+            uncond_emb = try self.embedPrompt(&te_scratch, "");
+        }
+        // diffusers DDIMScheduler "leading" spacing with steps_offset=1:
+        //   step_ratio = 1000 // num_steps
+        //   timesteps[i] = (num_steps - 1 - i) * step_ratio + 1   (i = 0..num_steps-1)
+        // In step(): prev_timestep = timestep - step_ratio; if < 0, use
+        // final_alpha_cumprod (= alphas_cumprod[0]).
+        const step_ratio = sampler_mod.num_train_timesteps / opts.steps;
         const out_buf = try alloc.alloc(f32, latent_n);
+        const eps_uncond = try alloc.alloc(f32, latent_n);
         var i: usize = 0;
         while (i < opts.steps) : (i += 1) {
-            const t_idx: usize = @intFromFloat(@min(@as(f32, @floatFromInt(sampler_mod.num_train_timesteps - 1)), @max(0, t_f)));
-            const input = unet_mod.UnetInput{
-                .latent = x,
-                .timestep = t_f,
-                .text_emb = text_emb,
-                .text_seq = tokenizer_mod.Tokenizer.context_length,
-            };
-            var step_scratch = unet_mod.Scratch.init(self.allocator);
+            const t_idx: usize = (opts.steps - 1 - i) * step_ratio + 1;
+            const prev_t_idx: usize = if (t_idx >= step_ratio) t_idx - step_ratio else sampler_mod.num_train_timesteps; // >= n triggers final_alpha_cumprod
             const ts = std.Io.Timestamp.now(self.io, .real);
-            try unet_mod.forward(&step_scratch, uw, self.allocator, input, out_buf);
+            if (use_cfg) {
+                // Conditional pass
+                {
+                    const input = unet_mod.UnetInput{
+                        .latent = x,
+                        .timestep = @floatFromInt(t_idx),
+                        .text_emb = text_emb,
+                        .text_seq = tokenizer_mod.Tokenizer.context_length,
+                    };
+                    var step_scratch = unet_mod.Scratch.init(self.allocator);
+                    try unet_mod.forward(&step_scratch, uw, self.allocator, input, out_buf);
+                    step_scratch.deinit();
+                }
+                // Unconditional pass (empty prompt)
+                {
+                    const input = unet_mod.UnetInput{
+                        .latent = x,
+                        .timestep = @floatFromInt(t_idx),
+                        .text_emb = uncond_emb.?,
+                        .text_seq = tokenizer_mod.Tokenizer.context_length,
+                    };
+                    var step_scratch = unet_mod.Scratch.init(self.allocator);
+                    try unet_mod.forward(&step_scratch, uw, self.allocator, input, eps_uncond);
+                    step_scratch.deinit();
+                }
+                // Combine: eps = eps_uncond + scale * (eps_cond - eps_uncond)
+                const scale = opts.guidance_scale;
+                for (out_buf, eps_uncond) |*ec, eu| ec.* = eu + scale * (ec.* - eu);
+            } else {
+                const input = unet_mod.UnetInput{
+                    .latent = x,
+                    .timestep = @floatFromInt(t_idx),
+                    .text_emb = text_emb,
+                    .text_seq = tokenizer_mod.Tokenizer.context_length,
+                };
+                var step_scratch = unet_mod.Scratch.init(self.allocator);
+                try unet_mod.forward(&step_scratch, uw, self.allocator, input, out_buf);
+                step_scratch.deinit();
+            }
             std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
-            sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, x);
-            t_f -= step_dt;
-            step_scratch.deinit();
+            sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t_idx, x);
+            if (debug_steps_path) |dbg_path| {
+                const sp = try std.fmt.allocPrint(self.allocator, "{s}.{d}.bin", .{ dbg_path, i });
+                const df = try std.Io.Dir.cwd().createFile(self.io, sp, .{});
+                defer df.close(self.io);
+                try df.writeStreamingAll(self.io, std.mem.sliceAsBytes(x));
+                self.allocator.free(sp);
+            }
         }
         std.debug.print("[timing] ddimer total: {d}ms\n", .{t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         if (debug_latent_path) |dbg_path| {

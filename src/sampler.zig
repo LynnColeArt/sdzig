@@ -87,16 +87,20 @@ pub fn fillNoise(rng: *Rng, buf: []f32) void {
 }
 
 /// DDIM step. x: current latent [n], eps: model prediction [n], out: next latent [n].
-/// t: current timestep index (0..999). schedule: precomputed.
+/// `t` and `prev_t` are the current and previous timestep indices (0..999).
+/// When `prev_t` is >= n (i.e. the previous step would go below 0), the
+/// previous alpha_cumprod is taken as `final_alpha_cumprod` (= alphas_cumprod[0]),
+/// matching diffusers DDIMScheduler.step with set_alpha_to_one=False.
 pub fn ddimStep(
     schedule: *const Schedule,
     x: []const f32,
     eps: []const f32,
     t: usize,
+    prev_t: usize,
     out: []f32,
 ) void {
     const alpha_t = schedule.alphas_cumprod[t];
-    const alpha_prev = if (t == 0) 1.0 else schedule.alphas_cumprod[t - 1];
+    const alpha_prev = if (prev_t < num_train_timesteps) schedule.alphas_cumprod[prev_t] else schedule.alphas_cumprod[0];
     const sqrt_alpha_t = @sqrt(alpha_t);
     const sqrt_one_minus_alpha_t = @sqrt(1.0 - alpha_t);
     const sqrt_alpha_prev = @sqrt(alpha_prev);
@@ -144,7 +148,7 @@ test "ddim step with zero eps keeps x scaled" {
     const x = [_]f32{ 1.0, -2.0 };
     const eps = [_]f32{ 0.0, 0.0 };
     var out = [_]f32{0} ** 2;
-    ddimStep(&s, &x, &eps, 500, &out);
+    ddimStep(&s, &x, &eps, 500, 499, &out);
     // with eps=0: x0 = x/sqrt(a_t); out = sqrt(a_prev)*x0 = x*sqrt(a_prev/a_t)
     const ratio = @sqrt(s.alphas_cumprod[499] / s.alphas_cumprod[500]);
     try std.testing.expectApproxEqAbs(x[0] * ratio, out[0], 1e-5);
