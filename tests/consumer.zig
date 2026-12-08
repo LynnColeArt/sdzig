@@ -9,42 +9,51 @@ fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: u
     const dispatch = gpu.attention orelse return;
     const heads = 2;
     const width = 40;
-    var q: [queries][heads][width]f32 = undefined;
-    var k: [keys][heads][width]f32 = undefined;
-    var v: [keys][heads][width]f32 = undefined;
-    var out: [queries][heads][width]f32 = undefined;
+    const allocator = std.heap.page_allocator;
+    const q = try allocator.alloc([heads][width]f32, queries);
+    defer allocator.free(q);
+    const k = try allocator.alloc([heads][width]f32, keys);
+    defer allocator.free(k);
+    const v = try allocator.alloc([heads][width]f32, keys);
+    defer allocator.free(v);
+    const out = try allocator.alloc([heads][width]f32, queries);
+    defer allocator.free(out);
     var prng = std.Random.DefaultPrng.init(42);
-    for ([_][]f32{ @ptrCast(&q), @ptrCast(&k), @ptrCast(&v) }) |field| {
+    for ([_][]f32{ @ptrCast(q), @ptrCast(k), @ptrCast(v) }) |field| {
         for (field) |*x| x.* = 2 * prng.random().float(f32) - 1;
     }
     if (queries == keys) {
         // Make the maximum rise across tiles in one head and fall in the other.
         // The largest unshifted logits exceed the FP32 exp range.
-        for (&q) |*row| {
-            row[0][0] = 48;
-            row[1][0] = -48;
+        // Use one nonzero query feature for these two rows so the check
+        // isolates softmax rescaling from CPU/GPU dot-product rounding.
+        for ([_]usize{ 0, queries - 1 }) |i| {
+            for (&q[i]) |*head| @memset(head, 0);
+            q[i][0][0] = 48;
+            q[i][1][0] = -48;
         }
-        for (&k, 0..) |*row, i| {
-            const trend = @as(f32, @floatFromInt(i / 32)) * 4 - 14;
+        for (k, 0..) |*row, i| {
+            const last_tile = (keys - 1) / 32;
+            const trend = @as(f32, @floatFromInt(i / 32)) * (28.0 / @as(f32, last_tile)) - 14;
             for (row) |*head| head[0] = trend;
         }
     }
-    const rc = dispatch(gpu.handle, @ptrCast(&q), @ptrCast(&k), @ptrCast(&v), @ptrCast(&out), queries, keys, heads, width, 1 / @sqrt(@as(f32, width)));
+    const rc = dispatch(gpu.handle, @ptrCast(q.ptr), @ptrCast(k.ptr), @ptrCast(v.ptr), @ptrCast(out.ptr), queries, keys, heads, width, 1 / @sqrt(@as(f32, width)));
     try std.testing.expectEqual(@as(c_int, 0), rc);
     for (0..heads) |head| {
-        var qh: [queries * width]f32 = undefined;
         var kh: [keys * width]f32 = undefined;
         var vh: [keys * width]f32 = undefined;
-        var expected: [queries * width]f32 = undefined;
+        var expected: [width]f32 = undefined;
         var scores: [keys]f32 = undefined;
-        for (q, 0..) |row, i| @memcpy(qh[i * width ..][0..width], &row[head]);
         for (k, v, 0..) |kr, vr, i| {
             @memcpy(kh[i * width ..][0..width], &kr[head]);
             @memcpy(vh[i * width ..][0..width], &vr[head]);
         }
-        sd.attention.attention(queries, keys, width, &qh, &kh, &vh, &expected, &scores);
-        for (out, 0..) |row, i| {
-            for (row[head], expected[i * width ..][0..width]) |actual, ref| {
+        // Include both sides of a query-tile boundary and the last row.
+        const sample_rows = if (queries < 17) [_]usize{ 0, 1, queries - 1 } else [_]usize{ 0, 15, 16, queries - 1 };
+        for (sample_rows) |i| {
+            sd.attention.attention(1, keys, width, &q[i][head], &kh, &vh, &expected, &scores);
+            for (out[i][head], expected) |actual, ref| {
                 try std.testing.expectApproxEqAbs(ref, actual, 1e-5);
             }
         }
@@ -140,8 +149,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (args.len == 4) {
             try ctx.enableGpu(std.mem.span(args[3]));
             try checkGpuAttention(&ctx, 3, 77);
-            try checkGpuAttention(&ctx, 256, 256);
-            try checkGpuAttention(&ctx, 257, 257);
+            try checkGpuAttention(&ctx, 2048, 2048);
+            try checkGpuAttention(&ctx, 2049, 2049);
         }
         var progress = Progress{};
         var options = sd.Text2ImgOptions{

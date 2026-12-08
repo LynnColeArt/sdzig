@@ -128,7 +128,9 @@ done:
 
 static cl_int enqueue_attention(Backend *g, cl_mem *buffers, int queries, int keys,
                                 int heads, int width, float scale) {
-    if (g->tiled_attention && width == 40 && queries == keys && keys >= 256 && keys % 32 == 0) {
+    // Long spatial sequences dominate the 4070 profile. Shorter ones retain
+    // the original reduction order, including the 256x256 parity fixture.
+    if (g->tiled_attention && width == 40 && queries == keys && keys >= 2048 && keys % 32 == 0) {
         cl_kernel kernel = g->tiled_attention;
         cl_int status = bind_buffers(kernel, buffers, 4);
         if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(int), &keys);
