@@ -331,7 +331,7 @@ fn crossQuery(scratch: *Scratch, tokens: []const f32, seq: usize, dim: usize, aw
     return query;
 }
 
-fn conditionedAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32, seq: usize, dim: usize, ctx: []const f32, text_seq: usize, aw: *AttnW, q2: []const f32) !void {
+fn addCrossAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32, seq: usize, dim: usize, ctx: []const f32, text_seq: usize, aw: *AttnW, q2: []const f32) !void {
     // K/V projections depend only on ctx and the (dim, text_seq) shape, both
     // constant across DDIM steps: cache them in the Weights struct instead of
     // recomputing per step (2 x text_seq x 768 x dim MACs saved per block).
@@ -343,12 +343,6 @@ fn conditionedAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32,
     const a2o = try scratch.allocator().alloc(f32, seq * dim);
     linearRows(a2o, a2, seq, dim, dim, aw.a2_out_w, aw.a2_out_b);
     for (out, a2o) |*o, av| o.* += av;
-
-    // --- FF: GEGLU ---
-    const ln3 = try tokenLayerNorm(scratch, out, seq, dim, aw.ln3_w, aw.ln3_b);
-    const ff_out = try scratch.allocator().alloc(f32, seq * dim);
-    try feedForward(scratch, ln3, seq, dim, aw, ff_out);
-    for (out, ff_out) |*o, fv| o.* += fv;
 }
 
 fn feedForward(scratch: *Scratch, normalized: []const f32, seq: usize, dim: usize, aw: *const AttnW, ff_out: []f32) !void {
@@ -414,9 +408,32 @@ fn spatialTransformer(
     const seq = h * w;
     const tok_out = if (shared) |prefix| try scratch.allocator().dupe(f32, prefix.tokens) else try spatialPrefix(scratch, x, c, seq, aw);
     const query = if (shared) |prefix| prefix.query else try crossQuery(scratch, tok_out, seq, c, aw);
-    try conditionedAttention(scratch, alloc, tok_out, seq, c, ctx, text_seq, aw, query);
-    // proj_out: 1x1 conv == per-token linear [c, c] (SIMD via linearRows),
-    // then transpose back to NCHW with the residual add.
+    try addCrossAttention(scratch, alloc, tok_out, seq, c, ctx, text_seq, aw, query);
+    const ln3 = try tokenLayerNorm(scratch, tok_out, seq, c, aw.ln3_w, aw.ln3_b);
+
+    resident: {
+        const backend = @import("gpu.zig");
+        const gpu = backend.active orelse break :resident;
+        const dispatch = gpu.transformer_output orelse break :resident;
+        if (gpu.failed) break :resident;
+        const weights = backend.TransformerOutputWeights{
+            .gate_w = aw.ff_proj_w.ptr,
+            .gate_b = aw.ff_proj_b.ptr,
+            .ff_out_w = aw.ff_out_w.ptr,
+            .ff_out_b = aw.ff_out_b.ptr,
+            .proj_out_w = aw.proj_out_w.ptr,
+            .proj_out_b = aw.proj_out_b.ptr,
+        };
+        const rc = dispatch(gpu.handle, ln3.ptr, tok_out.ptr, x.ptr, out.ptr, @intCast(seq), @intCast(c), &weights);
+        if (rc == 0) {
+            gpu.dispatches += 3;
+            return;
+        }
+        if (rc != 1) return error.GpuDispatchFailed;
+    }
+    const ff_out = try scratch.allocator().alloc(f32, seq * c);
+    try feedForward(scratch, ln3, seq, c, aw, ff_out);
+    for (tok_out, ff_out) |*o, fv| o.* += fv;
     const proj_out_t = try scratch.allocator().alloc(f32, seq * c);
     linearRows(proj_out_t, tok_out, seq, c, c, aw.proj_out_w, aw.proj_out_b);
     for (0..seq) |s| {

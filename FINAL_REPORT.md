@@ -22,6 +22,36 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 transformer output projection, December 8
+
+The baseline was `d1cd17a`, including device-resident UNet residual blocks. Each spatial transformer now keeps the gated feed-forward activation and both output projections on the in-order queue. The feed-forward projection adds into a preloaded token residual. The spatial projection reads those rows, applies its bias and writes directly to channel-major positions, adding the spatial skip at the destination. This preserves the FP32 dot-product and addition order and removes the host transpose. Older plugins and resource-limited dispatches can use the previous path.
+
+**512×512 image time.** Both variants ran SD 1.5 at FP32 on the RTX 4070 with 12 Ryzen 5 5600X host threads, the same seed-42 initial noise and astronaut prompt, CFG 7.5 and 20 DDIM steps. Two pairs of fresh processes ran in opposite orders. Each made a first call and a repeat call on the same context. The first pair overlapped with compilation on the host. The reverse-order pair ran after compilation finished. Times cover the public call through RGB8 with profiling off. Plugin initialization and writing the image are outside the timer.
+
+| Seconds | Previous | Resident transformer output |
+|---|---:|---:|
+| First image | 51.909, 51.677 | 48.854, 47.031 |
+| Warm image | 47.668, 46.075 | 42.397, 42.108 |
+| Warm denoising loop | 41.034, 39.603 | 35.787, 35.541 |
+| Warm guided UNet step, median over 40 steps | 2.005 | 1.766 |
+
+Mean warm image time fell from 46.87 s to 42.25 s, saving 4.62 s (9.9%).
+
+**Blocking reads and uploads.** Each of the 32 spatial transformer calls per guided step previously read both the feed-forward output and the spatial projection. The new path reads only the finished channel-major block. Separate profiling runs counted every successful blocking OpenCL buffer read through the first RGB8 image.
+
+| 512×512, 20 steps | Previous | Resident transformer output |
+|---|---:|---:|
+| Blocking reads in the first guided step | 343 | 311 |
+| Blocking reads per subsequent guided step | 279 | 247 |
+| Blocking reads per image | 5,679 | 5,039 |
+| Requested readback per image | 15.571 GiB | 13.850 GiB |
+
+Each image eliminated 640 blocking reads and 1.721 GiB of requested readback. Moving the skips to the GPU costs uploads. The second guided step of a separate two-step trace requested 825.83 → 913.86 MiB of host copies into OpenCL buffers, an increase of 88.03 MiB against 88.125 MiB of readback saved per step. These figures count API payloads. They include copied biases and exclude driver staging. The benchmark therefore shows a reduction in synchronization and host layout work with little change in total transfer volume.
+
+**Diffusers parity.** All four RGB8 renders matched the previous sdzig build byte-for-byte. The 512² 20-step image retained correlation 0.999989491, mean absolute difference 0.029627 and maximum difference of two RGB8 levels versus strict FP32 Diffusers. The 256² four-step astronaut, 512×256 eight-step tram (seed 73, negative prompt “fog”), and historical 256² 25-step astronaut retained their prior maximum differences of 2, 5 and 35, respectively. The 25-step final FP32 latent also matched the preceding sdzig build byte-for-byte. The real-weight native consumer compares the two paths on a 9×11 latent. All 46 unit tests and the consumer passed.
+
+For reproduction, build the [OpenCL profiling plugin](tests/profile_opencl.c) for each source revision. Pass the plugin, `512 20 1` and the same initial noise to the benchmark as in the residual-block section. Count `[opencl-read]` records for the image. To reproduce the upload measurement, build the current profiler wrapper against each revision's plugin source and sum `[opencl-copy-in]` bytes between the step 0 and step 1 timing lines of a `512 2 1` run.
+
 ### RTX 4070 device-resident UNet residual blocks, December 8
 
 The baseline was `8177e3d`, with tiled spatial attention enabled. Both builds used SD 1.5, FP32, identical saved initial noise, the astronaut prompt, seed 42, CFG 7.5 and 12 Ryzen 5 5600X threads. For the 512×512, 20-step DDIM workload, the plugin now uploads the block input and projected timestep, applies both GroupNorm–SiLU pairs directly before their convolutions, runs the optional shortcut and residual addition, and reads only the block output. The remaining host read passes that output to the next UNet operation.

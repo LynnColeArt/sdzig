@@ -184,6 +184,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (ctx.gpu) |*backend| {
             try std.testing.expect(backend.dispatches > 0);
+            if (backend.transformer_output) |dispatch| {
+                // Compare to the first guided image, whose 9×11 latent has partial tiles.
+                backend.transformer_output = null;
+                defer backend.transformer_output = dispatch;
+                var previous_options = options;
+                previous_options.negative_prompt = "cloudy";
+                previous_options.progress_callback = null;
+                const previous = try ctx.text2img("a red car", previous_options);
+                defer allocator.free(previous);
+                try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, previous));
+            }
             if (backend.unet_residual) |dispatch| {
                 options.progress_callback = null;
                 const resident = try ctx.text2img("a red car", options);

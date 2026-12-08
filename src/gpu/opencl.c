@@ -107,10 +107,10 @@ static cl_int bind_buffers(cl_kernel kernel, cl_mem *buffers, int count) {
 }
 
 static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int in_c,
-                                  int channels, int k, int stride, int pad, int use_bias, int dense) {
+                                  int channels, int k, int stride, int pad, int use_bias, int layout) {
     int ow = (w + 2*pad - k) / stride + 1;
     int pixels = ow * ((h + 2*pad - k) / stride + 1);
-    int args[] = {h, w, ow, pixels, in_c*k*k, channels, k, stride, pad, use_bias, dense};
+    int args[] = {h, w, ow, pixels, in_c*k*k, channels, k, stride, pad, use_bias, layout};
     cl_int status = bind_buffers(g->kernel, buffers, 4);
     for (int i = 0; i < 11 && status == CL_SUCCESS; ++i)
         status = clSetKernelArg(g->kernel, i+4, sizeof(int), &args[i]);
@@ -134,7 +134,7 @@ int sdzig_gpu_conv(Backend *g, const float *input, const float *weights, const f
         buffers[i] = i == 1 ? weight_buffer(g, weights, sizes[1], &status) : clCreateBuffer(g->context, flags, sizes[i]*sizeof(float), (void *)data[i], &status);
         if (status != CL_SUCCESS) goto done;
     }
-    status = enqueue_convolution(g, buffers, h, w, in_c, channels, k, stride, pad, use_bias, dense);
+    status = enqueue_convolution(g, buffers, h, w, in_c, channels, k, stride, pad, use_bias, dense != 0);
     if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, buffers[3], CL_TRUE, 0, sizes[3]*sizeof(float), out, 0, NULL, NULL);
 done:
@@ -202,7 +202,7 @@ typedef struct {
 } ResidualWeights;
 
 static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
-                            const float *b, int in_c, int channels, int k, int h, int width, int dense) {
+                            const float *b, int in_c, int channels, int k, int h, int width, int layout) {
     int depth = in_c*k*k;
     cl_int status = CL_SUCCESS;
     cl_mem buffers[] = {x, NULL, NULL, out};
@@ -211,7 +211,7 @@ static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
     // The convolution kernel ignores the bias buffer when use_bias is zero.
     buffers[2] = b ? weight_buffer(g, b, channels, &status) : buffers[1];
     if (status != CL_SUCCESS) return status;
-    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, b != NULL, dense);
+    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, b != NULL, layout);
 }
 
 // After a resource failure, drain any submitted work before retrying through
@@ -257,6 +257,27 @@ done:
     return resident_status(g, status);
 }
 
+static cl_int enqueue_geglu(Backend *g, cl_mem rows, cl_mem gated, int tokens, int dim,
+                            const float *w1, const float *b1) {
+    int inner = 4*dim;
+    cl_int status = CL_SUCCESS;
+    cl_mem args[] = {rows, NULL, NULL, gated};
+    args[1] = weight_buffer(g, w1, (size_t)2*inner*dim, &status);
+    if (status != CL_SUCCESS) return status;
+    args[2] = weight_buffer(g, b1, 2*inner, &status);
+    if (status != CL_SUCCESS) return status;
+    status = bind_buffers(g->geglu, args, 4);
+    if (status != CL_SUCCESS) return status;
+    int shape[] = {tokens, dim, inner};
+    for (int i = 0; i < 3; ++i) {
+        status = clSetKernelArg(g->geglu, i+4, sizeof(int), &shape[i]);
+        if (status != CL_SUCCESS) return status;
+    }
+    size_t global[] = {((size_t)tokens+15)/16*16, ((size_t)inner+15)/16*16};
+    size_t local[] = {16, 16};
+    return clEnqueueNDRangeKernel(g->queue, g->geglu, 2, NULL, global, local, 0, NULL, NULL);
+}
+
 // Keep the expanded activation on the device between the two projections.
 int sdzig_gpu_feed_forward(Backend *g, const float *input, float *output, int tokens,
                            int dim, const float *w1, const float *b1, const float *w2,
@@ -272,21 +293,7 @@ int sdzig_gpu_feed_forward(Backend *g, const float *input, float *output, int to
     if (status != CL_SUCCESS) goto done;
     gated = clCreateBuffer(g->context, CL_MEM_READ_WRITE, 4*bytes, NULL, &status);
     if (status != CL_SUCCESS) goto done;
-    cl_mem args[] = {rows, NULL, NULL, gated};
-    args[1] = weight_buffer(g, w1, (size_t)2*inner*dim, &status);
-    if (status != CL_SUCCESS) goto done;
-    args[2] = weight_buffer(g, b1, 2*inner, &status);
-    if (status != CL_SUCCESS) goto done;
-    status = bind_buffers(g->geglu, args, 4);
-    if (status != CL_SUCCESS) goto done;
-    int shape[] = {tokens, dim, inner};
-    for (int i = 0; i < 3; ++i) {
-        status = clSetKernelArg(g->geglu, i+4, sizeof(int), &shape[i]);
-        if (status != CL_SUCCESS) goto done;
-    }
-    size_t global[] = {((size_t)tokens+15)/16*16, ((size_t)inner+15)/16*16};
-    size_t local[] = {16, 16};
-    status = clEnqueueNDRangeKernel(g->queue, g->geglu, 2, NULL, global, local, 0, NULL, NULL);
+    status = enqueue_geglu(g, rows, gated, tokens, dim, w1, b1);
     if (status != CL_SUCCESS) goto done;
     status = resident_conv(g, gated, rows, w2, b2, inner, dim, 1, 1, tokens, 1);
     if (status == CL_SUCCESS)
@@ -294,6 +301,48 @@ int sdzig_gpu_feed_forward(Backend *g, const float *input, float *output, int to
 done:
     if (rows) clReleaseMemObject(rows);
     if (gated) clReleaseMemObject(gated);
+    return resident_status(g, status);
+}
+
+typedef struct {
+    const float *gate_w, *gate_b, *ff_out_w, *ff_out_b, *proj_out_w, *proj_out_b;
+} TransformerOutputWeights;
+
+// Both projections accumulate into a preloaded residual. The last projection
+// writes channel-major output directly, so no standalone transpose is needed.
+int sdzig_gpu_transformer_output(Backend *g, const float *normalized, const float *token_skip,
+                                 const float *spatial_skip, float *output, int tokens, int dim,
+                                 const TransformerOutputWeights *w) {
+    if (!g->geglu) return 1;
+    size_t bytes = (size_t)tokens * dim * sizeof(float);
+    cl_int status;
+    cl_mem rows = NULL, gated = NULL, token = NULL, spatial = NULL;
+    rows = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                          bytes, (void *)normalized, &status);
+    if (status != CL_SUCCESS) goto done;
+    gated = clCreateBuffer(g->context, CL_MEM_READ_WRITE, 4 * bytes, NULL, &status);
+    if (status != CL_SUCCESS) goto done;
+    token = clCreateBuffer(g->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                           bytes, (void *)token_skip, &status);
+    if (status != CL_SUCCESS) goto done;
+    spatial = clCreateBuffer(g->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                             bytes, (void *)spatial_skip, &status);
+    if (status != CL_SUCCESS) goto done;
+    status = enqueue_geglu(g, rows, gated, tokens, dim, w->gate_w, w->gate_b);
+    if (status != CL_SUCCESS) goto done;
+    enum { ADD_TOKEN_RESIDUAL = 2, ADD_CHW_RESIDUAL = 3 };
+    status = resident_conv(g, gated, token, w->ff_out_w, w->ff_out_b,
+                           4*dim, dim, 1, 1, tokens, ADD_TOKEN_RESIDUAL);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_conv(g, token, spatial, w->proj_out_w, w->proj_out_b,
+                           dim, dim, 1, 1, tokens, ADD_CHW_RESIDUAL);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, spatial, CL_TRUE, 0, bytes, output, 0, NULL, NULL);
+done:
+    if (spatial) clReleaseMemObject(spatial);
+    if (token) clReleaseMemObject(token);
+    if (gated) clReleaseMemObject(gated);
+    if (rows) clReleaseMemObject(rows);
     return resident_status(g, status);
 }
 

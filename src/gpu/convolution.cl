@@ -3,7 +3,7 @@ __kernel void convolution(__global const float *input, __global const float *wei
                           __global const float *bias, __global float *output,
                           int height, int width, int out_width, int pixels,
                           int depth, int channels, int kernel_size, int stride,
-                          int padding, int use_bias, int dense) {
+                          int padding, int use_bias, int layout) {
     int px = get_global_id(0), channel = get_global_id(1);
     int x = get_local_id(0), y = get_local_id(1);
     __local float a[16][16], b[16][17];
@@ -12,7 +12,7 @@ __kernel void convolution(__global const float *input, __global const float *wei
         int k = base + y;
         int iy = (px / out_width) * stride + (k / kernel_size) % kernel_size - padding;
         int ix = (px % out_width) * stride + k % kernel_size - padding;
-        if (dense) {
+        if (layout != 0) {
             int row = get_group_id(0) * 16 + y;
             b[x][y] = (row < pixels && base + x < depth) ? input[(size_t)row * depth + base + x] : 0;
         } else b[y][x] = (px < pixels && k < depth && iy >= 0 && iy < height && ix >= 0 && ix < width)
@@ -23,6 +23,12 @@ __kernel void convolution(__global const float *input, __global const float *wei
         for (int j = 0; j < 16; ++j) sum = fma(a[y][j], b[j][x], sum);
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (px < pixels && channel < channels)
-        output[dense ? (size_t)px * channels + channel : (size_t)channel * pixels + px] = sum + (use_bias ? bias[channel] : 0);
+    if (px < pixels && channel < channels) {
+        // 0: CHW convolution, 1: row projection. Modes 2 and 3 add the
+        // projection to an existing residual in token or CHW order.
+        size_t index = (layout == 1 || layout == 2)
+            ? (size_t)px * channels + channel : (size_t)channel * pixels + px;
+        float projected = sum + (use_bias ? bias[channel] : 0);
+        output[index] = layout >= 2 ? projected + output[index] : projected;
+    }
 }

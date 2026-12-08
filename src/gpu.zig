@@ -23,6 +23,15 @@ pub const DecoderResidual = ResidualWeights;
 const UnetResidual = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, c_int, c_int, [*]const f32, *const ResidualWeights) callconv(.c) c_int;
 const SelfAttention = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, c_int, f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32) callconv(.c) c_int;
 const FeedForward = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, [*]const f32, [*]const f32, [*]const f32, [*]const f32) callconv(.c) c_int;
+pub const TransformerOutputWeights = extern struct {
+    gate_w: [*]const f32,
+    gate_b: [*]const f32,
+    ff_out_w: [*]const f32,
+    ff_out_b: [*]const f32,
+    proj_out_w: [*]const f32,
+    proj_out_b: [*]const f32,
+};
+const TransformerOutput = *const fn (*anyopaque, [*]const f32, [*]const f32, [*]const f32, [*]f32, c_int, c_int, *const TransformerOutputWeights) callconv(.c) c_int;
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
 
 pub const Backend = struct {
@@ -33,6 +42,7 @@ pub const Backend = struct {
     attention: ?Attention = null,
     self_attention: ?SelfAttention = null,
     feed_forward: ?FeedForward = null,
+    transformer_output: ?TransformerOutput = null,
     decoder_last: ?DecoderLast = null,
     unet_residual: ?UnetResidual = null,
     failed: bool = false,
@@ -57,6 +67,7 @@ pub const Backend = struct {
             .convolve = convolve,
             .self_attention = lib.lookup(SelfAttention, "sdzig_gpu_self_attention"),
             .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),
+            .transformer_output = lib.lookup(TransformerOutput, "sdzig_gpu_transformer_output"),
             .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
             .attention = lib.lookup(Attention, "sdzig_gpu_attention"),
