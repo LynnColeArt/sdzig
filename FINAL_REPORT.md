@@ -22,6 +22,55 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 convolution and projection profile, December 8
+
+A shape-tagged OpenCL event profile ranked all 68 convolution and projection shapes from a complete 512×512 SD 1.5 generation, including the UNet and VAE. Both profiles used seed 42, identical starting noise, the astronaut prompt, CFG 7.5, FP32 and 20 DDIM steps. The baseline was `4390a59`. Device times below sum successful kernel events measured from start to end. Image timing used the ordinary plugin in separate runs.
+
+| Operation family | Calls per image | Baseline GPU time (s) | Optimized GPU time (s) |
+|---|---:|---:|---:|
+| 3×3 convolution, stride 1 | 1,933 | 8.878 | 2.891 |
+| Linear projection, including projection with residual add | 5,704 | 2.683 | 2.678 |
+| Fused value/gate projection and GEGLU | 640 | 1.092 | 1.090 |
+| 1×1 CHW convolution | 567 | 0.366 | 0.366 |
+| 3×3 convolution, stride 2 | 120 | 0.123 | 0.122 |
+
+The most expensive individual shape by cumulative time was the 16×16, 1,280→1,280-channel 3×3 convolution. Its 280 launches fell from 1.021 s to 0.375 s (2.73×). The 64×64, 320→320 and 32×32, 640→640 convolutions were next at 0.844 s and 0.843 s. They fell to 0.178 s and 0.197 s. The most expensive ordinary linear projection used 256 token rows and 1,280→1,280 channels. It accumulated 0.377 s across 1,000 calls. The full ranking gives input extents, channel counts, strides, layouts, calls and device time for both builds. GEGLU widths include both projected halves before the gate. [Per-shape measurements](benchmarks/conv-shapes-4070.csv)
+
+**Kernel change.** The general kernel loads a virtual im2col matrix in tiles, with one output per lane. The specialized stride-one kernel stages an 8×8 input tile plus its one-pixel border for four input channels at a time. A workgroup produces 32 output channels, with each lane reusing weights and input values for 32 output accumulators. Their FP32 fused multiply-adds follow the original input-channel and filter order. Several tile geometries were timed on the dominant UNet and VAE shapes. The selected kernel ran 1,311 times in the profiled image. The general kernel covers unsupported shapes, including the 8×8 UNet bottleneck, and retries resource-rejected tiled launches.
+
+**512×512 image time.** Four fresh processes ran the same ReleaseFast benchmark with 12 host threads. Plugin order was optimized/baseline/baseline/optimized. Each process generated three images on one loaded context. The first image warmed the model and queue, and the next two contributed to the warm means. Timing covers the public generation call through host RGB8. All twelve images had the same hash.
+
+| Uninstrumented timing (seconds) | Baseline | Optimized |
+|---|---:|---:|
+| First image, two processes | 31.028, 30.919 | 23.868, 24.229 |
+| Warm image, four observations | 26.245, 25.948, 26.550, 26.070 | 19.553, 19.880, 19.605, 19.865 |
+| **Warm image mean** | **26.203** | **19.726** |
+| Warm denoising mean | 19.703 | 14.206 |
+| Warm VAE decode mean | 6.054 | 5.098 |
+
+Warm generation saved 6.478 s per image (24.72% lower latency, 1.33× speedup) on this fixture. The previously measured strict-FP32 Diffusers time was 3.575 s.
+
+**Diffusers parity.** All four RGB8 reference renders and the 25-step final FP32 latent matched the preceding sdzig build byte-for-byte. Against the saved Diffusers outputs, errors in the following table use the 0–255 RGB8 scale.
+
+| Fixture | RGB correlation | Mean absolute error | Maximum channel error |
+|---|---:|---:|---:|
+| 512², 20 steps, astronaut / 42 | 0.999989491 | 0.029627 | 2 |
+| 256², 4 steps, astronaut / 42 | 0.999994668 | 0.097844 | 2 |
+| 512×256, 8 steps, tram / 73, negative “fog” | 0.999990951 | 0.079404 | 5 |
+| 256², 25 steps, historical astronaut / 42 | 0.999385097 | 1.014654 | 35 |
+
+All 46 unit tests and the real-weight OpenCL consumer passed. The consumer also checks each output value against a scalar FP32 FMA reference for 16×24 and 16×23 inputs, covering multiple tiles, zero padding and the generic fallback. An injected resource error on the fifth tiled launch forced a generic retry and reproduced the ordinary four-step render.
+
+To reproduce the shape profile, run from the repository root. Each `[opencl-shape]` record describes the following convolution or GEGLU event. Sum event nanoseconds by operation, dimensions and layout. To reproduce the generic baseline profile with the same profiler, use the benchmark executable built at `4390a59`, which supplies the original kernel source.
+
+```sh
+zig build -Dopencl=true
+cc -std=c11 -O2 -fPIC -shared tests/profile_opencl.c -lOpenCL -o /tmp/sdzig-profile.so
+zig build benchmark -- "$MODEL" "$MODEL/tokenizer/tokenizer.json" "$NOISE512" /tmp/sdzig-profile.so 512 20 1
+```
+
+For image latency, run the current benchmark with the original and optimized regular plugins in the order above, using `512 20 3` for each process.
+
 ### RTX 4070 prompt key/value reuse, December 8
 
 The baseline is `8d9fbab`. The OpenCL plugin keeps the positive and negative prompts’ projected cross-attention keys and values in device memory across denoising steps and repeated generation calls. The cache holds 32 key/value pairs, one per module and conditioning embedding for this SD 1.5 fixture. Each new host projection gets a module-local revision. A recycled host allocation or a recomputed embedding therefore triggers a fresh device upload when needed. A full cache evicts the least recently used pair. The cache releases its buffers on backend teardown and recoverable resource failure. Older plugins still accept the host projections through their existing entry points.

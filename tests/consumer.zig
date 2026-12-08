@@ -2,6 +2,48 @@
 const std = @import("std");
 const sd = @import("sd");
 
+// Check the tiled kernel's interior, zero-padded border, and OIHW reduction
+// order. The second width exercises the generic path with the same weights.
+fn checkGpuConvolution(ctx: *sd.Context) !void {
+    const gpu = ctx.gpu orelse return;
+    const in_c = 36;
+    const out_c = 32;
+    const h = 16;
+    var input: [in_c * h * 24]f32 = undefined;
+    var weights: [out_c * in_c * 9]f32 = undefined;
+    var bias: [out_c]f32 = undefined;
+    var output: [out_c * h * 24]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(4070);
+    for ([_][]f32{ &input, &weights, &bias }) |data|
+        for (data) |*v| {
+            v.* = rng.random().float(f32) - 0.5;
+        };
+
+    for ([_]usize{ 24, 23 }) |w| {
+        const rc = gpu.convolve(gpu.handle, &input, &weights, &bias, &output, h, @intCast(w), in_c, out_c, 3, 1, 1, 0);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        for (0..out_c) |oc| {
+            for (0..h) |y| {
+                for (0..w) |x| {
+                    var expected: f32 = 0;
+                    for (0..in_c) |ic| {
+                        for (0..3) |ky| {
+                            if (y + ky == 0 or y + ky > h) continue;
+                            for (0..3) |kx| {
+                                if (x + kx == 0 or x + kx > w) continue;
+                                const pixel = input[(ic * h + (y + ky - 1)) * w + (x + kx - 1)];
+                                const weight = weights[((oc * in_c + ic) * 3 + ky) * 3 + kx];
+                                expected = @mulAdd(f32, weight, pixel, expected);
+                            }
+                        }
+                    }
+                    try std.testing.expectEqual(expected + bias[oc], output[(oc * h + y) * w + x]);
+                }
+            }
+        }
+    }
+}
+
 // Check both the cross-attention tail and the tiled self-attention path
 // against the single-head CPU implementation.
 fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: usize) !void {
@@ -148,6 +190,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         defer ctx.deinit();
         if (args.len == 4) {
             try ctx.enableGpu(std.mem.span(args[3]));
+            try checkGpuConvolution(&ctx);
             try checkGpuAttention(&ctx, 3, 77);
             try checkGpuAttention(&ctx, 2048, 2048);
             try checkGpuAttention(&ctx, 2049, 2049);

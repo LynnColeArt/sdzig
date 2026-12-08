@@ -58,6 +58,8 @@ static cl_int profile_read(cl_command_queue queue, cl_mem buffer, cl_bool blocki
     return status;
 }
 
+#define SDZIG_PROFILE_SHAPE(op, h, w, in_c, out_c, k, stride, pad, layout) \
+    fprintf(stderr, "[opencl-shape] %s %d %d %d %d %d %d %d %d\n", op, h, w, in_c, out_c, k, stride, pad, layout)
 #define clEnqueueCopyBuffer profile_copy
 #define clCreateBuffer profile_buffer
 #define clEnqueueReadBuffer profile_read

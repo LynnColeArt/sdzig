@@ -40,3 +40,49 @@ __kernel void upsample_nearest(__global const float *input, __global float *out,
     size_t row = i / ow;
     out[i] = input[((row / oh) * h + (row % oh) * h / oh) * w + (i % ow) * w / ow];
 }
+
+// An 8x8 workgroup produces an 8x8 spatial tile in 32 output channels.
+// Four input channels and their one-pixel border fit in a 4x10x10 patch.
+// Each lane keeps four output channels and eight rows in registers.
+__kernel void convolution_3x3_tile(__global const float *input, __global const float *weights,
+                                   __global const float *bias, __global float *output,
+                                   int height, int width, int in_channels) {
+    int x = get_local_id(0), y = get_local_id(1), lane = 8*y + x;
+    int tile_x = (get_group_id(0) % (width/8)) * 8;
+    int tile_y = (get_group_id(0) / (width/8)) * 8;
+    int first_out = get_group_id(1) * 32;
+    __local float patch[4*10*10], filters[32*36];
+    float sum[4][8] = {0};
+
+    for (int first_in = 0; first_in < in_channels; first_in += 4) {
+        for (int i = lane; i < 4*10*10; i += 64) {
+            int ix = tile_x + i%10 - 1, iy = tile_y + (i/10)%10 - 1;
+            patch[i] = (uint)ix < (uint)width && (uint)iy < (uint)height
+                ? input[(((size_t)first_in + i/100)*height + iy)*width + ix] : 0.f;
+        }
+        for (int i = lane; i < 32*36; i += 64) {
+            size_t filter = first_out + i/36;
+            filters[i] = weights[(filter*in_channels + first_in)*9 + i%36];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // OIHW order matches the generic kernel's sequence of FP32 FMAs.
+        #pragma unroll
+        for (int k = 0; k < 36; ++k) {
+            int start = (k/9)*100 + ((k/3)%3)*10 + k%3 + x;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float weight = filters[(y + 8*c)*36 + k];
+                #pragma unroll
+                for (int row = 0; row < 8; ++row)
+                    sum[c][row] = fma(weight, patch[start + 10*row], sum[c][row]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int c = 0; c < 4; ++c) {
+        size_t channel = first_out + y + 8*c;
+        for (int row = 0; row < 8; ++row)
+            output[(channel*height + tile_y + row)*width + tile_x + x] = sum[c][row] + bias[channel];
+    }
+}

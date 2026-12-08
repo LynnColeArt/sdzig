@@ -2,6 +2,10 @@
 #include <CL/cl.h>
 #include <stdlib.h>
 #include <stdint.h>
+#ifndef SDZIG_PROFILE_SHAPE
+#define SDZIG_PROFILE_SHAPE(...) ((void)0)
+#endif
+
 // Host weight slices belong to a single sdzig Context and stay immutable.
 typedef struct Weight {
     const float *host;
@@ -23,7 +27,7 @@ typedef struct {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
-    cl_kernel kernel;
+    cl_kernel kernel, tiled_conv;
     cl_kernel attention, tiled_attention;
     cl_kernel norm, add, geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
@@ -63,6 +67,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->add) clReleaseKernel(g->add);
     if (g->tiled_attention) clReleaseKernel(g->tiled_attention);
     if (g->attention) clReleaseKernel(g->attention);
+    if (g->tiled_conv) clReleaseKernel(g->tiled_conv);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
     if (g->queue) clReleaseCommandQueue(g->queue);
@@ -85,6 +90,7 @@ Backend *sdzig_gpu_open(const char *source) {
         if (g->program && clBuildProgram(g->program, 1, &device, NULL, NULL, NULL) == CL_SUCCESS)
             g->kernel = clCreateKernel(g->program, "convolution", NULL);
         if (g->kernel) {
+            g->tiled_conv = clCreateKernel(g->program, "convolution_3x3_tile", NULL);
             g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
@@ -142,8 +148,23 @@ static cl_int bind_buffers(cl_kernel kernel, cl_mem *buffers, int count) {
 
 static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int in_c,
                                   int channels, int k, int stride, int pad, int use_bias, int layout) {
+    SDZIG_PROFILE_SHAPE("conv", h, w, in_c, channels, k, stride, pad, layout);
     int ow = (w + 2*pad - k) / stride + 1;
     int pixels = ow * ((h + 2*pad - k) / stride + 1);
+    if (g->tiled_conv && layout == 0 && k == 3 && stride == 1 && pad == 1 && use_bias &&
+        h % 8 == 0 && w % 8 == 0 && pixels >= 256 && in_c >= 32 && in_c % 4 == 0 && channels % 32 == 0) {
+        cl_kernel kernel = g->tiled_conv;
+        cl_int status = bind_buffers(kernel, buffers, 4);
+        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(h), &h);
+        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 5, sizeof(w), &w);
+        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 6, sizeof(in_c), &in_c);
+        if (status != CL_SUCCESS) return status;
+        size_t local[] = {8, 8}, global[] = {(size_t)pixels/64*8, (size_t)channels/32*8};
+        status = clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
+        if (status != CL_OUT_OF_RESOURCES && status != CL_INVALID_WORK_GROUP_SIZE &&
+            status != CL_INVALID_WORK_ITEM_SIZE) return status;
+        // Retry with the generic tile when the device rejects this launch.
+    }
     int args[] = {h, w, ow, pixels, in_c*k*k, channels, k, stride, pad, use_bias, layout};
     cl_int status = bind_buffers(g->kernel, buffers, 4);
     for (int i = 0; i < 11 && status == CL_SUCCESS; ++i)
@@ -302,6 +323,7 @@ done:
 
 static cl_int enqueue_geglu(Backend *g, cl_mem rows, cl_mem gated, int tokens, int dim,
                             const float *w1, const float *b1) {
+    SDZIG_PROFILE_SHAPE("geglu", 1, tokens, dim, 8*dim, 1, 1, 0, 1);
     int inner = 4*dim;
     cl_int status = CL_SUCCESS;
     cl_mem args[] = {rows, NULL, NULL, gated};
