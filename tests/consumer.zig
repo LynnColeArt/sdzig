@@ -184,6 +184,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (ctx.gpu) |*backend| {
             try std.testing.expect(backend.dispatches > 0);
+            if (backend.skips) |ops| {
+                // The odd latent visits 9x11, 5x6, 3x3 and 2x2 skip shapes.
+                backend.skips = null;
+                defer backend.skips = ops;
+                var previous_options = options;
+                previous_options.negative_prompt = "cloudy";
+                previous_options.progress_callback = null;
+                const previous = try ctx.text2img("a red car", previous_options);
+                defer allocator.free(previous);
+                try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, previous));
+            }
             // Compare the resident graph against the previous GPU path, then
             // exercise the individual fallback operations with the graph disabled.
             const graph = backend.resident_transformer;

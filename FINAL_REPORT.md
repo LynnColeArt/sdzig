@@ -22,6 +22,45 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 down-to-up skip connections, December 8
+
+The comparison starts at `f106b91`, which already keeps spatial and token residuals on device inside the transformer. The twelve channel-major tensors saved by each 512×512 conditioning branch comprise the initial convolution output, eight down-block outputs and three downsampling outputs. Together they occupy 25.3125 MiB per full stack, excluding temporaries. Both branches borrow the initial convolution from the common prefix. They keep their other eleven skips independently and run sequentially. The down and mid blocks consume device inputs directly. Each up block uploads its current activation, appends the saved channels in device memory, runs the existing FP32 residual and attention operations, and releases its skip. The current up-path activations and upsampling follow the preceding runtime's host boundaries.
+
+**Transfers.** Two separately profiled first images used the same FP32 SD 1.5 weights, seed-42 noise, astronaut prompt, CFG 7.5 and 20 DDIM steps. The profiler counts successful host copies into OpenCL buffers and successful blocking reads. First-image totals include model uploads. The steady-step figures use the second step after the conditioning cache was populated.
+
+| Measurement | Host skips | Device skips |
+|---|---:|---:|
+| Steady guided step, blocking reads | 59 | 36 |
+| Steady guided step, host upload calls | 180 | 150 |
+| Steady guided step, host uploads (MiB) | 223.67 | 127.40 |
+| Steady guided step, readback (MiB) | 133.875 | 88.250 |
+| First image, blocking reads | 1,279 | 819 |
+| First image, host uploads (GiB) | 9.329 | 7.449 |
+| First image, readback (GiB) | 3.913 | 3.022 |
+
+Removing one shared read plus eleven reads per branch accounts for all **23** avoided reads per step. The first step fell from 123 to 100 reads. Each conditioning branch reads two middle-block outputs, twelve up-block outputs, three upsampling convolution outputs and the final noise prediction, accounting for the remaining 36 reads. Across the image this saved 460 blocking reads, 1.880 GiB of host uploads and 0.891 GiB of readbacks. Device-copy requests increased by 48 per step (120.000 MiB) to assemble the up-block inputs. All byte counts describe requested payload.
+
+**512×512 image timing.** Times cover the public generation call through RGB8 on the RTX 4070 with 12 host threads and profiling disabled. Two warm observations from fresh processes, run in opposite orders, were 29.992, 30.172 s at the previous revision and 29.372, 29.322 s with device skips. A second comparison toggled skip residency on one loaded model and queue. It generated one warm-up image followed by host/device/device/host, with identical RGB8 hashes throughout.
+
+| Same-context warm image (seconds) | Host skips | Device skips |
+|---|---:|---:|
+| Observations | 30.176, 30.449 | 29.036, 29.106 |
+| Mean | 30.312 | 29.071 |
+
+The observed same-context difference was 1.241 s per image (4.10% lower latency with device skips). The observations are a small workstation sample.
+
+**Parity and recovery.** The 512² 20-step astronaut retained RGB correlation 0.999989491, mean absolute error 0.029627 and maximum difference of two RGB8 levels versus strict FP32 Diffusers. All four saved RGB8 renders matched the previous build byte-for-byte, including the 512×256 seed-73 tram and the 256² four- and 25-step fixtures. The historical 25-step final FP32 latent and a separate unguided render also matched. All 46 unit tests and the real-weight OpenCL consumer passed, including the host/device comparison on a 9×11 latent. Injecting an OpenCL resource failure during the third skip concatenation of the negative guidance branch forced a retry with host skips. Its image matched the ordinary path byte-for-byte.
+
+The following commands reproduce the same-context timing.
+
+```sh
+zig build -Dopencl=true
+SDZIG_THREADS=12 SDZIG_BENCH_SKIP_ABBA=1 zig build benchmark -- \
+  "$MODEL" "$MODEL/tokenizer/tokenizer.json" "$NOISE512" "$PWD/zig-out/lib/libsdzig-opencl.so" 512 20 5
+```
+
+For transfer totals, build `tests/profile_opencl.c` against each revision's plugin source and run the same fixture once with its corresponding executable and profiling plugin. Sum the `[opencl-copy-in]`, `[opencl-read]` and `[opencl-device-copy]` records independently.
+
 ### RTX 4070 residuals retained from their producers, December 8
 
 The baseline was `d8cecc1`. For each ResNet followed by spatial attention, the revised OpenCL path gives the transformer the device buffer that the ResNet produced. It performs group normalization, writes token rows, and carries the token residual through self-attention, cross-attention and the feed-forward projection. The first spatial skip, token skip and query are shared by both CFG branches. Each branch gets writable device-local copies of its two skips so that retrying a branch preserves its inputs. The transformer reads back its finished output. The text key/value cache and the UNet's long down-to-up skip connections are still host-resident.

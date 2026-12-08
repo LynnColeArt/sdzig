@@ -210,8 +210,8 @@ typedef struct {
 // Layout values are shared with the convolution kernel's output epilogue.
 enum { ADD_TOKEN_RESIDUAL = 2, ADD_CHW_RESIDUAL = 3 };
 
-static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
-                            const float *b, int in_c, int channels, int k, int h, int width, int layout) {
+static cl_int resident_conv_stride(Backend *g, cl_mem x, cl_mem out, const float *w,
+                            const float *b, int in_c, int channels, int k, int h, int width, int layout, int stride) {
     int depth = in_c*k*k;
     cl_int status = CL_SUCCESS;
     cl_mem buffers[] = {x, NULL, NULL, out};
@@ -220,7 +220,12 @@ static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
     // The convolution kernel ignores the bias buffer when use_bias is zero.
     buffers[2] = b ? weight_buffer(g, b, channels, &status) : buffers[1];
     if (status != CL_SUCCESS) return status;
-    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, b != NULL, layout);
+    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, stride, k/2, b != NULL, layout);
+}
+
+static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
+                            const float *b, int in_c, int channels, int k, int h, int width, int layout) {
+    return resident_conv_stride(g, x, out, w, b, in_c, channels, k, h, width, layout, 1);
 }
 
 // After a resource failure, drain any submitted work before retrying through
@@ -375,17 +380,19 @@ static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, 
 
 // The in-order queue lets both convolutions share their destination and both
 // normalizations share scratch. A projected shortcut can then overwrite scratch.
-static cl_int unet_residual(Backend *g, const float *input, float *output, int h, int w,
+static cl_int unet_residual(Backend *g, const float *input, cl_mem device_input, float *output, int h, int w,
                             int in_c, int out_c, const float *time, const ResidualWeights *r, cl_mem *retained) {
     if (!g->unet_norm || !g->time_add || !g->add) return 1;
     if (in_c % 32 || out_c % 32 || (!r->shortcut_w && in_c != out_c)) return CL_INVALID_VALUE;
     int spatial = h * w;
     size_t in_count = (size_t)in_c * spatial, out_count = (size_t)out_c * spatial;
     cl_int status;
-    cl_mem x = NULL, scratch = NULL, result = NULL, timestep = NULL;
-    x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                       in_count * sizeof(float), (void *)input, &status);
-    if (status != CL_SUCCESS) goto done;
+    cl_mem x = device_input, scratch = NULL, result = NULL, timestep = NULL;
+    if (!x) {
+        x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                           in_count * sizeof(float), (void *)input, &status);
+        if (status != CL_SUCCESS) goto done;
+    }
     scratch = clCreateBuffer(g->context, CL_MEM_READ_WRITE,
                              (in_count > out_count ? in_count : out_count) * sizeof(float), NULL, &status);
     if (status != CL_SUCCESS) goto done;
@@ -428,13 +435,13 @@ done:
     if (timestep) clReleaseMemObject(timestep);
     if (result) clReleaseMemObject(result);
     if (scratch) clReleaseMemObject(scratch);
-    if (x) clReleaseMemObject(x);
+    if (x && !device_input) clReleaseMemObject(x);
     return resident_status(g, status);
 }
 
 int sdzig_gpu_unet_residual(Backend *g, const float *input, float *output, int h, int w,
                             int in_c, int out_c, const float *time, const ResidualWeights *r) {
-    return unet_residual(g, input, output, h, w, in_c, out_c, time, r, NULL);
+    return unet_residual(g, input, NULL, output, h, w, in_c, out_c, time, r, NULL);
 }
 
 // Last SD 1.5 decoder stage: 256 -> 128 -> 128 -> 128 channels.
@@ -510,7 +517,7 @@ int sdzig_gpu_prefix_read(Backend *g, const TransformerPrefix *p, float *output)
                                (size_t)p->tokens * p->dim * sizeof(float), output, 0, NULL, NULL);
 }
 
-int sdzig_gpu_transformer_prefix(Backend *g, const float *input, int h, int w, int in_c,
+static int transformer_prefix(Backend *g, const float *input, cl_mem device_input, int h, int w, int in_c,
                                  int dim, const float *time, const ResidualWeights *r,
                                  const PrefixWeights *aw, float scale, TransformerPrefix **out) {
     int tokens = h*w;
@@ -520,7 +527,7 @@ int sdzig_gpu_transformer_prefix(Backend *g, const float *input, int h, int w, i
     p->tokens = tokens;
     p->dim = dim;
     cl_mem rows = NULL, k = NULL, v = NULL;
-    cl_int status = unet_residual(g, input, NULL, h, w, in_c, dim, time, r, &p->spatial);
+    cl_int status = unet_residual(g, input, device_input, NULL, h, w, in_c, dim, time, r, &p->spatial);
     if (status != CL_SUCCESS) goto done;
     size_t bytes = (size_t)tokens*dim*sizeof(float);
     cl_mem *buffers[] = {&p->token, &p->query, &rows, &k, &v};
@@ -556,9 +563,15 @@ done:
     return resident_status(g, status);
 }
 
-int sdzig_gpu_transformer_branch(Backend *g, const TransformerPrefix *p, const float *key,
+int sdzig_gpu_transformer_prefix(Backend *g, const float *input, int h, int w, int in_c,
+                                 int dim, const float *time, const ResidualWeights *r,
+                                 const PrefixWeights *aw, float scale, TransformerPrefix **out) {
+    return transformer_prefix(g, input, NULL, h, w, in_c, dim, time, r, aw, scale, out);
+}
+
+static int transformer_branch(Backend *g, const TransformerPrefix *p, const float *key,
                                  const float *value, int keys, float scale, const BranchWeights *w,
-                                 float *output) {
+                                 float *output, cl_mem *retained) {
     if (keys > 4096) return 1;
     int tokens = p->tokens, dim = p->dim;
     size_t bytes = (size_t)tokens*dim*sizeof(float);
@@ -591,7 +604,10 @@ int sdzig_gpu_transformer_branch(Backend *g, const TransformerPrefix *p, const f
     status = resident_conv(g, gated, token, w->ff.ff_out_w, w->ff.ff_out_b, 4*dim, dim, 1, 1, tokens, ADD_TOKEN_RESIDUAL);
     if (status != CL_SUCCESS) goto done;
     status = resident_conv(g, token, spatial, w->ff.proj_out_w, w->ff.proj_out_b, dim, dim, 1, 1, tokens, ADD_CHW_RESIDUAL);
-    if (status == CL_SUCCESS)
+    if (status == CL_SUCCESS && retained) {
+        *retained = spatial;
+        spatial = NULL;
+    } else if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, spatial, CL_TRUE, 0, bytes, output, 0, NULL, NULL);
 done:
     if (k) clReleaseMemObject(k);
@@ -600,5 +616,82 @@ done:
     if (token) clReleaseMemObject(token);
     if (spatial) clReleaseMemObject(spatial);
     if (gated) clReleaseMemObject(gated);
+    return resident_status(g, status);
+}
+
+int sdzig_gpu_transformer_branch(Backend *g, const TransformerPrefix *p, const float *key,
+                                 const float *value, int keys, float scale, const BranchWeights *w,
+                                 float *output) {
+    return transformer_branch(g, p, key, value, keys, scale, w, output, NULL);
+}
+
+int sdzig_gpu_skip_branch(Backend *g, const TransformerPrefix *p, const float *key,
+                          const float *value, int keys, float scale, const BranchWeights *w,
+                          cl_mem *out) {
+    return transformer_branch(g, p, key, value, keys, scale, w, NULL, out);
+}
+
+void sdzig_gpu_skip_release(cl_mem skip) {
+    clReleaseMemObject(skip);
+}
+
+// conv_in borrows the host latent. Downsampling borrows the preceding device skip.
+int sdzig_gpu_skip_conv(Backend *g, const float *host, cl_mem input, int h, int w, int in_c,
+                        int out_c, int stride, const float *weights, const float *bias, cl_mem *out) {
+    cl_int status;
+    cl_mem x = input, result = NULL;
+    if (!x) {
+        x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                           (size_t)in_c*h*w*sizeof(float), (void *)host, &status);
+        if (status != CL_SUCCESS) goto done;
+    }
+    size_t count = (size_t)out_c * ((h-1)/stride+1) * ((w-1)/stride+1);
+    result = clCreateBuffer(g->context, CL_MEM_READ_WRITE, count*sizeof(float), NULL, &status);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_conv_stride(g, x, result, weights, bias, in_c, out_c, 3, h, w, 0, stride);
+    if (status == CL_SUCCESS) {
+        *out = result;
+        result = NULL;
+    }
+done:
+    if (result) clReleaseMemObject(result);
+    if (!input && x) clReleaseMemObject(x);
+    return resident_status(g, status);
+}
+
+// On the down path input is already the complete activation. On the up path
+// paste the current channels before the saved channels, exactly as in host CHW.
+int sdzig_gpu_skip_resnet(Backend *g, cl_mem input, const float *current, int current_c,
+                          int h, int w, int in_c, int dim, const float *time,
+                          const ResidualWeights *r, const PrefixWeights *aw, float scale,
+                          float *host_out, void **out) {
+    cl_int status;
+    cl_mem rows = NULL, concat = NULL;
+    if (current) {
+        size_t plane = (size_t)h*w*sizeof(float), head = plane*current_c;
+        rows = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                              head, (void *)current, &status);
+        if (status != CL_SUCCESS) goto done;
+        concat = clCreateBuffer(g->context, CL_MEM_READ_WRITE, plane*in_c, NULL, &status);
+        if (status != CL_SUCCESS) goto done;
+        status = clEnqueueCopyBuffer(g->queue, rows, concat, 0, 0, head, 0, NULL, NULL);
+        if (status != CL_SUCCESS) goto done;
+        status = clEnqueueCopyBuffer(g->queue, input, concat, 0, head, plane*in_c-head, 0, NULL, NULL);
+        if (status != CL_SUCCESS) goto done;
+        input = concat;
+    }
+    if (aw) {
+        TransformerPrefix *p = NULL;
+        status = transformer_prefix(g, NULL, input, h, w, in_c, dim, time, r, aw, scale, &p);
+        if (status == CL_SUCCESS) *out = p;
+    } else {
+        cl_mem result = NULL;
+        status = unet_residual(g, NULL, input, host_out, h, w, in_c, dim, time, r,
+                               host_out ? NULL : &result);
+        if (status == CL_SUCCESS) *out = result;
+    }
+done:
+    if (concat) clReleaseMemObject(concat);
+    if (rows) clReleaseMemObject(rows);
     return resident_status(g, status);
 }

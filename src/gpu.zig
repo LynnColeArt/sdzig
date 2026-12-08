@@ -70,6 +70,21 @@ pub const ResidentTransformer = struct {
         };
     }
 };
+pub const SkipOps = struct {
+    conv: *const fn (*anyopaque, ?[*]const f32, ?*anyopaque, c_int, c_int, c_int, c_int, c_int, [*]const f32, [*]const f32, *?*anyopaque) callconv(.c) c_int,
+    resnet: *const fn (*anyopaque, *anyopaque, ?[*]const f32, c_int, c_int, c_int, c_int, c_int, [*]const f32, *const ResidualWeights, ?*const PrefixWeights, f32, ?[*]f32, *?*anyopaque) callconv(.c) c_int,
+    branch: *const fn (*anyopaque, *anyopaque, [*]const f32, [*]const f32, c_int, f32, *const BranchWeights, *?*anyopaque) callconv(.c) c_int,
+    release: *const fn (*anyopaque) callconv(.c) void,
+
+    fn load(lib: *std.DynLib) ?SkipOps {
+        return .{
+            .conv = lib.lookup(@FieldType(SkipOps, "conv"), "sdzig_gpu_skip_conv") orelse return null,
+            .resnet = lib.lookup(@FieldType(SkipOps, "resnet"), "sdzig_gpu_skip_resnet") orelse return null,
+            .branch = lib.lookup(@FieldType(SkipOps, "branch"), "sdzig_gpu_skip_branch") orelse return null,
+            .release = lib.lookup(@FieldType(SkipOps, "release"), "sdzig_gpu_skip_release") orelse return null,
+        };
+    }
+};
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
 
 pub const Backend = struct {
@@ -82,6 +97,7 @@ pub const Backend = struct {
     feed_forward: ?FeedForward = null,
     transformer_output: ?TransformerOutput = null,
     decoder_last: ?DecoderLast = null,
+    skips: ?SkipOps = null,
     resident_transformer: ?ResidentTransformer = null,
     unet_residual: ?UnetResidual = null,
     failed: bool = false,
@@ -107,6 +123,7 @@ pub const Backend = struct {
             .self_attention = lib.lookup(SelfAttention, "sdzig_gpu_self_attention"),
             .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),
             .transformer_output = lib.lookup(TransformerOutput, "sdzig_gpu_transformer_output"),
+            .skips = SkipOps.load(&lib),
             .resident_transformer = ResidentTransformer.load(&lib),
             .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
