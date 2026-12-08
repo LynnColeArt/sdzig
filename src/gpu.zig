@@ -18,6 +18,7 @@ pub const DecoderResidual = extern struct {
     shortcut_w: ?[*]const f32,
     shortcut_b: ?[*]const f32,
 };
+const SelfAttention = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, c_int, f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32) callconv(.c) c_int;
 const FeedForward = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, [*]const f32, [*]const f32, [*]const f32, [*]const f32) callconv(.c) c_int;
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
 
@@ -27,6 +28,7 @@ pub const Backend = struct {
     close: Close,
     convolve: Convolve,
     attention: ?Attention = null,
+    self_attention: ?SelfAttention = null,
     feed_forward: ?FeedForward = null,
     decoder_last: ?DecoderLast = null,
     failed: bool = false,
@@ -46,6 +48,7 @@ pub const Backend = struct {
             .handle = open(source) orelse return error.GpuUnavailable,
             .close = close,
             .convolve = convolve,
+            .self_attention = lib.lookup(SelfAttention, "sdzig_gpu_self_attention"),
             .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
             .attention = lib.lookup(Attention, "sdzig_gpu_attention"),

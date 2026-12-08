@@ -163,6 +163,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (ctx.gpu) |*backend| {
             try std.testing.expect(backend.dispatches > 0);
+            if (backend.self_attention) |dispatch| {
+                options.progress_callback = null;
+                const resident = try ctx.text2img("a red car", options);
+                defer allocator.free(resident);
+                backend.self_attention = null;
+                defer backend.self_attention = dispatch;
+                const separate = try ctx.text2img("a red car", options);
+                defer allocator.free(separate);
+                try std.testing.expectEqualSlices(u8, resident, separate);
+            }
             if (backend.decoder_last != null) {
                 options.progress_callback = null;
                 const resident = try ctx.text2img("a red car", options);

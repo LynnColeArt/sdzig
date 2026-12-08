@@ -22,6 +22,28 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### Device-resident UNet self-attention, December 8
+
+The OpenCL path reuses the same projection and attention kernels as the preceding build. It uploads the normalized rows once, keeps Q, K, V and the attention output on the GPU, and reads the final projection once. The existing CPU layer normalization and residual addition sit on either side of this subgraph.
+
+| Fresh-process generation | Requested activation traffic | Blocking reads | Resident chains | Largest four-buffer workspace |
+|---|---:|---:|---:|---:|
+| 256×256, four steps, CFG 7.5 | 3.491 → 2.679 GiB | 1,995 → 1,499 | 124 | 5 MiB |
+| 512×512, four steps, CFG 7.5 | 13.706 → 10.459 GiB | 1,995 → 1,499 | 124 | 20 MiB |
+| 320×192, three steps, guidance 1 | 1.701 → 1.398 GiB | 793 → 601 | 48 | 4.6875 MiB |
+
+On the astronaut fixture this saved 831.25 MiB (23.3%), including 498.75 MiB of uploads and 332.50 MiB of downloads. An instrumented plugin counted activation inputs and successful blocking reads. A separate allocation counter tracked the sizes of OpenCL buffers from creation through release, including cached weights. Peak live requested buffer space at 256×256 was 3,758,034,240 bytes before and 3,758,084,160 bytes after. Both paths released every tracked buffer at context teardown. Driver-private memory and physical PCIe transactions are outside these counts.
+
+The three traced requests produced byte-identical FP32 final latents and RGB8 between the resident and individual-operation paths. The second case used the snowy tram prompt and seed 73, and the rectangular case used “waves breaking against basalt cliffs” and seed 193. The rectangular comparison exercised sampling without classifier-free guidance. The native integration test also compares both paths on a 72×88 request.
+
+Using the four-step 256×256 benchmark with the previous plugin and the new one, three interleaved processes per variant gave first-image medians of 9.707 and 9.399 s. Warm medians were 4.885 and 4.760 s. Individual warm observations were 5.555, 4.820 and 4.885 s for the previous plugin and 5.266, 4.727 and 4.760 s for the new plugin.
+
+A second test warmed both paths on one context, then alternated AB and BA order across six pairs. The warm medians were **4.871 s** for separate operations and **4.686 s** for resident attention (3.8% lower latency). Resident attention won all six pairs. Paired savings were 164, 215, 97, 172, 301 and 243 ms. The same four-step image hash appeared in all twelve timed calls. At 25 steps the astronaut RGB8 image also matched the saved output from the preceding build byte-for-byte.
+
+In one profiled warm image, OpenCL execution events recorded 765 ms of 3×3 convolutions, 27 ms of 1×1 convolutions, 161 ms of dense projections, 226 ms of attention, 57 ms of GEGLU, 4 ms of decoder normalization and addition, and 200 ms of readbacks. The full call took 4.728 s. The 1.440 s event sum covers device execution of those commands. It excludes host work, queue gaps and input staging through buffer creation.
+
+A companion 4.713 s warm run timed the host API calls. The host spent 1.759 s inside 1,435 blocking reads, while the device read commands themselves occupied 0.193 s. Blocking calls can wait for preceding kernels and driver work. Creating buffers took 0.205 s, releasing them took 0.094 s and submitting kernels took 0.271 s on the host. Host and device times overlap. The next residency experiment can measure how much of that waiting is removed by keeping the residual and normalization on-device through the following cross-attention query.
+
 ### Feed-forward data flow and temporary storage, December 8
 
 We tested FP32 SD 1.5 at 256×256 with the astronaut prompt, saved starting noise, four DDIM steps, guidance 7.5, 12 Ryzen 5 5600X host threads and one RTX 4070. Every process generated two images on one context. The timer covered the public generation call through RGB8 and included lazy work on the first image. Each Zig GPU variant ran in three fresh processes on the same workstation. The previous build was `b48019a`.

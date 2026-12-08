@@ -124,6 +124,23 @@ done:
     return status;
 }
 
+static cl_int enqueue_attention(Backend *g, cl_mem *buffers, int queries, int keys,
+                                int heads, int width, float scale) {
+    cl_int status = bind_buffers(g->attention, buffers, 4);
+    if (status != CL_SUCCESS) return status;
+    int args[] = {keys, heads, width};
+    for (int i = 0; i < 3; ++i) {
+        status = clSetKernelArg(g->attention, i+4, sizeof(int), &args[i]);
+        if (status != CL_SUCCESS) return status;
+    }
+    status = clSetKernelArg(g->attention, 7, sizeof(float), &scale);
+    if (status != CL_SUCCESS) return status;
+    status = clSetKernelArg(g->attention, 8, keys * sizeof(float), NULL);
+    if (status != CL_SUCCESS) return status;
+    size_t local[] = {64, 1}, global[] = {(size_t)queries * 64, (size_t)heads};
+    return clEnqueueNDRangeKernel(g->queue, g->attention, 2, NULL, global, local, 0, NULL, NULL);
+}
+
 int sdzig_gpu_attention(Backend *g, const float *q, const float *k, const float *v,
                         float *out, int queries, int keys, int heads, int width, float scale) {
     if (!g->attention) return CL_INVALID_KERNEL;
@@ -136,20 +153,8 @@ int sdzig_gpu_attention(Backend *g, const float *q, const float *k, const float 
         cl_mem_flags flags = host[i] ? CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR : CL_MEM_WRITE_ONLY;
         buffers[i] = clCreateBuffer(g->context, flags, sizes[i], (void *)host[i], &status);
         if (status != CL_SUCCESS) goto done;
-        status = clSetKernelArg(g->attention, i, sizeof(cl_mem), &buffers[i]);
-        if (status != CL_SUCCESS) goto done;
     }
-    int args[] = {keys, heads, width};
-    for (int i = 0; i < 3; ++i) {
-        status = clSetKernelArg(g->attention, i+4, sizeof(int), &args[i]);
-        if (status != CL_SUCCESS) goto done;
-    }
-    status = clSetKernelArg(g->attention, 7, sizeof(float), &scale);
-    if (status != CL_SUCCESS) goto done;
-    status = clSetKernelArg(g->attention, 8, keys * sizeof(float), NULL);
-    if (status != CL_SUCCESS) goto done;
-    size_t local[] = {64, 1}, global[] = {(size_t)queries * 64, (size_t)heads};
-    status = clEnqueueNDRangeKernel(g->queue, g->attention, 2, NULL, global, local, 0, NULL, NULL);
+    status = enqueue_attention(g, buffers, queries, keys, heads, width, scale);
     if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, buffers[3], CL_TRUE, 0, sizes[3], out, 0, NULL, NULL);
 done:
@@ -170,9 +175,10 @@ static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
     cl_mem buffers[] = {x, NULL, NULL, out};
     buffers[1] = weight_buffer(g, w, (size_t)depth*channels, &status);
     if (status != CL_SUCCESS) return status;
-    buffers[2] = weight_buffer(g, b, channels, &status);
+    // The convolution kernel ignores the bias buffer when use_bias is zero.
+    buffers[2] = b ? weight_buffer(g, b, channels, &status) : buffers[1];
     if (status != CL_SUCCESS) return status;
-    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, 1, dense);
+    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, b != NULL, dense);
 }
 
 // After a resource failure, drain any submitted work before retrying through
@@ -183,6 +189,38 @@ static cl_int resident_status(Backend *g, cl_int status) {
         if (clFinish(g->queue) == CL_SUCCESS) return 1;
     }
     return status;
+}
+
+// Normalized rows -> three projections -> attention -> output projection.
+// The in-order queue lets attention overwrite the consumed input and the final
+// projection overwrite Q. Four row-sized buffers cover the whole subgraph.
+int sdzig_gpu_self_attention(Backend *g, const float *input, float *output, int tokens,
+                             int heads, int width, float scale, const float *wq,
+                             const float *wk, const float *wv, const float *wo, const float *bo) {
+    if (!g->attention || tokens > 4096) return 1;
+    int dim = heads * width;
+    size_t bytes = (size_t)tokens * dim * sizeof(float);
+    cl_mem mem[4] = {0};
+    cl_int status;
+    for (int i = 0; i < 4; ++i) {
+        mem[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE | (i == 0 ? CL_MEM_COPY_HOST_PTR : 0),
+                                bytes, i == 0 ? (void *)input : NULL, &status);
+        if (status != CL_SUCCESS) goto done;
+    }
+    const float *weights[] = {wq, wk, wv};
+    for (int i = 0; i < 3; ++i) {
+        status = resident_conv(g, mem[0], mem[1+i], weights[i], NULL, dim, dim, 1, 1, tokens, 1);
+        if (status != CL_SUCCESS) goto done;
+    }
+    cl_mem attention_args[] = {mem[1], mem[2], mem[3], mem[0]};
+    status = enqueue_attention(g, attention_args, tokens, tokens, heads, width, scale);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_conv(g, mem[0], mem[1], wo, bo, dim, dim, 1, 1, tokens, 1);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, mem[1], CL_TRUE, 0, bytes, output, 0, NULL, NULL);
+done:
+    for (int i = 0; i < 4; ++i) if (mem[i]) clReleaseMemObject(mem[i]);
+    return resident_status(g, status);
 }
 
 // Keep the expanded activation on the device between the two projections.

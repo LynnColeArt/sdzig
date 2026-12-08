@@ -294,21 +294,34 @@ fn fnv1aBytes(bytes: []const u8) u64 {
 }
 
 fn selfAttention(scratch: *Scratch, x: []const f32, seq: usize, dim: usize, aw: *AttnW, out: []f32) !void {
-    @memcpy(out, x);
+    const ln1 = try tokenLayerNorm(scratch, x, seq, dim, aw.ln1_w, aw.ln1_b);
+    try selfAttentionProjection(scratch, ln1, seq, dim, aw, out);
+    for (out, x) |*o, residual| o.* = residual + o.*;
+}
 
-    // --- attn1: self-attention ---
-    const ln1 = try tokenLayerNorm(scratch, out, seq, dim, aw.ln1_w, aw.ln1_b);
+fn selfAttentionProjection(scratch: *Scratch, normalized: []const f32, seq: usize, dim: usize, aw: *const AttnW, out: []f32) !void {
+    resident: {
+        const gpu = @import("gpu.zig").active orelse break :resident;
+        const dispatch = gpu.self_attention orelse break :resident;
+        if (gpu.failed or seq == 0 or seq > 4096) break :resident;
+        const width = dim / num_heads;
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(width)));
+        const rc = dispatch(gpu.handle, normalized.ptr, out.ptr, @intCast(seq), num_heads, @intCast(width), scale, aw.a1_q.ptr, aw.a1_k.ptr, aw.a1_v.ptr, aw.a1_out_w.ptr, aw.a1_out_b.ptr);
+        if (rc == 0) {
+            gpu.dispatches += 5;
+            return;
+        }
+        if (rc != 1) return error.GpuDispatchFailed;
+    }
     const q1 = try scratch.allocator().alloc(f32, seq * dim);
     const k1 = try scratch.allocator().alloc(f32, seq * dim);
     const v1 = try scratch.allocator().alloc(f32, seq * dim);
-    linearRows(q1, ln1, seq, dim, dim, aw.a1_q, null);
-    linearRows(k1, ln1, seq, dim, dim, aw.a1_k, null);
-    linearRows(v1, ln1, seq, dim, dim, aw.a1_v, null);
+    linearRows(q1, normalized, seq, dim, dim, aw.a1_q, null);
+    linearRows(k1, normalized, seq, dim, dim, aw.a1_k, null);
+    linearRows(v1, normalized, seq, dim, dim, aw.a1_v, null);
     const a1 = try scratch.allocator().alloc(f32, seq * dim);
     try attnMultiHeadPublic(scratch, seq, seq, dim, q1, k1, v1, a1);
-    const a1o = try scratch.allocator().alloc(f32, seq * dim);
-    linearRows(a1o, a1, seq, dim, dim, aw.a1_out_w, aw.a1_out_b);
-    for (out, a1o) |*o, av| o.* += av;
+    linearRows(out, a1, seq, dim, dim, aw.a1_out_w, aw.a1_out_b);
 }
 
 fn crossQuery(scratch: *Scratch, tokens: []const f32, seq: usize, dim: usize, aw: *AttnW) ![]f32 {
