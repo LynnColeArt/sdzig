@@ -22,6 +22,42 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 residuals retained from their producers, December 8
+
+The baseline was `d8cecc1`. For each ResNet followed by spatial attention, the revised OpenCL path gives the transformer the device buffer that the ResNet produced. It performs group normalization, writes token rows, and carries the token residual through self-attention, cross-attention and the feed-forward projection. The first spatial skip, token skip and query are shared by both CFG branches. Each branch gets writable device-local copies of its two skips so that retrying a branch preserves its inputs. The transformer reads back its finished output. The text key/value cache and the UNet's long down-to-up skip connections are still host-resident.
+
+**512×512 transfers.** Separate instrumented first images used the 20-step SD 1.5 FP32 DDIM astronaut fixture with identical seed-42 noise, CFG 7.5, 12 host threads, and the RTX 4070. Uploads count successful OpenCL buffer creations with `CL_MEM_COPY_HOST_PTR`, including weights and biases when first used. Readbacks count successful blocking buffer reads. Counts and sizes describe API requests.
+
+| First image through RGB8 | Previous | Retained |
+|---|---:|---:|
+| Host uploads, calls | 11,265 | 4,485 |
+| Host upload payload, GiB | 22.809 | 9.329 |
+| Blocking reads, calls | 5,039 | 1,279 |
+| Readback payload, GiB | 13.850 | 3.913 |
+
+After the first step populated the model and text caches, a guided step uploaded 913.86 → 223.67 MiB in 527 → 180 calls. Blocking reads fell from 247 to 59 per steady step (311 to 123 on the first). The revised trace separately recorded 64 device-to-device skip copies and 176.25 MiB of local copy payload per guided step. The combined reduction in uploaded and downloaded host payload was 23.42 GiB per image. These savings include intervening projections and normalization intermediates.
+
+**Image time.** Each build ran in two fresh processes with a first and repeat generation per context. The second pair ran in reverse order. Wall times cover the generation call through RGB8, with profiling disabled and file writes and plugin initialization outside the timer.
+
+| Seconds | Previous | Retained |
+|---|---:|---:|
+| Mean first image | 50.60 | 35.76 |
+| Warm image, both observations | 42.280, 48.218 | 31.105, 32.583 |
+| Mean warm image | 45.25 | 31.84 |
+| Median warm guided UNet step, 40 steps | 1.954 | 1.214 |
+
+The mean warm call saved 13.41 s (29.6%).
+
+**Numerics and recovery.** All four saved RGB8 renders matched the previous build byte-for-byte. Against strict FP32 Diffusers the 512² astronaut retained correlation 0.999989491, mean absolute error 0.029627 and a maximum difference of two RGB levels. The four-step 256² astronaut and rectangular seed-73 tram kept their maxima of two and five levels. The 25-step historical 256² fixture kept its maximum of 35 levels and its final FP32 latent matched the previous sdzig build byte-for-byte. A separate unguided two-step image also matched. All 46 unit tests and the real-weight consumer passed, including cancellation, reuse and an odd-sized latent. An injected out-of-resources error after the first branch-local copy exercised the fallback read of the spatial skip. The retried image matched the ordinary path byte-for-byte.
+
+To reproduce the timing, use the benchmark command below with the production plugin for each revision. To reproduce the transfer totals, build the [profiling plugin](tests/profile_opencl.c) from the corresponding revision, substitute its absolute path, and use one generation. Sum the `[opencl-copy-in]`, `[opencl-read]`, and `[opencl-device-copy]` records separately. The preceding revision uses no branch-local device copies.
+
+```sh
+zig build -Dopencl=true
+SDZIG_THREADS=12 zig build benchmark -- "$MODEL" "$MODEL/tokenizer/tokenizer.json" "$NOISE512" \
+  "$PWD/zig-out/lib/libsdzig-opencl.so" 512 20 2
+```
+
 ### RTX 4070 transformer output projection, December 8
 
 The baseline was `d1cd17a`, including device-resident UNet residual blocks. Each spatial transformer now keeps the gated feed-forward activation and both output projections on the in-order queue. The feed-forward projection adds into a preloaded token residual. The spatial projection reads those rows, applies its bias and writes directly to channel-major positions, adding the spatial skip at the destination. This preserves the FP32 dot-product and addition order and removes the host transpose. Older plugins and resource-limited dispatches can use the previous path.

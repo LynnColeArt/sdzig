@@ -32,6 +32,44 @@ pub const TransformerOutputWeights = extern struct {
     proj_out_b: [*]const f32,
 };
 const TransformerOutput = *const fn (*anyopaque, [*]const f32, [*]const f32, [*]const f32, [*]f32, c_int, c_int, *const TransformerOutputWeights) callconv(.c) c_int;
+pub const PrefixWeights = extern struct {
+    norm_w: [*]const f32,
+    norm_b: [*]const f32,
+    proj_w: [*]const f32,
+    proj_b: [*]const f32,
+    ln1_w: [*]const f32,
+    ln1_b: [*]const f32,
+    q: [*]const f32,
+    k: [*]const f32,
+    v: [*]const f32,
+    out_w: [*]const f32,
+    out_b: [*]const f32,
+    ln2_w: [*]const f32,
+    ln2_b: [*]const f32,
+    cross_q: [*]const f32,
+};
+pub const BranchWeights = extern struct {
+    cross_w: [*]const f32,
+    cross_b: [*]const f32,
+    ln3_w: [*]const f32,
+    ln3_b: [*]const f32,
+    ff: TransformerOutputWeights,
+};
+pub const ResidentTransformer = struct {
+    prepare: *const fn (*anyopaque, [*]const f32, c_int, c_int, c_int, c_int, [*]const f32, *const ResidualWeights, *const PrefixWeights, f32, *?*anyopaque) callconv(.c) c_int,
+    branch: *const fn (*anyopaque, *anyopaque, [*]const f32, [*]const f32, c_int, f32, *const BranchWeights, [*]f32) callconv(.c) c_int,
+    read: *const fn (*anyopaque, *anyopaque, [*]f32) callconv(.c) c_int,
+    release: *const fn (*anyopaque) callconv(.c) void,
+
+    fn load(lib: *std.DynLib) ?ResidentTransformer {
+        return .{
+            .prepare = lib.lookup(@FieldType(ResidentTransformer, "prepare"), "sdzig_gpu_transformer_prefix") orelse return null,
+            .branch = lib.lookup(@FieldType(ResidentTransformer, "branch"), "sdzig_gpu_transformer_branch") orelse return null,
+            .read = lib.lookup(@FieldType(ResidentTransformer, "read"), "sdzig_gpu_prefix_read") orelse return null,
+            .release = lib.lookup(@FieldType(ResidentTransformer, "release"), "sdzig_gpu_prefix_release") orelse return null,
+        };
+    }
+};
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
 
 pub const Backend = struct {
@@ -44,6 +82,7 @@ pub const Backend = struct {
     feed_forward: ?FeedForward = null,
     transformer_output: ?TransformerOutput = null,
     decoder_last: ?DecoderLast = null,
+    resident_transformer: ?ResidentTransformer = null,
     unet_residual: ?UnetResidual = null,
     failed: bool = false,
     dispatches: usize = 0,
@@ -68,6 +107,7 @@ pub const Backend = struct {
             .self_attention = lib.lookup(SelfAttention, "sdzig_gpu_self_attention"),
             .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),
             .transformer_output = lib.lookup(TransformerOutput, "sdzig_gpu_transformer_output"),
+            .resident_transformer = ResidentTransformer.load(&lib),
             .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
             .attention = lib.lookup(Attention, "sdzig_gpu_attention"),

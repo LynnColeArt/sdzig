@@ -32,12 +32,12 @@ inline float zig_expf(float x) {
 
 // One workgroup per normalization group. Lanes load a contiguous tile and
 // square its deviations in parallel. Lane zero sums in channel-major order.
-__kernel void unet_norm_silu(__global const float *x, __global float *out,
-                             __global const float *weight, __global const float *bias,
-                             int spatial, int per_group) {
+inline void ordered_norm(__global const float *x, __global float *out,
+                         __global const float *weight, __global const float *bias,
+                         int spatial, int per_group, int token_rows, int silu,
+                         __local float *tile, __local float *value) {
     int lane = get_local_id(0);
     size_t start = get_group_id(0) * per_group;
-    __local float tile[256], value;
     float mean = 0.f, inv_std = 0.f;
     for (int pass = 0; pass < 2; ++pass) {
         float sum = 0.f;
@@ -54,15 +54,41 @@ __kernel void unet_norm_silu(__global const float *x, __global float *out,
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
-        if (lane == 0) value = sum / (float)per_group;
+        if (lane == 0) *value = sum / (float)per_group;
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (pass == 0) mean = value;
-        else inv_std = 1.f / sqrt(value + 1e-6f);
+        if (pass == 0) mean = *value;
+        else inv_std = 1.f / sqrt(*value + (silu ? 1e-6f : 1e-5f));
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int i = lane; i < per_group; i += 256) {
-        size_t index = start + i, channel = index / spatial;
+        size_t index = start + i, channel = token_rows ? (size_t)i : index / spatial;
         float a = (x[index] - mean) * inv_std * weight[channel] + bias[channel];
-        out[index] = a / (1.f + zig_expf(-a));
+        if (silu) out[index] = a / (1.f + zig_expf(-a));
+        else if (token_rows) out[index] = a;
+        else {
+            size_t channels = 32 * (per_group / spatial);
+            out[(index % spatial) * channels + channel] = a;
+        }
     }
+}
+
+__kernel void unet_norm_silu(__global const float *x, __global float *out,
+                             __global const float *weight, __global const float *bias,
+                             int spatial, int per_group) {
+    __local float tile[256], value;
+    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 1, tile, &value);
+}
+
+__kernel void spatial_norm_rows(__global const float *x, __global float *out,
+                             __global const float *weight, __global const float *bias,
+                             int spatial, int per_group) {
+    __local float tile[256], value;
+    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 0, tile, &value);
+}
+
+__kernel void token_layer_norm(__global const float *x, __global float *out,
+                             __global const float *weight, __global const float *bias,
+                             int spatial, int per_group) {
+    __local float tile[256], value;
+    ordered_norm(x, out, weight, bias, spatial, per_group, 1, 0, tile, &value);
 }

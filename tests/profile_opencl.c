@@ -41,6 +41,14 @@ static cl_mem profile_buffer(cl_context context, cl_mem_flags flags, size_t size
     return buffer;
 }
 
+static cl_int profile_copy(cl_command_queue queue, cl_mem src, cl_mem dst,
+                           size_t src_offset, size_t dst_offset, size_t size, cl_uint num_wait,
+                           const cl_event *wait, cl_event *event) {
+    cl_int status = clEnqueueCopyBuffer(queue, src, dst, src_offset, dst_offset, size, num_wait, wait, event);
+    if (status == CL_SUCCESS) fprintf(stderr, "[opencl-device-copy] %zu bytes\n", size);
+    return status;
+}
+
 static cl_int profile_read(cl_command_queue queue, cl_mem buffer, cl_bool blocking,
                            size_t offset, size_t size, void *dst, cl_uint num_wait,
                            const cl_event *wait, cl_event *event) {
@@ -50,6 +58,7 @@ static cl_int profile_read(cl_command_queue queue, cl_mem buffer, cl_bool blocki
     return status;
 }
 
+#define clEnqueueCopyBuffer profile_copy
 #define clCreateBuffer profile_buffer
 #define clEnqueueReadBuffer profile_read
 #define clCreateCommandQueue profile_queue

@@ -392,10 +392,83 @@ fn spatialPrefix(scratch: *Scratch, x: []const f32, c: usize, seq: usize, aw: *A
     return tok_out;
 }
 
+fn outputWeights(aw: *const AttnW) @import("gpu.zig").TransformerOutputWeights {
+    return .{
+        .gate_w = aw.ff_proj_w.ptr,
+        .gate_b = aw.ff_proj_b.ptr,
+        .ff_out_w = aw.ff_out_w.ptr,
+        .ff_out_b = aw.ff_out_b.ptr,
+        .proj_out_w = aw.proj_out_w.ptr,
+        .proj_out_b = aw.proj_out_b.ptr,
+    };
+}
+
+fn residualWeights(rw: *const ResnetW) @import("gpu.zig").ResidualWeights {
+    return .{
+        .norm1_w = rw.gn1_w.ptr,
+        .norm1_b = rw.gn1_b.ptr,
+        .conv1_w = rw.conv1_w.ptr,
+        .conv1_b = rw.conv1_b.ptr,
+        .norm2_w = rw.gn2_w.ptr,
+        .norm2_b = rw.gn2_b.ptr,
+        .conv2_w = rw.conv2_w.ptr,
+        .conv2_b = rw.conv2_b.ptr,
+        .shortcut_w = if (rw.shortcut_w) |v| v.ptr else null,
+        .shortcut_b = if (rw.shortcut_b) |v| v.ptr else null,
+    };
+}
+
+// Owned by one block, or by the shared prefix spanning both CFG branches.
+const DevicePrefix = struct {
+    gpu: *@import("gpu.zig").Backend,
+    ops: @import("gpu.zig").ResidentTransformer,
+    handle: *anyopaque,
+
+    fn release(p: DevicePrefix) void {
+        p.ops.release(p.handle);
+    }
+};
+
+// A successful device prefix leaves the host spatial output unmaterialized.
+fn prepareResnet(scratch: *Scratch, x: []const f32, in_c: usize, c: usize, h: usize, w: usize, time: []const f32, rw: *const ResnetW, aw: ?*const AttnW, out: []f32) !?DevicePrefix {
+    resident: {
+        const attn = aw orelse break :resident;
+        const gpu = @import("gpu.zig").active orelse break :resident;
+        const ops = gpu.resident_transformer orelse break :resident;
+        if (gpu.failed or h * w > 4096) break :resident;
+        const weights = @import("gpu.zig").PrefixWeights{
+            .norm_w = attn.norm_w.ptr,
+            .norm_b = attn.norm_b.ptr,
+            .proj_w = attn.proj_in_w.ptr,
+            .proj_b = attn.proj_in_b.ptr,
+            .ln1_w = attn.ln1_w.ptr,
+            .ln1_b = attn.ln1_b.ptr,
+            .q = attn.a1_q.ptr,
+            .k = attn.a1_k.ptr,
+            .v = attn.a1_v.ptr,
+            .out_w = attn.a1_out_w.ptr,
+            .out_b = attn.a1_out_b.ptr,
+            .ln2_w = attn.ln2_w.ptr,
+            .ln2_b = attn.ln2_b.ptr,
+            .cross_q = attn.a2_q.ptr,
+        };
+        var handle: ?*anyopaque = null;
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c / num_heads)));
+        const rc = ops.prepare(gpu.handle, x.ptr, @intCast(h), @intCast(w), @intCast(in_c), @intCast(c), time.ptr, &residualWeights(rw), &weights, scale, &handle);
+        if (rc == 0) {
+            gpu.dispatches += if (rw.shortcut_w != null) @as(usize, 17) else 16;
+            return .{ .gpu = gpu, .ops = ops, .handle = handle.? };
+        }
+        if (rc != 1) return error.GpuDispatchFailed;
+    }
+    try resnetForward(scratch, x, in_c, c, h, w, time, rw, out);
+    return null;
+}
+
 fn spatialTransformer(
     scratch: *Scratch,
     alloc: std.mem.Allocator,
-    x: []const f32, // [c, h, w] NCHW
+    x: []f32, // [c, h, w] NCHW
     c: usize,
     h: usize,
     w: usize,
@@ -403,11 +476,30 @@ fn spatialTransformer(
     text_seq: usize,
     aw: *AttnW,
     shared: ?*const Prefix,
+    device: ?DevicePrefix,
     out: []f32, // [c, h, w]
 ) !void {
     const seq = h * w;
-    const tok_out = if (shared) |prefix| try scratch.allocator().dupe(f32, prefix.tokens) else try spatialPrefix(scratch, x, c, seq, aw);
-    const query = if (shared) |prefix| prefix.query else try crossQuery(scratch, tok_out, seq, c, aw);
+    if (device) |p| {
+        const kv = try getCrossKV(aw, alloc, ctx, text_seq, c);
+        const weights = @import("gpu.zig").BranchWeights{
+            .cross_w = aw.a2_out_w.ptr,
+            .cross_b = aw.a2_out_b.ptr,
+            .ln3_w = aw.ln3_w.ptr,
+            .ln3_b = aw.ln3_b.ptr,
+            .ff = outputWeights(aw),
+        };
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c / num_heads)));
+        const rc = p.ops.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, out.ptr);
+        if (rc == 0) {
+            p.gpu.dispatches += 6;
+            return;
+        }
+        if (rc != 1 or p.ops.read(p.gpu.handle, p.handle, x.ptr) != 0) return error.GpuDispatchFailed;
+    }
+    const host_prefix = if (device == null) shared else null;
+    const tok_out = if (host_prefix) |prefix| try scratch.allocator().dupe(f32, prefix.tokens) else try spatialPrefix(scratch, x, c, seq, aw);
+    const query = if (host_prefix) |prefix| prefix.query else try crossQuery(scratch, tok_out, seq, c, aw);
     try addCrossAttention(scratch, alloc, tok_out, seq, c, ctx, text_seq, aw, query);
     const ln3 = try tokenLayerNorm(scratch, tok_out, seq, c, aw.ln3_w, aw.ln3_b);
 
@@ -416,14 +508,7 @@ fn spatialTransformer(
         const gpu = backend.active orelse break :resident;
         const dispatch = gpu.transformer_output orelse break :resident;
         if (gpu.failed) break :resident;
-        const weights = backend.TransformerOutputWeights{
-            .gate_w = aw.ff_proj_w.ptr,
-            .gate_b = aw.ff_proj_b.ptr,
-            .ff_out_w = aw.ff_out_w.ptr,
-            .ff_out_b = aw.ff_out_b.ptr,
-            .proj_out_w = aw.proj_out_w.ptr,
-            .proj_out_b = aw.proj_out_b.ptr,
-        };
+        const weights = outputWeights(aw);
         const rc = dispatch(gpu.handle, ln3.ptr, tok_out.ptr, x.ptr, out.ptr, @intCast(seq), @intCast(c), &weights);
         if (rc == 0) {
             gpu.dispatches += 3;
@@ -471,18 +556,7 @@ fn resnetForward(
     const backend = @import("gpu.zig");
     if (backend.active) |gpu| if (!gpu.failed) {
         if (gpu.unet_residual) |dispatch| {
-            const weights = backend.ResidualWeights{
-                .norm1_w = rw.gn1_w.ptr,
-                .norm1_b = rw.gn1_b.ptr,
-                .conv1_w = rw.conv1_w.ptr,
-                .conv1_b = rw.conv1_b.ptr,
-                .norm2_w = rw.gn2_w.ptr,
-                .norm2_b = rw.gn2_b.ptr,
-                .conv2_w = rw.conv2_w.ptr,
-                .conv2_b = rw.conv2_b.ptr,
-                .shortcut_w = if (rw.shortcut_w) |v| v.ptr else null,
-                .shortcut_b = if (rw.shortcut_b) |v| v.ptr else null,
-            };
+            const weights = residualWeights(rw);
             const rc = dispatch(gpu.handle, x.ptr, out.ptr, @intCast(h), @intCast(w), @intCast(in_c), @intCast(out_c), temb_proj.ptr, &weights);
             if (rc == 0) {
                 gpu.dispatches += if (rw.shortcut_w != null) @as(usize, 7) else 6;
@@ -644,6 +718,7 @@ const Prefix = struct {
     width: usize,
     conv_in: []f32,
     first_resnet: []f32,
+    device: ?DevicePrefix,
     tokens: []f32,
     query: []f32,
     down_time: [4][2][]f32,
@@ -686,7 +761,12 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
     prefix.first_resnet = try scratch.allocator().alloc(f32, cur.len);
     var temporary = Scratch.init(scratch.arena.child_allocator);
     defer temporary.deinit();
-    try resnetForward(&temporary, cur, 320, 320, h0, w0, prefix.down_time[0][0], &weights.down_resnets[0][0], prefix.first_resnet);
+    prefix.device = try prepareResnet(&temporary, cur, 320, 320, h0, w0, prefix.down_time[0][0], &weights.down_resnets[0][0], if (cap == null) &weights.down_attn[0][0] else null, prefix.first_resnet);
+    if (prefix.device != null) {
+        prefix.tokens = &.{};
+        prefix.query = &.{};
+        return prefix;
+    }
     prefix.tokens = try scratch.allocator().dupe(f32, try spatialPrefix(&temporary, prefix.first_resnet, 320, h0 * w0, &weights.down_attn[0][0]));
     prefix.query = try scratch.allocator().dupe(f32, try crossQuery(&temporary, prefix.tokens, h0 * w0, 320, &weights.down_attn[0][0]));
     return prefix;
@@ -694,6 +774,7 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
 
 fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture) !void {
     const prefix = try preparePrefix(scratch, weights, input, out, cap);
+    defer if (prefix.device) |p| p.release();
     try forwardConditioned(scratch, weights, alloc, input, out, cap, &prefix);
 }
 
@@ -704,6 +785,7 @@ pub fn forwardGuided(allocator: std.mem.Allocator, weights: *Weights, weight_all
     var shared = Scratch.init(allocator);
     defer shared.deinit();
     const prefix = try preparePrefix(&shared, weights, input, positive_out, null);
+    defer if (prefix.device) |p| p.release();
     for ([_][]const f32{ input.text_emb, negative }, [_][]f32{ positive_out, negative_out }) |text, dst| {
         var branch = Scratch.init(allocator);
         defer branch.deinit();
@@ -763,13 +845,16 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                 .shortcut_w = if (has_sc) weights.down_resnets[block][rn].shortcut_w else null,
                 .shortcut_b = if (has_sc) weights.down_resnets[block][rn].shortcut_b else null,
             };
-            if (!first) try resnetForward(&work, cur, in_c, c, cur_h, cur_w, prefix.down_time[block][rn], &rw, r_out);
+            const device = if (first) prefix.device else try prepareResnet(&work, cur, in_c, c, cur_h, cur_w, prefix.down_time[block][rn], &rw, if (has_attn and cap == null) &weights.down_attn[block][rn] else null, r_out);
+            defer if (!first) {
+                if (device) |p| p.release();
+            };
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.resnet.{d}", .{ block, rn }), r_out);
             cur = r_out;
             cur_c = c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, c * cur_h * cur_w);
-                try spatialTransformer(&work, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], if (first) prefix else null, a_out);
+                try spatialTransformer(&work, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], if (first) prefix else null, device, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.attn.{d}", .{ block, rn }), a_out);
                 cur = a_out;
                 // v0.6.0 stores hidden_states AFTER resnet+attention as the skip.
@@ -800,11 +885,13 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
     _ = work.arena.reset(.retain_capacity);
     const mid_c: usize = 1280;
     const m0 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try resnetForward(&work, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[0], &weights.mid_resnets[0], m0);
-    if (cap) |cp| try cp.record("mid.resnet.0", m0);
-    cur = m0;
     const ma = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try spatialTransformer(&work, alloc, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, null, ma);
+    {
+        const device = try prepareResnet(&work, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[0], &weights.mid_resnets[0], if (cap == null) &weights.mid_attn else null, m0);
+        defer if (device) |p| p.release();
+        if (cap) |cp| try cp.record("mid.resnet.0", m0);
+        try spatialTransformer(&work, alloc, m0, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, null, device, ma);
+    }
     if (cap) |cp| try cp.record("mid.attn", ma);
     cur = ma;
     const m1 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
@@ -861,13 +948,14 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                 .shortcut_w = weights.up_resnets[ub][rn].shortcut_w,
                 .shortcut_b = weights.up_resnets[ub][rn].shortcut_b,
             };
-            try resnetForward(&work, cur, concat_c, out_c, up_h, up_w, prefix.up_time[ub][rn], &rw, r_out);
+            const device = try prepareResnet(&work, cur, concat_c, out_c, up_h, up_w, prefix.up_time[ub][rn], &rw, if (has_attn and cap == null) &weights.up_attn[ub - 1][rn] else null, r_out);
+            defer if (device) |p| p.release();
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.resnet.{d}", .{ ub, rn }), r_out);
             cur = r_out;
             up_c = out_c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, out_c * up_h * up_w);
-                try spatialTransformer(&work, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], null, a_out);
+                try spatialTransformer(&work, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], null, device, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.attn.{d}", .{ ub, rn }), a_out);
                 cur = a_out;
             }
