@@ -184,6 +184,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (ctx.gpu) |*backend| {
             try std.testing.expect(backend.dispatches > 0);
+            if (backend.prompt_branch) |dispatch| {
+                // Exercise recycled host slots, switched guidance roles and a
+                // shared positive/negative embedding against fresh uploads.
+                var comparison = options;
+                comparison.progress_callback = null;
+                for ([_][2][]const u8{
+                    .{ "a blue boat", "blurry" },
+                    .{ "blurry", "a blue boat" },
+                    .{ "a blue boat", "a blue boat" },
+                    .{ "a red car", "cloudy" },
+                }) |prompts| {
+                    comparison.negative_prompt = prompts[1];
+                    const cached = try ctx.text2img(prompts[0], comparison);
+                    defer allocator.free(cached);
+                    backend.prompt_branch = null;
+                    defer backend.prompt_branch = dispatch;
+                    const uploaded = try ctx.text2img(prompts[0], comparison);
+                    defer allocator.free(uploaded);
+                    try std.testing.expectEqualSlices(u8, uploaded, cached);
+                }
+            }
             if (backend.up) |ops| {
                 backend.up = null;
                 defer backend.up = ops;

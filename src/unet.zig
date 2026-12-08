@@ -137,8 +137,7 @@ pub const Weights = struct {
     upsample_b: [3][]const f32,
 };
 
-/// Cross-attention K/V cache, shared across all attention modules that use
-/// the same text embedding. Filled on first use; immutable afterwards.
+/// One attention module’s projected keys and values for one embedding.
 pub const CrossKVCache = struct {
     dim: usize,
     text_seq: usize,
@@ -146,6 +145,9 @@ pub const CrossKVCache = struct {
     /// the embedding content matches, so two different prompts in one process
     /// (e.g. an Acamorph Context reused across generations) never share K/V.
     content_hash: u64,
+    /// Changes every time this module projects a host pair, including when
+    /// it recomputes the same embedding after eviction or a backend change.
+    revision: u64 = 0,
     k: []f32,
     v: []f32,
 };
@@ -275,10 +277,11 @@ fn getCrossKV(
         alloc.free(old.k);
         alloc.free(old.v);
     };
+    const revision = if (aw.cross_kv) |last| last.revision + 1 else 1;
     aw.previous_kv = aw.cross_kv;
     linearRows(k, ctx, text_seq, cross_dim, dim, aw.a2_k, null);
     linearRows(v, ctx, text_seq, cross_dim, dim, aw.a2_v, null);
-    aw.cross_kv = .{ .dim = dim, .text_seq = text_seq, .content_hash = hash, .k = k, .v = v };
+    aw.cross_kv = .{ .dim = dim, .text_seq = text_seq, .content_hash = hash, .revision = revision, .k = k, .v = v };
     return &aw.cross_kv.?;
 }
 
@@ -533,12 +536,14 @@ fn spatialTransformer(
             .ff = outputWeights(aw),
         };
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c / num_heads)));
-        if (retained) |slot| {
-            try SkipGraph.check(p.gpu.skips.?.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, slot));
-            p.gpu.dispatches += 6;
-            return;
-        }
-        const rc = p.ops.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, out.ptr);
+        const cached_branch = if (kv.revision != 0) p.gpu.prompt_branch else null;
+        const rc = if (cached_branch) |branch|
+            branch(p.gpu.handle, p.handle, aw, kv.revision, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, if (retained == null) out.ptr else null, retained)
+        else if (retained) |slot|
+            p.gpu.skips.?.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, slot)
+        else
+            p.ops.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, out.ptr);
+        if (retained != null) try SkipGraph.check(rc);
         if (rc == 0) {
             p.gpu.dispatches += 6;
             return;

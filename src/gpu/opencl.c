@@ -1,6 +1,7 @@
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
 #include <stdlib.h>
+#include <stdint.h>
 // Host weight slices belong to a single sdzig Context and stay immutable.
 typedef struct Weight {
     const float *host;
@@ -8,6 +9,15 @@ typedef struct Weight {
     cl_mem device;
     struct Weight *next;
 } Weight;
+
+// SD 1.5 has sixteen cross-attention modules and up to two guidance branches.
+enum { PROMPT_KV_CAPACITY = 16 * 2 };
+typedef struct {
+    const void *module;
+    uint64_t revision, last_use;
+    int keys, dim;
+    cl_mem key, value;
+} PromptKV;
 
 typedef struct {
     cl_context context;
@@ -18,10 +28,24 @@ typedef struct {
     cl_kernel norm, add, geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
     Weight *weights;
+    PromptKV prompt_kv[PROMPT_KV_CAPACITY];
+    uint64_t prompt_clock;
 } Backend;
+
+static void release_prompt(PromptKV *pair) {
+    if (pair->key) clReleaseMemObject(pair->key);
+    if (pair->value) clReleaseMemObject(pair->value);
+    *pair = (PromptKV){0};
+}
+
+static void clear_prompts(Backend *g) {
+    for (int i = 0; i < PROMPT_KV_CAPACITY; ++i) release_prompt(&g->prompt_kv[i]);
+    g->prompt_clock = 0;
+}
 
 void sdzig_gpu_close(Backend *g) {
     if (!g) return;
+    clear_prompts(g);
     while (g->weights) {
         Weight *entry = g->weights;
         g->weights = entry->next;
@@ -238,6 +262,7 @@ static cl_int resident_status(Backend *g, cl_int status) {
     if (status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
         status == CL_OUT_OF_HOST_MEMORY || status == CL_INVALID_WORK_GROUP_SIZE ||
         status == CL_INVALID_WORK_ITEM_SIZE) {
+        clear_prompts(g);
         if (clFinish(g->queue) == CL_SUCCESS) return 1;
     }
     return status;
@@ -573,20 +598,45 @@ int sdzig_gpu_transformer_prefix(Backend *g, const float *input, int h, int w, i
     return transformer_prefix(g, input, NULL, h, w, in_c, dim, time, r, aw, scale, out);
 }
 
+// A recycled host projection address can contain a different prompt. Use the
+// module and its host projection revision so a recomputation replaces stale values.
+static PromptKV *prompt_slot(Backend *g, const void *module, uint64_t revision, int keys, int dim) {
+    PromptKV *oldest = &g->prompt_kv[0];
+    for (int i = 0; i < PROMPT_KV_CAPACITY; ++i) {
+        PromptKV *pair = &g->prompt_kv[i];
+        if (pair->module == module && pair->revision == revision && pair->keys == keys && pair->dim == dim)
+            return pair;
+        if (pair->last_use < oldest->last_use) oldest = pair;
+    }
+    release_prompt(oldest);
+    return oldest;
+}
+
 static int transformer_branch(Backend *g, const TransformerPrefix *p, const float *key,
                                  const float *value, int keys, float scale, const BranchWeights *w,
-                                 float *output, cl_mem *retained) {
+                                 float *output, cl_mem *retained, const void *module, uint64_t revision) {
     if (keys > 4096) return 1;
     int tokens = p->tokens, dim = p->dim;
     size_t bytes = (size_t)tokens*dim*sizeof(float);
-    cl_mem k = NULL, v = NULL, rows = NULL, token = NULL, spatial = NULL, gated = NULL;
+    cl_mem rows = NULL, token = NULL, spatial = NULL, gated = NULL;
     cl_int status;
-    // Prompt K/V storage is recycled by the Zig cache. Its address is not an identity.
-    size_t kv_bytes = (size_t)keys*dim*sizeof(float);
-    k = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, kv_bytes, (void *)key, &status);
-    if (status != CL_SUCCESS) goto done;
-    v = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, kv_bytes, (void *)value, &status);
-    if (status != CL_SUCCESS) goto done;
+    PromptKV transient = {0};
+    PromptKV *pair = module ? prompt_slot(g, module, revision, keys, dim) : &transient;
+    if (!pair->key) {
+        size_t kv_bytes = (size_t)keys*dim*sizeof(float);
+        pair->key = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, kv_bytes, (void *)key, &status);
+        if (status != CL_SUCCESS) goto done;
+        pair->value = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, kv_bytes, (void *)value, &status);
+        if (status != CL_SUCCESS) {
+            release_prompt(pair);
+            goto done;
+        }
+        pair->module = module;
+        pair->revision = revision;
+        pair->keys = keys;
+        pair->dim = dim;
+    }
+    if (module) pair->last_use = ++g->prompt_clock;
     cl_mem *buffers[] = {&rows, &token, &spatial, &gated};
     for (size_t i = 0; i < 4; ++i) {
         *buffers[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE, i == 3 ? 4*bytes : bytes, NULL, &status);
@@ -596,7 +646,7 @@ static int transformer_branch(Backend *g, const TransformerPrefix *p, const floa
     if (status != CL_SUCCESS) goto done;
     status = clEnqueueCopyBuffer(g->queue, p->spatial, spatial, 0, 0, bytes, 0, NULL, NULL);
     if (status != CL_SUCCESS) goto done;
-    cl_mem attention[] = {p->query, k, v, rows};
+    cl_mem attention[] = {p->query, pair->key, pair->value, rows};
     status = enqueue_attention(g, attention, tokens, keys, 8, dim/8, scale);
     if (status != CL_SUCCESS) goto done;
     status = resident_conv(g, rows, token, w->cross_w, w->cross_b, dim, dim, 1, 1, tokens, ADD_TOKEN_RESIDUAL);
@@ -614,8 +664,7 @@ static int transformer_branch(Backend *g, const TransformerPrefix *p, const floa
     } else if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, spatial, CL_TRUE, 0, bytes, output, 0, NULL, NULL);
 done:
-    if (k) clReleaseMemObject(k);
-    if (v) clReleaseMemObject(v);
+    release_prompt(&transient);
     if (rows) clReleaseMemObject(rows);
     if (token) clReleaseMemObject(token);
     if (spatial) clReleaseMemObject(spatial);
@@ -626,13 +675,19 @@ done:
 int sdzig_gpu_transformer_branch(Backend *g, const TransformerPrefix *p, const float *key,
                                  const float *value, int keys, float scale, const BranchWeights *w,
                                  float *output) {
-    return transformer_branch(g, p, key, value, keys, scale, w, output, NULL);
+    return transformer_branch(g, p, key, value, keys, scale, w, output, NULL, NULL, 0);
 }
 
 int sdzig_gpu_skip_branch(Backend *g, const TransformerPrefix *p, const float *key,
                           const float *value, int keys, float scale, const BranchWeights *w,
                           cl_mem *out) {
-    return transformer_branch(g, p, key, value, keys, scale, w, NULL, out);
+    return transformer_branch(g, p, key, value, keys, scale, w, NULL, out, NULL, 0);
+}
+
+int sdzig_gpu_prompt_branch(Backend *g, const TransformerPrefix *p, const void *module, uint64_t revision,
+                            const float *key, const float *value, int keys, float scale,
+                            const BranchWeights *w, float *output, cl_mem *retained) {
+    return transformer_branch(g, p, key, value, keys, scale, w, output, retained, module, revision);
 }
 
 void sdzig_gpu_skip_release(cl_mem skip) {

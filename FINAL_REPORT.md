@@ -22,6 +22,56 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 prompt key/value reuse, December 8
+
+The baseline is `8d9fbab`. The OpenCL plugin keeps the positive and negative prompts’ projected cross-attention keys and values in device memory across denoising steps and repeated generation calls. The cache holds 32 key/value pairs, one per module and conditioning embedding for this SD 1.5 fixture. Each new host projection gets a module-local revision. A recycled host allocation or a recomputed embedding therefore triggers a fresh device upload when needed. A full cache evicts the least recently used pair. The cache releases its buffers on backend teardown and recoverable resource failure. Older plugins still accept the host projections through their existing entry points.
+
+**Uploads at 512×512.** Separate instrumented runs used FP32 SD 1.5, the seed-42 astronaut fixture, CFG 7.5, and 20 DDIM steps. The bytes measure successful OpenCL copy requests. The first-image total includes cold weights, text projections and VAE decode.
+
+| Measurement | Upload K/V on use | Reuse device K/V |
+|---|---:|---:|
+| Steady guided step, K/V uploads | 64 | 0 |
+| Steady guided step, total upload calls | 108 | 44 |
+| Steady guided step, upload payload (MiB) | 14.878 | 0.215 |
+| Steady guided step, blocking reads | 2 | 2 |
+| First image, total upload calls | 3,055 | 1,839 |
+| First image, upload payload (GiB) | 5.251 | 4.979 |
+| First image, blocking reads | 139 | 139 |
+
+The first step still fills the host projection cache and uploads 64 buffers (14.663 MiB of resident K/V). Each of the next 19 steps saves those 64 uploads, for 1,216 fewer calls and 278.599 MiB saved on the first image. The remaining 220.25 KiB per steady step comprises one latent and 43 timestep projections. A separate repeated-prompt, two-step 256² profile saw zero K/V uploads on either step of its second image.
+
+**512×512 image time.** With profiling disabled, one context and queue generated one warm-up image followed by two cycles of upload/reuse/reuse/upload. This toggles only the prompt cache. Timing covers the public generation call through host RGB8 with 12 host threads. All nine RGB8 hashes matched.
+
+| Same-context warm time (seconds) | Upload K/V on use | Reuse device K/V |
+|---|---:|---:|
+| Image observations in order within each mode | 26.404, 25.833, 25.792, 26.124 | 26.256, 25.700, 26.000, 26.026 |
+| Image mean | 26.038 | 25.996 |
+| Denoising mean | 19.576 | 19.532 |
+| VAE decode mean | 6.059 | 6.053 |
+
+The mean warm latency was 0.043 s (0.16%) lower with reuse in this small workstation sample. Reuse was 0.141 s faster on average in the first cycle and 0.055 s slower in the second. The measurements do not establish a repeatable image-time improvement. Separate fresh processes measured 30.255 → 31.097 s on the first image and 25.791 → 26.461 s on the repeat.
+
+**Diffusers parity.** All four reference renders matched the previous sdzig build byte-for-byte. RGB errors are measured against the saved Diffusers outputs on the 0–255 scale.
+
+| Fixture | RGB correlation | Mean absolute error | Maximum channel error |
+|---|---:|---:|---:|
+| 512², 20 steps, astronaut / 42 | 0.999989491 | 0.029627 | 2 |
+| 256², 4 steps, astronaut / 42 | 0.999994668 | 0.097844 | 2 |
+| 512×256, 8 steps, tram / 73, negative “fog” | 0.999990951 | 0.079404 | 5 |
+| 256², 25 steps, historical astronaut / 42 | 0.999385097 | 1.014654 | 35 |
+
+The 25-step final FP32 latent and a separate unguided RGB8 render matched the previous build. All 46 unit tests and the real-weight OpenCL consumer passed. The consumer compared full images with caching enabled and disabled on the same context after changing prompts, swapping guidance roles, using the same prompt on both branches and restoring the original pair. A one-time failure allocating the value buffer after the key had uploaded in the negative branch recovered the reference image. The current executable also reproduced the four-step fixture with the previous plugin.
+
+Reproduce the paired timing from the repository root.
+
+```sh
+zig build -Dopencl=true
+SDZIG_THREADS=12 SDZIG_BENCH_KV_ABBA=1 zig build benchmark -- \
+  "$MODEL" "$MODEL/tokenizer/tokenizer.json" "$NOISE512" "$PWD/zig-out/lib/libsdzig-opencl.so" 512 20 9
+```
+
+For transfers, build `tests/profile_opencl.c` as a shared plugin at each revision and run the same fixture once with that revision’s executable. Sum `[opencl-copy-in]` payloads across the image and between consecutive UNet step timings.
+
 ### RTX 4070 up-block activations and upsampling, December 8
 
 Compared with `80e2ce4`, each branch now keeps its middle-block output, twelve up-block outputs, three nearest-neighbor resizes and their convolutions on the device. The output head uses the host normalization order, its 1e-5 epsilon and the same SiLU rounding. The sampler receives one four-channel noise prediction per branch.

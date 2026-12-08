@@ -55,6 +55,8 @@ pub const BranchWeights = extern struct {
     ln3_b: [*]const f32,
     ff: TransformerOutputWeights,
 };
+const PromptBranch = *const fn (*anyopaque, *anyopaque, *const anyopaque, u64, [*]const f32, [*]const f32, c_int, f32, *const BranchWeights, ?[*]f32, ?*?*anyopaque) callconv(.c) c_int;
+
 pub const ResidentTransformer = struct {
     prepare: *const fn (*anyopaque, [*]const f32, c_int, c_int, c_int, c_int, [*]const f32, *const ResidualWeights, *const PrefixWeights, f32, *?*anyopaque) callconv(.c) c_int,
     branch: *const fn (*anyopaque, *anyopaque, [*]const f32, [*]const f32, c_int, f32, *const BranchWeights, [*]f32) callconv(.c) c_int,
@@ -112,6 +114,7 @@ pub const Backend = struct {
     decoder_last: ?DecoderLast = null,
     up: ?UpOps = null,
     skips: ?SkipOps = null,
+    prompt_branch: ?PromptBranch = null,
     resident_transformer: ?ResidentTransformer = null,
     unet_residual: ?UnetResidual = null,
     failed: bool = false,
@@ -139,6 +142,7 @@ pub const Backend = struct {
             .transformer_output = lib.lookup(TransformerOutput, "sdzig_gpu_transformer_output"),
             .up = UpOps.load(&lib),
             .skips = SkipOps.load(&lib),
+            .prompt_branch = lib.lookup(PromptBranch, "sdzig_gpu_prompt_branch"),
             .resident_transformer = ResidentTransformer.load(&lib),
             .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
