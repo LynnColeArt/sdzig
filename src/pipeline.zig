@@ -653,6 +653,7 @@ pub const TeCapture = struct {
 };
 
 fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, token_ids: []const u32, cap: ?*TeCapture) ![]f32 {
+    const projection = @import("projection.zig");
     const alloc = scratch.allocator();
     const seq = token_ids.len;
     const dim = 768;
@@ -712,22 +713,9 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         const q_out = try scratch.allocator().alloc(f32, seq * dim);
         const k_out = try scratch.allocator().alloc(f32, seq * dim);
         const v_out = try scratch.allocator().alloc(f32, seq * dim);
-        for (0..seq) |s| {
-            for (0..dim) |o| {
-                var qa: f32 = q_b[o];
-                var ka: f32 = k_b[o];
-                var va: f32 = v_b[o];
-                for (0..dim) |i| {
-                    const xv = xn[s * dim + i];
-                    qa += xv * q_w[o * dim + i];
-                    ka += xv * k_w[o * dim + i];
-                    va += xv * v_w[o * dim + i];
-                }
-                q_out[s * dim + o] = qa;
-                k_out[s * dim + o] = ka;
-                v_out[s * dim + o] = va;
-            }
-        }
+        projection.rows(.scalar, q_out, xn, seq, dim, dim, q_w, q_b);
+        projection.rows(.scalar, k_out, xn, seq, dim, dim, k_w, k_b);
+        projection.rows(.scalar, v_out, xn, seq, dim, dim, v_w, v_b);
         if (cap) |c| {
             if (l == 0) {
                 try c.record("L0.q", q_out);
@@ -766,13 +754,8 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         if (cap) |c| if (l == 0) try c.record("L0.att", attn_out);
         // proj + residual
         const proj = try scratch.allocator().alloc(f32, seq * dim);
-        for (0..seq) |s| {
-            for (0..dim) |o| {
-                var acc: f32 = proj_b[o];
-                for (0..dim) |i| acc += attn_out[s * dim + i] * proj_w[o * dim + i];
-                proj[s * dim + o] = acc + x[s * dim + o];
-            }
-        }
+        projection.rows(.scalar, proj, attn_out, seq, dim, dim, proj_w, proj_b);
+        for (proj, x) |*value, residual| value.* += residual;
         if (cap) |c| {
             if (l == 0) try c.record("L0.proj_res", proj);
         }
@@ -781,22 +764,12 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         layerNorm(proj, xn2, seq, dim, ln2_w, ln2_b);
         if (cap) |c| if (l == 0) try c.record("L0.ln2", xn2);
         const hidden = try scratch.allocator().alloc(f32, seq * 4 * dim);
-        for (0..seq) |s| {
-            for (0..4 * dim) |o| {
-                var acc: f32 = fc1_b[o];
-                for (0..dim) |i| acc += xn2[s * dim + i] * fc1_w[o * dim + i];
-                hidden[s * 4 * dim + o] = acc / (1.0 + @exp(-1.702 * acc));
-            }
-        }
+        projection.rows(.scalar, hidden, xn2, seq, dim, 4 * dim, fc1_w, fc1_b);
+        for (hidden) |*value| value.* /= 1.0 + @exp(-1.702 * value.*);
         if (cap) |c| if (l == 0) try c.record("L0.mlp1", hidden);
         const out = try scratch.allocator().alloc(f32, seq * dim);
-        for (0..seq) |s| {
-            for (0..dim) |o| {
-                var acc: f32 = fc2_b[o];
-                for (0..4 * dim) |i| acc += hidden[s * 4 * dim + i] * fc2_w[o * 4 * dim + i];
-                out[s * dim + o] = acc + proj[s * dim + o];
-            }
-        }
+        projection.rows(.scalar, out, hidden, seq, 4 * dim, dim, fc2_w, fc2_b);
+        for (out, proj) |*value, residual| value.* += residual;
         if (cap) |c| if (l == 0) try c.record("L0.mlp2_res", out);
         x = out;
         if (cap) |c| try c.record(try std.fmt.allocPrint(alloc, "layer.{d}", .{l}), x);

@@ -204,33 +204,8 @@ fn linearRows(out: []f32, inp: []const f32, seq: usize, in_dim: usize, out_dim: 
             gpu.failed = true;
         }
     }
-    // SIMD GEMV: for each output row o, dot the contiguous input row against
-    // the contiguous weight row in 8-wide vector chunks. Both operands are
-    // contiguous over the reduction dim, so the inner loop vectorizes.
-    const V = @Vector(8, f32);
-    const vdim = in_dim / 8;
-    const tail = in_dim - vdim * 8;
-    for (0..seq) |s| {
-        const irow = inp[s * in_dim ..][0..in_dim];
-        for (0..out_dim) |o| {
-            const wrow = w[o * in_dim ..][0..in_dim];
-            var accv: V = @splat(0);
-            var d: usize = 0;
-            while (d < vdim) : (d += 1) {
-                const wv: V = @as(V, wrow[d * 8 ..][0..8].*);
-                const iv: V = @as(V, irow[d * 8 ..][0..8].*);
-                accv += wv * iv;
-            }
-            var acc: f32 = @reduce(.Add, accv);
-            if (tail != 0) {
-                var tacc: f32 = 0;
-                for (vdim * 8..in_dim) |td| tacc += wrow[td] * irow[td];
-                acc += tacc;
-            }
-            if (bias) |b| acc += b[o];
-            out[s * out_dim + o] = acc;
-        }
-    }
+
+    @import("projection.zig").rows(.vector, out, inp, seq, in_dim, out_dim, w, bias);
 }
 
 /// Multi-head attention wrapper. Q [seq_q, dim], K/V [seq_k, dim],
@@ -430,7 +405,7 @@ fn resnetForward(
     out_c: usize,
     h: usize,
     w: usize,
-    temb: []const f32, // [1280]
+    activated_time_emb: []const f32, // [1280]
     rw: *const ResnetW,
     out: []f32, // [out_c, h, w]
 ) !void {
@@ -448,7 +423,7 @@ fn resnetForward(
     const temb_proj = try scratch.allocator().alloc(f32, out_c);
     for (0..out_c) |o| {
         var acc: f32 = rw.temb_b[o];
-        for (0..1280) |i| acc += math.silu(temb[i]) * rw.temb_w[o * 1280 + i];
+        for (0..1280) |i| acc += activated_time_emb[i] * rw.temb_w[o * 1280 + i];
         temb_proj[o] = acc;
     }
     for (0..out_c) |o| {
@@ -527,8 +502,7 @@ fn concatChannels(a: []const f32, b: []const f32, ca: usize, cb: usize, h: usize
 
 /// Sinusoidal timestep embedding + 2-layer MLP (diffusers Timesteps +
 /// TimestepEmbedding). flip_sin_to_cos=true, freq_shift=0, max_period=10000.
-/// Output is the raw 1280-dim embedding `temb` (silu is applied inside each
-/// resnet's time_emb_proj, per diffusers v0.6.0).
+/// Output is the raw 1280-dimensional timestep embedding.
 fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []f32) !void {
     // Timesteps(num_channels=320, flip_sin_to_cos=true, freq_shift=0):
     //   half_dim = 160; freq_i = exp(-log(10000) * i / 160); emb = t * freq_i;
@@ -597,6 +571,8 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
     const time_emb = try scratch.allocator().alloc(f32, 1280);
     try timestepEmbedding(scratch, weights, input.timestep, time_emb);
     if (cap) |c| try c.record("time_emb", time_emb);
+    // Every residual block consumes the same activated embedding.
+    for (time_emb) |*value| value.* = math.silu(value.*);
 
     // --- conv_in: 4 -> 320 ---
     var cur = try scratch.allocator().alloc(f32, 320 * h0 * w0);

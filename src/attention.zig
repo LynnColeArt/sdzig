@@ -39,24 +39,29 @@ pub fn attention(
             scores[j] = dot * scale;
         }
         math.softmaxRow(scores[0..seq_k]);
-        // out[i] = sum_j scores[j] * v[j]
-        for (0..head_dim) |d| {
+        // Accumulate adjacent channels together while keeping the key
+        // reduction in the original order for each channel.
+        const output = out[i * head_dim ..][0..head_dim];
+        for (0..vdim) |block| {
+            const d = block * 8;
+            var acc: V = @splat(0);
+            for (scores[0..seq_k], 0..) |score, j| {
+                const values: V = v[j * head_dim + d ..][0..8].*;
+                acc += @as(V, @splat(score)) * values;
+            }
+            output[d..][0..8].* = acc;
+        }
+        for (vdim * 8..head_dim) |d| {
             var acc: f32 = 0;
             for (0..seq_k) |j| acc += scores[j] * v[j * head_dim + d];
-            out[i * head_dim + d] = acc;
+            output[d] = acc;
         }
     }
 }
 
 /// Batched attention over `n_batch` heads sharing one Q/K/V layout.
 /// Q/K/V are [n_batch, seq, head_dim] contiguous; out [n_batch, seq, head_dim].
-/// scores scratch must be >= n_batch * seq_k. Computing all heads in one pass
-/// keeps the score/softmax/output loops contiguous per head and avoids the
-/// per-head gather/scatter the single-head wrapper does.
-///
-/// Both GEMM-shaped loops run d-outer / j-inner so the innermost loop reads
-/// contiguous memory (K/V rows are head_dim apart; iterating j innermost with
-/// d fixed streams one column at a time, which vectorizes and stays in L1).
+/// Each head has its own row of scores scratch.
 pub fn attentionBatched(
     n_batch: usize,
     seq_q: usize,
@@ -68,42 +73,15 @@ pub fn attentionBatched(
     out: []f32,
     scores: []f32,
 ) void {
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-    const qk_stride = seq_q * head_dim;
+    const qo_stride = seq_q * head_dim;
     const kv_stride = seq_k * head_dim;
-    const V = @Vector(8, f32);
-    const vdim = head_dim / 8;
-    const tail = head_dim - vdim * 8;
     for (0..n_batch) |b| {
-        const qb = q[b * qk_stride ..][0..qk_stride];
+        const qb = q[b * qo_stride ..][0..qo_stride];
         const kb = k[b * kv_stride ..][0..kv_stride];
         const vb = v[b * kv_stride ..][0..kv_stride];
-        const ob = out[b * qk_stride ..][0..qk_stride];
+        const ob = out[b * qo_stride ..][0..qo_stride];
         const sb = scores[b * seq_k ..][0..seq_k];
-        for (0..seq_q) |i| {
-            const qi = qb[i * head_dim ..][0..head_dim];
-            // scores[j] = (q[i] . k[j]) * scale
-            for (0..seq_k) |j| {
-                const kj = kb[j * head_dim ..][0..head_dim];
-                var accv: V = @splat(0);
-                var d: usize = 0;
-                while (d < vdim) : (d += 1) {
-                    accv += @as(V, kj[d * 8 ..][0..8].*) * @as(V, qi[d * 8 ..][0..8].*);
-                }
-                var dot: f32 = @reduce(.Add, accv);
-                if (tail != 0) {
-                    for (vdim * 8..head_dim) |dd| dot += kj[dd] * qi[dd];
-                }
-                sb[j] = dot * scale;
-            }
-            math.softmaxRow(sb);
-            // out[i] = sum_j sb[j] * v[j]
-            for (0..head_dim) |d| {
-                var acc: f32 = 0;
-                for (0..seq_k) |j| acc += sb[j] * vb[j * head_dim + d];
-                ob[i * head_dim + d] = acc;
-            }
-        }
+        attention(seq_q, seq_k, head_dim, qb, kb, vb, ob, sb);
     }
 }
 
@@ -157,4 +135,22 @@ test "cross attention with different q/k lengths" {
     try std.testing.expectApproxEqAbs(@as(f32, 8.0), out[1], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), out[2], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 8.0), out[3], 1e-5);
+}
+
+test "batched attention mixes full vectors and trailing channels independently" {
+    const heads = 2;
+    const dim = 11;
+    const q = [_]f32{0} ** (heads * dim);
+    const k = [_]f32{0} ** (heads * 2 * dim);
+    var v: [heads * 2 * dim]f32 = undefined;
+    for (&v, 0..) |*value, i| value.* = @floatFromInt(i);
+    var out: [heads * dim]f32 = undefined;
+    var scratch: [heads * 2]f32 = undefined;
+    attentionBatched(heads, 1, 2, dim, &q, &k, &v, &out, &scratch);
+    for (0..heads) |head| {
+        for (0..dim) |channel| {
+            const first = head * 2 * dim + channel;
+            try std.testing.expectEqual((v[first] + v[first + dim]) * 0.5, out[head * dim + channel]);
+        }
+    }
 }
