@@ -22,6 +22,50 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 up-block activations and upsampling, December 8
+
+Compared with `80e2ce4`, each branch now keeps its middle-block output, twelve up-block outputs, three nearest-neighbor resizes and their convolutions on the device. The output head uses the host normalization order, its 1e-5 epsilon and the same SiLU rounding. The sampler receives one four-channel noise prediction per branch.
+
+**Transfers at 512×512.** Both builds generated the same SD 1.5 astronaut image using the seed-42 initial noise, CFG 7.5, FP32 and 20 DDIM steps. Separate event-profiled runs counted successful OpenCL buffer copy-ins and blocking reads. Bytes measure requested payload. Each of steps 2–20 had the same counts within its build.
+
+| Measurement | Previous up path | Resident up path | Saved |
+|---|---:|---:|---:|
+| Steady guided step, blocking reads | 36 | 2 | 34 |
+| Steady guided step, readback (MiB) | 88.250 | 0.125 | 88.125 |
+| Steady guided step, upload calls | 150 | 108 | 42 |
+| Steady guided step, uploads (MiB) | 127.403 | 14.878 | 112.524 |
+| First image, blocking reads | 819 | 139 | 680 |
+| First image, upload calls | 3,889 | 3,055 | 834 |
+| First image, uploads (GiB) | 7.449 | 5.251 | 2.198 |
+| First image, readback (GiB) | 3.022 | 1.301 | 1.721 |
+
+Each branch eliminates two middle-block reads, twelve up-block reads and three post-upsampling reads. The remaining two guided-step reads are 64 KiB each. The first image includes cold uploads, text projections and VAE decoding. Of the remaining 14.88 MiB of steady-step uploads, 64 prompt key/value copies account for 14.66 MiB. The other 44 copies carry the latent and timestep projections. On the second guided step the convolution kernel, which also handles linear projections, accumulated 542 ms on the device clock. The six nearest-neighbor resize launches together took 0.13 ms.
+
+**512×512 image time.** Each uninstrumented time includes generation through host RGB8 with 12 host threads. The same-context run warmed the model and queue once, then alternated previous/resident/resident/previous up paths while keeping the down-to-up skips resident throughout. All five RGB8 hashes matched.
+
+| Same-context warm timing (seconds) | Previous up path | Resident up path |
+|---|---:|---:|
+| Image observations | 28.285, 28.383 | 25.649, 26.239 |
+| Image mean | 28.334 | 25.944 |
+| Denoising mean | 21.940 | 19.459 |
+| VAE decode mean | 5.986 | 6.088 |
+
+The observed saving was 2.390 s per warm image (8.44% lower latency). A separate fresh process for each build measured 33.301 → 30.606 s for its first image and 29.010 → 26.560 s for its repeat. These are small workstation samples. The earlier strict-FP32 Diffusers run on this fixture measured 3.575 s warm.
+
+**Diffusers parity.** The 512² 20-step render matched the previous sdzig output byte-for-byte. Against the archived strict-FP32 Diffusers render, RGB correlation was 0.999989491, mean absolute error 0.029627 and maximum channel error 2 on the 0–255 scale. The 256² four-step astronaut, 512×256 eight-step tram and 256² 25-step astronaut also matched the previous build byte-for-byte. Their maximum differences from their Diffusers references were 2, 5 and 35 respectively. The 25-step final FP32 latent and the unguided two-step render matched the previous build. All 46 unit tests and the real-weight OpenCL consumer passed, including an explicit up-path comparison on a 9×11 latent. A one-time injected resource failure during the negative branch's second resize forced a retry. Its final four-step image matched the ordinary output byte-for-byte. The current executable also reproduced that image with the previous revision’s plugin.
+
+**Relevance of StudentProbe.** In the paper's distilled video models, selecting spatial attention blocks produced more drift than omitting a denoiser call at equal latency. For a future SD 1.5 sparsity or reuse experiment, compare the approximation with one fewer DDIM step on the 4070, using the same initial noise across held-out prompts and seeds. Record final RGB drift and full image time including the VAE. The present change keeps all denoiser calls and uses the original weights. [StudentProbe, sections 3 and 5](https://arxiv.org/html/2612.10628v1)
+
+Run the same-context benchmark from the repository root.
+
+```sh
+zig build -Dopencl=true
+SDZIG_THREADS=12 SDZIG_BENCH_UP_ABBA=1 zig build benchmark -- \
+  "$MODEL" "$MODEL/tokenizer/tokenizer.json" "$NOISE512" "$PWD/zig-out/lib/libsdzig-opencl.so" 512 20 5
+```
+
+For the transfer comparison, compile `tests/profile_opencl.c` as a shared library with `-O2 -fPIC -shared -lOpenCL` at each revision and generate a single image with that revision's executable and profiler. Sum the `[opencl-copy-in]` and `[opencl-read]` records between consecutive UNet step timings.
+
 ### RTX 4070 down-to-up skip connections, December 8
 
 The comparison starts at `f106b91`, which already keeps spatial and token residuals on device inside the transformer. The twelve channel-major tensors saved by each 512×512 conditioning branch comprise the initial convolution output, eight down-block outputs and three downsampling outputs. Together they occupy 25.3125 MiB per full stack, excluding temporaries. Both branches borrow the initial convolution from the common prefix. They keep their other eleven skips independently and run sequentially. The down and mid blocks consume device inputs directly. Each up block uploads its current activation, appends the saved channels in device memory, runs the existing FP32 residual and attention operations, and releases its skip. The current up-path activations and upsampling follow the preceding runtime's host boundaries.

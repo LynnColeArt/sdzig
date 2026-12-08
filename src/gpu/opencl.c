@@ -16,7 +16,7 @@ typedef struct {
     cl_kernel kernel;
     cl_kernel attention, tiled_attention;
     cl_kernel norm, add, geglu, time_add, unet_norm;
-    cl_kernel spatial_norm, layer_norm;
+    cl_kernel spatial_norm, layer_norm, output_norm, resize;
     Weight *weights;
 } Backend;
 
@@ -28,6 +28,8 @@ void sdzig_gpu_close(Backend *g) {
         clReleaseMemObject(entry->device);
         free(entry);
     }
+    if (g->output_norm) clReleaseKernel(g->output_norm);
+    if (g->resize) clReleaseKernel(g->resize);
     if (g->spatial_norm) clReleaseKernel(g->spatial_norm);
     if (g->layer_norm) clReleaseKernel(g->layer_norm);
     if (g->unet_norm) clReleaseKernel(g->unet_norm);
@@ -59,6 +61,7 @@ Backend *sdzig_gpu_open(const char *source) {
         if (g->program && clBuildProgram(g->program, 1, &device, NULL, NULL, NULL) == CL_SUCCESS)
             g->kernel = clCreateKernel(g->program, "convolution", NULL);
         if (g->kernel) {
+            g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
             g->norm = clCreateKernel(g->program, "decoder_norm", NULL);
@@ -81,6 +84,7 @@ void sdzig_gpu_init_unet_norm(Backend *g, const char *source) {
     cl_program program = clCreateProgramWithSource(g->context, 1, &source, NULL, NULL);
     if (!program) return;
     if (clBuildProgram(program, 1, &device, "-cl-fp32-correctly-rounded-divide-sqrt", NULL, NULL) == CL_SUCCESS) {
+        g->output_norm = clCreateKernel(program, "output_norm_silu", NULL);
         g->unet_norm = clCreateKernel(program, "unet_norm_silu", NULL);
         g->spatial_norm = clCreateKernel(program, "spatial_norm_rows", NULL);
         g->layer_norm = clCreateKernel(program, "token_layer_norm", NULL);
@@ -659,6 +663,59 @@ done:
     return resident_status(g, status);
 }
 
+// Borrow both CHW inputs and transfer ownership of the concatenation on success.
+int sdzig_gpu_up_concat(Backend *g, cl_mem current, cl_mem skip, int current_c,
+                        int skip_c, int spatial, cl_mem *out) {
+    size_t plane = (size_t)spatial*sizeof(float), head = plane*current_c, tail = plane*skip_c;
+    cl_int status;
+    cl_mem concat = clCreateBuffer(g->context, CL_MEM_READ_WRITE, head+tail, NULL, &status);
+    if (concat) {
+        status = clEnqueueCopyBuffer(g->queue, current, concat, 0, 0, head, 0, NULL, NULL);
+        if (status == CL_SUCCESS)
+            status = clEnqueueCopyBuffer(g->queue, skip, concat, 0, head, tail, 0, NULL, NULL);
+        if (status == CL_SUCCESS) *out = concat;
+        else clReleaseMemObject(concat);
+    }
+    return resident_status(g, status);
+}
+
+int sdzig_gpu_up_resize(Backend *g, cl_mem input, int c, int h, int w, int oh, int ow,
+                        const float *weights, const float *bias, cl_mem *out) {
+    if (!g->resize) return 1;
+    size_t count = (size_t)c*oh*ow;
+    cl_int status;
+    cl_mem resized = clCreateBuffer(g->context, CL_MEM_READ_WRITE, count*sizeof(float), NULL, &status);
+    if (!resized) return resident_status(g, status);
+    cl_mem buffers[] = {input, resized};
+    status = bind_buffers(g->resize, buffers, 2);
+    int dims[] = {h, w, oh, ow};
+    for (int i = 0; i < 4 && status == CL_SUCCESS; ++i)
+        status = clSetKernelArg(g->resize, 2+i, sizeof(int), &dims[i]);
+    if (status == CL_SUCCESS)
+        status = clEnqueueNDRangeKernel(g->queue, g->resize, 1, NULL, &count, NULL, 0, NULL, NULL);
+    if (status == CL_SUCCESS)
+        status = sdzig_gpu_skip_conv(g, NULL, resized, oh, ow, c, c, 1, weights, bias, out);
+    clReleaseMemObject(resized);
+    return resident_status(g, status);
+}
+
+int sdzig_gpu_up_finish(Backend *g, cl_mem input, int c, int h, int w,
+                        const float *nw, const float *nb, const float *cw, const float *cb,
+                        float *out) {
+    if (!g->output_norm) return 1;
+    size_t plane = (size_t)h*w*sizeof(float);
+    cl_int status;
+    cl_mem norm = clCreateBuffer(g->context, CL_MEM_READ_WRITE, plane*c, NULL, &status);
+    if (!norm) return resident_status(g, status);
+    cl_mem noise = clCreateBuffer(g->context, CL_MEM_READ_WRITE, plane*4, NULL, &status);
+    if (status == CL_SUCCESS) status = resident_norm(g, g->output_norm, input, norm, nw, nb, c, h*w, 32);
+    if (status == CL_SUCCESS) status = resident_conv(g, norm, noise, cw, cb, c, 4, 3, h, w, 0);
+    if (status == CL_SUCCESS) status = clEnqueueReadBuffer(g->queue, noise, CL_TRUE, 0, plane*4, out, 0, NULL, NULL);
+    if (noise) clReleaseMemObject(noise);
+    clReleaseMemObject(norm);
+    return resident_status(g, status);
+}
+
 // On the down path input is already the complete activation. On the up path
 // paste the current channels before the saved channels, exactly as in host CHW.
 int sdzig_gpu_skip_resnet(Backend *g, cl_mem input, const float *current, int current_c,
@@ -672,11 +729,7 @@ int sdzig_gpu_skip_resnet(Backend *g, cl_mem input, const float *current, int cu
         rows = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                               head, (void *)current, &status);
         if (status != CL_SUCCESS) goto done;
-        concat = clCreateBuffer(g->context, CL_MEM_READ_WRITE, plane*in_c, NULL, &status);
-        if (status != CL_SUCCESS) goto done;
-        status = clEnqueueCopyBuffer(g->queue, rows, concat, 0, 0, head, 0, NULL, NULL);
-        if (status != CL_SUCCESS) goto done;
-        status = clEnqueueCopyBuffer(g->queue, input, concat, 0, head, plane*in_c-head, 0, NULL, NULL);
+        status = sdzig_gpu_up_concat(g, rows, input, current_c, in_c-current_c, h*w, &concat);
         if (status != CL_SUCCESS) goto done;
         input = concat;
     }

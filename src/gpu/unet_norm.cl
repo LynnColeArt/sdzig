@@ -34,7 +34,7 @@ inline float zig_expf(float x) {
 // square its deviations in parallel. Lane zero sums in channel-major order.
 inline void ordered_norm(__global const float *x, __global float *out,
                          __global const float *weight, __global const float *bias,
-                         int spatial, int per_group, int token_rows, int silu,
+                         int spatial, int per_group, int token_rows, int silu, float eps,
                          __local float *tile, __local float *value) {
     int lane = get_local_id(0);
     size_t start = get_group_id(0) * per_group;
@@ -57,7 +57,7 @@ inline void ordered_norm(__global const float *x, __global float *out,
         if (lane == 0) *value = sum / (float)per_group;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (pass == 0) mean = *value;
-        else inv_std = 1.f / sqrt(*value + (silu ? 1e-6f : 1e-5f));
+        else inv_std = 1.f / sqrt(*value + eps);
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     for (int i = lane; i < per_group; i += 256) {
@@ -76,19 +76,26 @@ __kernel void unet_norm_silu(__global const float *x, __global float *out,
                              __global const float *weight, __global const float *bias,
                              int spatial, int per_group) {
     __local float tile[256], value;
-    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 1, tile, &value);
+    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 1, 1e-6f, tile, &value);
+}
+
+__kernel void output_norm_silu(__global const float *x, __global float *out,
+                             __global const float *weight, __global const float *bias,
+                             int spatial, int per_group) {
+    __local float tile[256], value;
+    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 1, 1e-5f, tile, &value);
 }
 
 __kernel void spatial_norm_rows(__global const float *x, __global float *out,
                              __global const float *weight, __global const float *bias,
                              int spatial, int per_group) {
     __local float tile[256], value;
-    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 0, tile, &value);
+    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 0, 1e-5f, tile, &value);
 }
 
 __kernel void token_layer_norm(__global const float *x, __global float *out,
                              __global const float *weight, __global const float *bias,
                              int spatial, int per_group) {
     __local float tile[256], value;
-    ordered_norm(x, out, weight, bias, spatial, per_group, 1, 0, tile, &value);
+    ordered_norm(x, out, weight, bias, spatial, per_group, 1, 0, 1e-5f, tile, &value);
 }

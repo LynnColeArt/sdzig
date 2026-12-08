@@ -32,3 +32,11 @@ __kernel void convolution(__global const float *input, __global const float *wei
         output[index] = layout >= 2 ? projected + output[index] : projected;
     }
 }
+
+// Resize to the saved skip's shape, including odd and rectangular extents.
+__kernel void upsample_nearest(__global const float *input, __global float *out,
+                               int h, int w, int oh, int ow) {
+    size_t i = get_global_id(0);
+    size_t row = i / ow;
+    out[i] = input[((row / oh) * h + (row % oh) * h / oh) * w + (i % ow) * w / ow];
+}
