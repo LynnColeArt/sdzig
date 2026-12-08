@@ -37,3 +37,8 @@ __kernel void decoder_add(__global float *x, __global const float *skip) {
     size_t i = get_global_id(0);
     x[i] += skip[i];
 }
+
+__kernel void unet_time_add(__global float *x, __global const float *time, int spatial) {
+    size_t i = get_global_id(0);
+    x[i] += time[i / spatial];
+}

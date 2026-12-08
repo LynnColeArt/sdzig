@@ -1,0 +1,68 @@
+// Preserve Zig's scalar FP32 reduction order and SiLU rounding.
+#pragma OPENCL FP_CONTRACT OFF
+
+/* expf adapted from Zig compiler_rt (see LICENSES/Zig-MIT.txt)
+ * and musl's expf, converted to float by Ian Lance Taylor, Cygnus Support.
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this software is freely
+ * granted, provided that this notice is preserved.
+ */
+inline float zig_expf(float x) {
+    uint magnitude = as_uint(x) & 0x7fffffffU;
+    if (isnan(x)) return x;
+    if (x >= as_float(0x42b17218U)) return x * 0x1p127f;
+    if (x <= -as_float(0x42cff1b5U)) return 0.f;
+    if (magnitude <= 0x39000000U) return 1.f + x;
+
+    int exponent = 0;
+    float hi = x, lo = 0.f;
+    if (magnitude > 0x3eb17218U) {
+        exponent = magnitude > 0x3f851592U
+            ? (int)(1.4426950216f * x + copysign(0.5f, x))
+            : (x > 0.f ? 1 : -1);
+        hi = x - (float)exponent * 6.9314575195e-1f;
+        lo = (float)exponent * 1.4286067653e-6f;
+        x = hi - lo;
+    }
+    float xx = x * x;
+    float c = x - xx * (1.6666625440e-1f + xx * -2.7667332906e-3f);
+    return ldexp(1.f + ((x * c) / (2.f - c) - lo + hi), exponent);
+}
+
+// One workgroup per normalization group. Lanes load a contiguous tile and
+// square its deviations in parallel. Lane zero sums in channel-major order.
+__kernel void unet_norm_silu(__global const float *x, __global float *out,
+                             __global const float *weight, __global const float *bias,
+                             int spatial, int per_group) {
+    int lane = get_local_id(0);
+    size_t start = get_group_id(0) * per_group;
+    __local float tile[256], value;
+    float mean = 0.f, inv_std = 0.f;
+    for (int pass = 0; pass < 2; ++pass) {
+        float sum = 0.f;
+        for (int base = 0; base < per_group; base += 256) {
+            int count = min(256, per_group - base);
+            if (lane < count) {
+                float v = x[start + base + lane];
+                float delta = v - mean;
+                tile[lane] = pass ? delta * delta : v;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lane == 0) {
+                for (int i = 0; i < count; ++i) sum += tile[i];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lane == 0) value = sum / (float)per_group;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (pass == 0) mean = value;
+        else inv_std = 1.f / sqrt(value + 1e-6f);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int i = lane; i < per_group; i += 256) {
+        size_t index = start + i, channel = index / spatial;
+        float a = (x[index] - mean) * inv_std * weight[channel] + bias[channel];
+        out[index] = a / (1.f + zig_expf(-a));
+    }
+}

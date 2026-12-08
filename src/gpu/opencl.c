@@ -15,7 +15,7 @@ typedef struct {
     cl_program program;
     cl_kernel kernel;
     cl_kernel attention, tiled_attention;
-    cl_kernel norm, add, geglu;
+    cl_kernel norm, add, geglu, time_add, unet_norm;
     Weight *weights;
 } Backend;
 
@@ -27,6 +27,8 @@ void sdzig_gpu_close(Backend *g) {
         clReleaseMemObject(entry->device);
         free(entry);
     }
+    if (g->unet_norm) clReleaseKernel(g->unet_norm);
+    if (g->time_add) clReleaseKernel(g->time_add);
     if (g->geglu) clReleaseKernel(g->geglu);
     if (g->norm) clReleaseKernel(g->norm);
     if (g->add) clReleaseKernel(g->add);
@@ -58,12 +60,26 @@ Backend *sdzig_gpu_open(const char *source) {
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
             g->norm = clCreateKernel(g->program, "decoder_norm", NULL);
             g->add = clCreateKernel(g->program, "decoder_add", NULL);
+            g->time_add = clCreateKernel(g->program, "unet_time_add", NULL);
             g->geglu = clCreateKernel(g->program, "geglu", NULL);
             return g;
         }
         sdzig_gpu_close(g);
     }
     return NULL;
+}
+
+// Build this kernel separately so precise division and sqrt apply only to
+// the UNet residual normalizations. Devices lacking the option use host GN.
+void sdzig_gpu_init_unet_norm(Backend *g, const char *source) {
+    cl_device_id device;
+    if (g->unet_norm || clGetCommandQueueInfo(g->queue, CL_QUEUE_DEVICE, sizeof(device),
+                                               &device, NULL) != CL_SUCCESS) return;
+    cl_program program = clCreateProgramWithSource(g->context, 1, &source, NULL, NULL);
+    if (!program) return;
+    if (clBuildProgram(program, 1, &device, "-cl-fp32-correctly-rounded-divide-sqrt", NULL, NULL) == CL_SUCCESS)
+        g->unet_norm = clCreateKernel(program, "unet_norm_silu", NULL);
+    clReleaseProgram(program);
 }
 
 static cl_mem weight_buffer(Backend *g, const float *host, size_t count, cl_int *status) {
@@ -183,7 +199,7 @@ typedef struct {
     const float *norm1_w, *norm1_b, *conv1_w, *conv1_b;
     const float *norm2_w, *norm2_b, *conv2_w, *conv2_b;
     const float *shortcut_w, *shortcut_b;
-} DecoderResidual;
+} ResidualWeights;
 
 static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
                             const float *b, int in_c, int channels, int k, int h, int width, int dense) {
@@ -202,7 +218,8 @@ static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
 // the operation-by-operation path with a smaller live set.
 static cl_int resident_status(Backend *g, cl_int status) {
     if (status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
-        status == CL_OUT_OF_HOST_MEMORY) {
+        status == CL_OUT_OF_HOST_MEMORY || status == CL_INVALID_WORK_GROUP_SIZE ||
+        status == CL_INVALID_WORK_ITEM_SIZE) {
         if (clFinish(g->queue) == CL_SUCCESS) return 1;
     }
     return status;
@@ -280,7 +297,7 @@ done:
     return resident_status(g, status);
 }
 
-static cl_int resident_norm(Backend *g, cl_mem x, cl_mem out, const float *w,
+static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, const float *w,
                             const float *b, int channels, int spatial) {
     int per_group = channels/32 * spatial;
     cl_int status = CL_SUCCESS;
@@ -289,19 +306,75 @@ static cl_int resident_norm(Backend *g, cl_mem x, cl_mem out, const float *w,
     if (status != CL_SUCCESS) return status;
     buffers[3] = weight_buffer(g, b, channels, &status);
     if (status != CL_SUCCESS) return status;
-    status = bind_buffers(g->norm, buffers, 4);
+    status = bind_buffers(kernel, buffers, 4);
     if (status != CL_SUCCESS) return status;
-    status = clSetKernelArg(g->norm, 4, sizeof(int), &spatial);
+    status = clSetKernelArg(kernel, 4, sizeof(int), &spatial);
     if (status != CL_SUCCESS) return status;
-    status = clSetKernelArg(g->norm, 5, sizeof(int), &per_group);
+    status = clSetKernelArg(kernel, 5, sizeof(int), &per_group);
     if (status != CL_SUCCESS) return status;
     size_t global = 32*256, local = 256;
-    return clEnqueueNDRangeKernel(g->queue, g->norm, 1, NULL, &global, &local, 0, NULL, NULL);
+    return clEnqueueNDRangeKernel(g->queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL);
+}
+
+// The in-order queue lets both convolutions share their destination and both
+// normalizations share scratch. A projected shortcut can then overwrite scratch.
+int sdzig_gpu_unet_residual(Backend *g, const float *input, float *output, int h, int w,
+                            int in_c, int out_c, const float *time, const ResidualWeights *r) {
+    if (!g->unet_norm || !g->time_add || !g->add) return 1;
+    if (in_c % 32 || out_c % 32 || (!r->shortcut_w && in_c != out_c)) return CL_INVALID_VALUE;
+    int spatial = h * w;
+    size_t in_count = (size_t)in_c * spatial, out_count = (size_t)out_c * spatial;
+    cl_int status;
+    cl_mem x = NULL, scratch = NULL, result = NULL, timestep = NULL;
+    x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                       in_count * sizeof(float), (void *)input, &status);
+    if (status != CL_SUCCESS) goto done;
+    scratch = clCreateBuffer(g->context, CL_MEM_READ_WRITE,
+                             (in_count > out_count ? in_count : out_count) * sizeof(float), NULL, &status);
+    if (status != CL_SUCCESS) goto done;
+    result = clCreateBuffer(g->context, CL_MEM_READ_WRITE, out_count * sizeof(float), NULL, &status);
+    if (status != CL_SUCCESS) goto done;
+    // Timestep projections change between steps even when their host address is reused.
+    timestep = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                              out_c * sizeof(float), (void *)time, &status);
+    if (status != CL_SUCCESS) goto done;
+
+    status = resident_norm(g, g->unet_norm, x, scratch, r->norm1_w, r->norm1_b, in_c, spatial);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_conv(g, scratch, result, r->conv1_w, r->conv1_b, in_c, out_c, 3, h, w, 0);
+    if (status != CL_SUCCESS) goto done;
+    cl_mem time_args[] = {result, timestep};
+    status = bind_buffers(g->time_add, time_args, 2);
+    if (status != CL_SUCCESS) goto done;
+    status = clSetKernelArg(g->time_add, 2, sizeof(int), &spatial);
+    if (status != CL_SUCCESS) goto done;
+    status = clEnqueueNDRangeKernel(g->queue, g->time_add, 1, NULL, &out_count, NULL, 0, NULL, NULL);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_norm(g, g->unet_norm, result, scratch, r->norm2_w, r->norm2_b, out_c, spatial);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_conv(g, scratch, result, r->conv2_w, r->conv2_b, out_c, out_c, 3, h, w, 0);
+    if (status != CL_SUCCESS) goto done;
+    if (r->shortcut_w) {
+        status = resident_conv(g, x, scratch, r->shortcut_w, r->shortcut_b, in_c, out_c, 1, h, w, 0);
+        if (status != CL_SUCCESS) goto done;
+    }
+    cl_mem add_args[] = {result, r->shortcut_w ? scratch : x};
+    status = bind_buffers(g->add, add_args, 2);
+    if (status != CL_SUCCESS) goto done;
+    status = clEnqueueNDRangeKernel(g->queue, g->add, 1, NULL, &out_count, NULL, 0, NULL, NULL);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, out_count * sizeof(float), output, 0, NULL, NULL);
+done:
+    if (timestep) clReleaseMemObject(timestep);
+    if (result) clReleaseMemObject(result);
+    if (scratch) clReleaseMemObject(scratch);
+    if (x) clReleaseMemObject(x);
+    return resident_status(g, status);
 }
 
 // Last SD 1.5 decoder stage: 256 -> 128 -> 128 -> 128 channels.
 int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
-                           int w, const DecoderResidual *blocks) {
+                           int w, const ResidualWeights *blocks) {
     if (!g->norm || !g->add) return CL_INVALID_KERNEL;
     if (!blocks[0].shortcut_w || !blocks[0].shortcut_b) return CL_INVALID_VALUE;
     int spatial = h*w;
@@ -316,13 +389,13 @@ int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
     }
     cl_mem x = mem[0], norm = mem[1], temp = mem[2], y = mem[3], shortcut = mem[4];
     for (int i = 0; i < 3; ++i) {
-        const DecoderResidual *r = &blocks[i];
+        const ResidualWeights *r = &blocks[i];
         int channels = i == 0 ? 256 : 128;
-        status = resident_norm(g, x, norm, r->norm1_w, r->norm1_b, channels, spatial);
+        status = resident_norm(g, g->norm, x, norm, r->norm1_w, r->norm1_b, channels, spatial);
         if (status != CL_SUCCESS) goto done;
         status = resident_conv(g, norm, temp, r->conv1_w, r->conv1_b, channels, 128, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;
-        status = resident_norm(g, temp, norm, r->norm2_w, r->norm2_b, 128, spatial);
+        status = resident_norm(g, g->norm, temp, norm, r->norm2_w, r->norm2_b, 128, spatial);
         if (status != CL_SUCCESS) goto done;
         status = resident_conv(g, norm, y, r->conv2_w, r->conv2_b, 128, 128, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;

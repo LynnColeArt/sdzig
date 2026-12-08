@@ -22,6 +22,42 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 device-resident UNet residual blocks, December 8
+
+The baseline was `8177e3d`, with tiled spatial attention enabled. Both builds used SD 1.5, FP32, identical saved initial noise, the astronaut prompt, seed 42, CFG 7.5 and 12 Ryzen 5 5600X threads. For the 512×512, 20-step DDIM workload, the plugin now uploads the block input and projected timestep, applies both GroupNorm–SiLU pairs directly before their convolutions, runs the optional shortcut and residual addition, and reads only the block output. The remaining host read passes that output to the next UNet operation.
+
+**Blocking reads.** The profiling plugin counted each successful blocking OpenCL buffer read and its requested size during one complete first image per build. The first guided step also builds the conditioning key/value cache. All 20 steps saved the same 71 reads and 148.75 MiB each.
+
+| 512×512, 20 steps | Previous | Resident |
+|---|---:|---:|
+| Blocking reads in the first guided step | 414 | 343 |
+| Blocking reads per subsequent guided step | 350 | 279 |
+| Blocking reads through the first RGB8 image | 7,099 | 5,679 |
+| Requested readback through that image | 18.48 GiB | 15.57 GiB |
+
+Each guided step executes 43 residual blocks, of which 28 have a projected shortcut. An identity block eliminates the first convolution's intermediate read. A projected block also eliminates the shortcut read. The trace measured a combined 16.82 ms of device time for the 86 normalization and SiLU calls per step, averaged over 20 steps. The profiler waits for kernel events. Image times below use the production plugin with profiling disabled.
+
+**Image time.** Each build ran in two fresh processes, with a first and repeat generation on the same context. Timing covers the public generation call through RGB8, including lazy model work on the first image. Context creation, plugin initialization and writing the output file are outside the timer.
+
+| 512×512, 20 steps | Previous | Resident |
+|---|---:|---:|
+| First image, seconds | 64.853, 62.452 | 51.597, 50.902 |
+| Warm image, seconds | 61.737, 57.848 | 47.379, 46.700 |
+| Warm denoising loop, seconds | 55.286, 51.574 | 40.863, 40.219 |
+| Warm guided UNet step, median of 40, ms | 2,619.0 | 2,010.5 |
+
+Mean warm time fell from 59.79 to 47.04 s, saving 12.75 s (21.3%). On the 256×256 four-step fixture, one process per build gave two warm times of 4.743, 4.741 s before and 4.158, 4.138 s after. Separate first-image traces on that fixture recorded 1,499 and 1,215 blocking reads.
+
+**Diffusers parity.** All four RGB8 renders were byte-identical to the corresponding baseline. The maximum RGB8 differences from Diffusers were 2 for the four-step 256² astronaut, 2 for the 20-step 512² astronaut, 5 for the eight-step 512×256 tram with seed 73 and negative prompt “fog”, and 35 for the 25-step 256² historical fixture. Their Pearson correlations were 0.999994668, 0.999989491, 0.99999095 and 0.999385097, respectively. The 25-step final FP32 latent also matched the previous build byte-for-byte.
+
+An initial tree-reduction kernel changed the 512² maximum RGB8 difference from 2 to 3. The shipped kernel follows the host's FP32 group summation order and SiLU exponential, with contraction disabled and correctly rounded division and square root. The resident path passed the odd-sized, two-step consumer comparison against the previous path.
+
+To reproduce the read count, build `tests/profile_opencl.c` as shown in the tiled-attention section and run the benchmark with `512 20 1`. For the baseline, compile the same wrapper against `src/gpu/opencl.c` from `8177e3d`. The benchmark accepts either plugin by absolute path. The following command totals all successful blocking read requests in a single-image log.
+
+```sh
+awk '/^\[opencl-read\]/ { reads++; bytes += $2 } END { printf "%d reads, %.0f bytes\n", reads, bytes }' profile.log
+```
+
 ### RTX 4070 guided UNet profile and tiled FP32 self-attention, December 8
 
 We profiled SD 1.5 on the Ryzen 5 5600X and RTX 4070 using the preceding matched DDIM fixture (512×512, CFG 7.5, astronaut prompt, seed 42). The baseline was `7e85caf`. For stable-diffusion.cpp we used the same pinned upstream binaries and replaced the final decode in its matched graph with `return {latent = latent}`. We warmed the graph on one context and profiled its next generation. This excludes VAE work and model upload. Its conditioning-cache hits remain in the request. sdzig kernel times below are OpenCL event END minus START, averaged over the two steps of a warm two-step generation. The UNet runs the same shape and guidance path at all 20 timesteps. Uninstrumented intervals from full 20-step images are reported separately.

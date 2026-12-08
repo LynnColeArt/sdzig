@@ -33,6 +33,16 @@ static cl_int profile_kernel(cl_command_queue queue, cl_kernel kernel, cl_uint d
     return status;
 }
 
+static cl_int profile_read(cl_command_queue queue, cl_mem buffer, cl_bool blocking,
+                           size_t offset, size_t size, void *dst, cl_uint num_wait,
+                           const cl_event *wait, cl_event *event) {
+    cl_int status = clEnqueueReadBuffer(queue, buffer, blocking, offset, size, dst, num_wait, wait, event);
+    if (status == CL_SUCCESS && blocking)
+        fprintf(stderr, "[opencl-read] %zu bytes\n", size);
+    return status;
+}
+
+#define clEnqueueReadBuffer profile_read
 #define clCreateCommandQueue profile_queue
 #define clEnqueueNDRangeKernel profile_kernel
 #include "../src/gpu/opencl.c"

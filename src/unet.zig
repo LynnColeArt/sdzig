@@ -451,6 +451,32 @@ fn resnetForward(
     rw: *const ResnetW,
     out: []f32, // [out_c, h, w]
 ) !void {
+    const backend = @import("gpu.zig");
+    if (backend.active) |gpu| if (!gpu.failed) {
+        if (gpu.unet_residual) |dispatch| {
+            const weights = backend.ResidualWeights{
+                .norm1_w = rw.gn1_w.ptr,
+                .norm1_b = rw.gn1_b.ptr,
+                .conv1_w = rw.conv1_w.ptr,
+                .conv1_b = rw.conv1_b.ptr,
+                .norm2_w = rw.gn2_w.ptr,
+                .norm2_b = rw.gn2_b.ptr,
+                .conv2_w = rw.conv2_w.ptr,
+                .conv2_b = rw.conv2_b.ptr,
+                .shortcut_w = if (rw.shortcut_w) |v| v.ptr else null,
+                .shortcut_b = if (rw.shortcut_b) |v| v.ptr else null,
+            };
+            const rc = dispatch(gpu.handle, x.ptr, out.ptr, @intCast(h), @intCast(w), @intCast(in_c), @intCast(out_c), temb_proj.ptr, &weights);
+            if (rc == 0) {
+                gpu.dispatches += if (rw.shortcut_w != null) @as(usize, 7) else 6;
+                return;
+            }
+            if (rc != 1) {
+                gpu.failed = true;
+                return error.GpuDispatchFailed;
+            }
+        }
+    };
     const seq = h * w;
     const groups: usize = 32;
     // GN1 + silu

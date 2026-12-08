@@ -1,12 +1,13 @@
 //! Optional Linux OpenCL backend. Each Context owns one command queue.
 const std = @import("std");
 const Open = *const fn ([*:0]const u8) callconv(.c) ?*anyopaque;
+const InitUnetNorm = *const fn (*anyopaque, [*:0]const u8) callconv(.c) void;
 const Close = *const fn (*anyopaque) callconv(.c) void;
 const Convolve = *const fn (*anyopaque, [*]const f32, [*]const f32, ?[*]const f32, [*]f32, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) c_int;
 
 const Attention = *const fn (*anyopaque, [*]const f32, [*]const f32, [*]const f32, [*]f32, c_int, c_int, c_int, c_int, f32) callconv(.c) c_int;
 
-pub const DecoderResidual = extern struct {
+pub const ResidualWeights = extern struct {
     norm1_w: [*]const f32,
     norm1_b: [*]const f32,
     conv1_w: [*]const f32,
@@ -18,6 +19,8 @@ pub const DecoderResidual = extern struct {
     shortcut_w: ?[*]const f32,
     shortcut_b: ?[*]const f32,
 };
+pub const DecoderResidual = ResidualWeights;
+const UnetResidual = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, c_int, c_int, [*]const f32, *const ResidualWeights) callconv(.c) c_int;
 const SelfAttention = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, c_int, f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32) callconv(.c) c_int;
 const FeedForward = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, [*]const f32, [*]const f32, [*]const f32, [*]const f32) callconv(.c) c_int;
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
@@ -31,6 +34,7 @@ pub const Backend = struct {
     self_attention: ?SelfAttention = null,
     feed_forward: ?FeedForward = null,
     decoder_last: ?DecoderLast = null,
+    unet_residual: ?UnetResidual = null,
     failed: bool = false,
     dispatches: usize = 0,
 
@@ -43,13 +47,17 @@ pub const Backend = struct {
         const close = lib.lookup(Close, "sdzig_gpu_close") orelse return error.InvalidGpuBackend;
         const convolve = lib.lookup(Convolve, "sdzig_gpu_conv") orelse return error.InvalidGpuBackend;
         const source = @embedFile("gpu/convolution.cl") ++ "\n" ++ @embedFile("gpu/attention.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");
+        const handle = open(source) orelse return error.GpuUnavailable;
+        if (lib.lookup(InitUnetNorm, "sdzig_gpu_init_unet_norm")) |init_norm|
+            init_norm(handle, @embedFile("gpu/unet_norm.cl"));
         return .{
             .lib = lib,
-            .handle = open(source) orelse return error.GpuUnavailable,
+            .handle = handle,
             .close = close,
             .convolve = convolve,
             .self_attention = lib.lookup(SelfAttention, "sdzig_gpu_self_attention"),
             .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),
+            .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
             .attention = lib.lookup(Attention, "sdzig_gpu_attention"),
         };
