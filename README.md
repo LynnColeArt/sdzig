@@ -1,6 +1,6 @@
 # sdzig
 
-A native Zig 0.16 library for Stable Diffusion 1.5 text-to-image inference. The CPU path runs on Linux x86_64. The optional OpenCL backend runs convolutions and UNet matrix projections on a GPU. Text encoding, attention score calculation, sampling and other operations run on the CPU.
+A native Zig 0.16 library for Stable Diffusion 1.5 text-to-image inference. The CPU path runs on Linux x86_64. The optional OpenCL backend runs convolutions, UNet matrix projections, and UNet and VAE attention on a GPU. Attention with more than 4096 keys uses the CPU path. Text encoding and sampling run on the CPU.
 
 ## Build and generate
 

@@ -22,6 +22,19 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 attention experiment, December 8
+
+On the Ryzen 5 5600X and RTX 4070, we timed two consecutive calls on one context per build. Both used ReleaseFast, 12 CPU threads, the same SD 1.5 weights, the astronaut prompt and initial noise below, 256×256 output, four DDIM steps and guidance 7.5. Timing covered the call through RGB8 generation, including lazy setup on the first call. The repeat used the same prompt. Each cell represents one observation.
+
+| OpenCL build | First image | Repeat image |
+|---|---:|---:|
+| Before GPU attention (`b011593`) | 25.55 s | 19.87 s |
+| GPU attention and VAE pointwise projections | 16.30 s | 11.62 s |
+
+Against the previous build's four-step image, 99.85% of RGB channel values matched exactly and the largest difference was one level out of 255. At 25 steps, RGB correlation was 0.999356 against the saved Diffusers reference and 0.999996 against the saved OpenCL reference. The maximum channel difference from the saved OpenCL reference was two levels. These comparisons cover one prompt and seed.
+
+### Earlier CPU and OpenCL comparison
+
 On the local Ryzen 5 5600X and RTX 4070, the same 256×256 four-step guided request took **64.51 s on CPU** and **39.16 s with OpenCL** (1.65× speedup). Each backend ran in a fresh process, back-to-back with the same seed, checkpoint, 12-thread setting and final code. Times cover the first `text2img` call including lazy weight conversion and decode. They exclude context creation and plugin initialization. This is one local timing pair. The 25-step GPU correctness run executed 11,400 kernels.
 
 ## Lifecycle and samples

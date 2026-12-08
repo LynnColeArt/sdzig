@@ -2,6 +2,45 @@
 const std = @import("std");
 const sd = @import("sd");
 
+// Compare token-major OpenCL attention against the single-head CPU routine
+// with different query and key counts and a partial final workgroup of keys.
+fn checkGpuAttention(ctx: *sd.Context) !void {
+    const gpu = ctx.gpu orelse return;
+    const dispatch = gpu.attention orelse return;
+    const heads = 2;
+    const width = 40;
+    const queries = 3;
+    const keys = 77;
+    var q: [queries][heads][width]f32 = undefined;
+    var k: [keys][heads][width]f32 = undefined;
+    var v: [keys][heads][width]f32 = undefined;
+    var out: [queries][heads][width]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(42);
+    for ([_][]f32{ @ptrCast(&q), @ptrCast(&k), @ptrCast(&v) }) |field| {
+        for (field) |*x| x.* = 2 * prng.random().float(f32) - 1;
+    }
+    const rc = dispatch(gpu.handle, @ptrCast(&q), @ptrCast(&k), @ptrCast(&v), @ptrCast(&out), queries, keys, heads, width, 1 / @sqrt(@as(f32, width)));
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+    for (0..heads) |head| {
+        var qh: [queries * width]f32 = undefined;
+        var kh: [keys * width]f32 = undefined;
+        var vh: [keys * width]f32 = undefined;
+        var expected: [queries * width]f32 = undefined;
+        var scores: [keys]f32 = undefined;
+        for (q, 0..) |row, i| @memcpy(qh[i * width ..][0..width], &row[head]);
+        for (k, v, 0..) |kr, vr, i| {
+            @memcpy(kh[i * width ..][0..width], &kr[head]);
+            @memcpy(vh[i * width ..][0..width], &vr[head]);
+        }
+        sd.attention.attention(queries, keys, width, &qh, &kh, &vh, &expected, &scores);
+        for (out, 0..) |row, i| {
+            for (row[head], expected[i * width ..][0..width]) |actual, ref| {
+                try std.testing.expectApproxEqAbs(ref, actual, 1e-5);
+            }
+        }
+    }
+}
+
 const Progress = struct {
     calls: usize = 0,
     cancel: bool = false,
@@ -25,7 +64,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     {
         var ctx = try sd.Context.init(allocator, threaded.io(), std.mem.span(args[1]), std.mem.span(args[2]));
         defer ctx.deinit();
-        if (args.len == 4) try ctx.enableGpu(std.mem.span(args[3]));
+        if (args.len == 4) {
+            try ctx.enableGpu(std.mem.span(args[3]));
+            try checkGpuAttention(&ctx);
+        }
         var progress = Progress{};
         var options = sd.Text2ImgOptions{
             .width = 72,

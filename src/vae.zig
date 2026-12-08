@@ -174,9 +174,11 @@ fn attentionBlock(
             vt[i * c + ch_] = v[ch_ * seq + i];
         }
     }
-    const scores = try scratch.allocator().alloc(f32, seq);
     const attn_out = try scratch.allocator().alloc(f32, seq * c); // [seq, c]
-    attention.attention(seq, seq, c, qt, kt, vt, attn_out, scores);
+    if (!try @import("gpu.zig").tryAttention(seq, seq, 1, c, qt, kt, vt, attn_out)) {
+        const scores = try scratch.allocator().alloc(f32, seq);
+        attention.attention(seq, seq, c, qt, kt, vt, attn_out, scores);
+    }
 
     // Transpose back to channel-major [c, seq] for the linear layer.
     const attn_t = try scratch.allocator().alloc(f32, c * seq);
@@ -192,14 +194,7 @@ fn attentionBlock(
 
 /// y[o, i] = sum_c W[o, c] * x[c, i] + b[o]; x and y are [c, seq] / [o, seq].
 fn linearLayer(w: []const f32, b: []const f32, x: []const f32, c: usize, seq: usize, y: []f32) void {
-    for (0..c) |o| {
-        const wb = o * c;
-        for (0..seq) |i| {
-            var acc: f32 = b[o];
-            for (0..c) |ic| acc += w[wb + ic] * x[ic * seq + i];
-            y[o * seq + i] = acc;
-        }
-    }
+    conv.conv2d(.{ .in_c = c, .out_c = c, .k = 1 }, x, 1, seq, w, b, y);
 }
 
 /// Nearest 2x upsample: out [c, 2h, 2w].

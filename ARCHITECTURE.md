@@ -7,6 +7,6 @@
 3. Each DDIM step predicts noise, combines positive and negative predictions when guidance is enabled, updates the latent and invokes the progress callback. Per-pass scratch arenas release intermediate allocations on exit.
 4. VAE decode divides by 0.18215 and produces planar RGB. The public output conversion clamps, rounds and interleaves RGB8 into caller-owned storage.
 
-The optional OpenCL plugin caches immutable weight buffers per context. Each dispatch uploads its current activations and reads the resulting activations back. Convolutions and UNet linear projections run as tiled f32 workgroups. The remaining operations run in Zig on the host. GPU state is scoped to the calling generation thread, and progress callbacks execute outside that scope.
+The optional OpenCL plugin caches immutable weight buffers per context. Each dispatch uploads its current activations and reads the resulting activations back. Convolutions and UNet linear projections run as tiled f32 workgroups. For UNet and VAE attention with up to 4096 keys, one GPU workgroup computes a query and head through softmax and value aggregation, using local memory for the score row. Longer rows use host attention. VAE attention projections use the same pointwise convolution implementation as the rest of the decoder. GPU state is scoped to the calling generation thread, and progress callbacks execute outside that scope.
 
 See the README for the public ownership, concurrency and cancellation contract.

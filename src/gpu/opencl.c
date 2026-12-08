@@ -14,6 +14,7 @@ typedef struct {
     cl_command_queue queue;
     cl_program program;
     cl_kernel kernel;
+    cl_kernel attention;
     Weight *weights;
 } Backend;
 
@@ -25,6 +26,7 @@ void sdzig_gpu_close(Backend *g) {
         clReleaseMemObject(entry->device);
         free(entry);
     }
+    if (g->attention) clReleaseKernel(g->attention);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
     if (g->queue) clReleaseCommandQueue(g->queue);
@@ -46,7 +48,10 @@ Backend *sdzig_gpu_open(const char *source) {
         if (g->queue) g->program = clCreateProgramWithSource(g->context, 1, &source, NULL, NULL);
         if (g->program && clBuildProgram(g->program, 1, &device, NULL, NULL, NULL) == CL_SUCCESS)
             g->kernel = clCreateKernel(g->program, "convolution", NULL);
-        if (g->kernel) return g;
+        if (g->kernel) {
+            g->attention = clCreateKernel(g->program, "attention", NULL);
+            return g;
+        }
         sdzig_gpu_close(g);
     }
     return NULL;
@@ -96,5 +101,38 @@ int sdzig_gpu_conv(Backend *g, const float *input, const float *weights, const f
         status = clEnqueueReadBuffer(g->queue, buffers[3], CL_TRUE, 0, sizes[3]*sizeof(float), out, 0, NULL, NULL);
 done:
     for (int i = 0; i < 4; ++i) if (i != 1 && buffers[i]) clReleaseMemObject(buffers[i]);
+    return status;
+}
+
+int sdzig_gpu_attention(Backend *g, const float *q, const float *k, const float *v,
+                        float *out, int queries, int keys, int heads, int width, float scale) {
+    if (!g->attention) return CL_INVALID_KERNEL;
+    size_t stride = (size_t)heads * width * sizeof(float);
+    size_t sizes[] = {queries * stride, keys * stride, keys * stride, queries * stride};
+    const float *host[] = {q, k, v, NULL};
+    cl_mem buffers[4] = {0};
+    cl_int status;
+    for (int i = 0; i < 4; ++i) {
+        cl_mem_flags flags = host[i] ? CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR : CL_MEM_WRITE_ONLY;
+        buffers[i] = clCreateBuffer(g->context, flags, sizes[i], (void *)host[i], &status);
+        if (status != CL_SUCCESS) goto done;
+        status = clSetKernelArg(g->attention, i, sizeof(cl_mem), &buffers[i]);
+        if (status != CL_SUCCESS) goto done;
+    }
+    int args[] = {keys, heads, width};
+    for (int i = 0; i < 3; ++i) {
+        status = clSetKernelArg(g->attention, i+4, sizeof(int), &args[i]);
+        if (status != CL_SUCCESS) goto done;
+    }
+    status = clSetKernelArg(g->attention, 7, sizeof(float), &scale);
+    if (status != CL_SUCCESS) goto done;
+    status = clSetKernelArg(g->attention, 8, keys * sizeof(float), NULL);
+    if (status != CL_SUCCESS) goto done;
+    size_t local[] = {64, 1}, global[] = {(size_t)queries * 64, (size_t)heads};
+    status = clEnqueueNDRangeKernel(g->queue, g->attention, 2, NULL, global, local, 0, NULL, NULL);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, buffers[3], CL_TRUE, 0, sizes[3], out, 0, NULL, NULL);
+done:
+    for (int i = 0; i < 4; ++i) if (buffers[i]) clReleaseMemObject(buffers[i]);
     return status;
 }

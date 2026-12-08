@@ -221,6 +221,7 @@ pub fn attnMultiHeadPublic(
     out: []f32,
 ) !void {
     const d_head = dim / num_heads;
+    if (try @import("gpu.zig").tryAttention(seq_q, seq_k, num_heads, d_head, q, k, v, out)) return;
     // Gather all heads into contiguous [num_heads, seq, d_head] blocks in one
     // pass, run the batched kernel, then scatter back. This avoids the
     // per-head gather/softmax/scatter round trips of the old loop.
