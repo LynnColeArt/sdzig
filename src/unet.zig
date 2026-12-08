@@ -333,9 +333,25 @@ fn conditionedAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32,
 
     // --- FF: GEGLU ---
     const ln3 = try tokenLayerNorm(scratch, out, seq, dim, aw.ln3_w, aw.ln3_b);
+    const ff_out = try scratch.allocator().alloc(f32, seq * dim);
+    try feedForward(scratch, ln3, seq, dim, aw, ff_out);
+    for (out, ff_out) |*o, fv| o.* += fv;
+}
+
+fn feedForward(scratch: *Scratch, normalized: []const f32, seq: usize, dim: usize, aw: *const AttnW, ff_out: []f32) !void {
+    if (@import("gpu.zig").active) |gpu| if (!gpu.failed) {
+        if (gpu.feed_forward) |dispatch| {
+            const rc = dispatch(gpu.handle, normalized.ptr, ff_out.ptr, @intCast(seq), @intCast(dim), aw.ff_proj_w.ptr, aw.ff_proj_b.ptr, aw.ff_out_w.ptr, aw.ff_out_b.ptr);
+            if (rc == 0) {
+                gpu.dispatches += 2;
+                return;
+            }
+            if (rc != 1) return error.GpuDispatchFailed;
+        }
+    };
     const inner_dim = dim * 4;
     const proj = try scratch.allocator().alloc(f32, seq * inner_dim * 2);
-    linearRows(proj, ln3, seq, dim, inner_dim * 2, aw.ff_proj_w, aw.ff_proj_b);
+    linearRows(proj, normalized, seq, dim, inner_dim * 2, aw.ff_proj_w, aw.ff_proj_b);
     const gated = try scratch.allocator().alloc(f32, seq * inner_dim);
     for (0..seq) |s| {
         for (0..inner_dim) |i| {
@@ -344,9 +360,7 @@ fn conditionedAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32,
             gated[s * inner_dim + i] = a * math.geluExact(gate);
         }
     }
-    const ff_out = try scratch.allocator().alloc(f32, seq * dim);
     linearRows(ff_out, gated, seq, inner_dim, dim, aw.ff_out_w, aw.ff_out_b);
-    for (out, ff_out) |*o, fv| o.* += fv;
 }
 
 /// SpatialTransformer forward: residual = x; h = GN(x); h = proj_in(h);
@@ -644,6 +658,10 @@ pub fn forwardGuided(allocator: std.mem.Allocator, weights: *Weights, weight_all
 }
 
 fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture, prefix: *const Prefix) !void {
+    // Skip connections and block outputs live in the branch arena. Reuse a
+    // separate allocation for intermediate tensors after their last consumer.
+    var work = Scratch.init(scratch.arena.child_allocator);
+    defer work.deinit();
     var cur = prefix.conv_in;
     const h0 = prefix.height;
     const w0 = prefix.width;
@@ -669,6 +687,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
         const c = down_channels[block];
         const has_attn = block < 3;
         for (0..2) |rn| {
+            _ = work.arena.reset(.retain_capacity);
             const first = block == 0 and rn == 0;
             const r_out = if (first) prefix.first_resnet else try scratch.allocator().alloc(f32, c * cur_h * cur_w);
             const in_c = if (rn == 0) cur_c else c;
@@ -688,13 +707,13 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                 .shortcut_w = if (has_sc) weights.down_resnets[block][rn].shortcut_w else null,
                 .shortcut_b = if (has_sc) weights.down_resnets[block][rn].shortcut_b else null,
             };
-            if (!first) try resnetForward(scratch, cur, in_c, c, cur_h, cur_w, prefix.down_time[block][rn], &rw, r_out);
+            if (!first) try resnetForward(&work, cur, in_c, c, cur_h, cur_w, prefix.down_time[block][rn], &rw, r_out);
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.resnet.{d}", .{ block, rn }), r_out);
             cur = r_out;
             cur_c = c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, c * cur_h * cur_w);
-                try spatialTransformer(scratch, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], if (first) prefix else null, a_out);
+                try spatialTransformer(&work, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], if (first) prefix else null, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.attn.{d}", .{ block, rn }), a_out);
                 cur = a_out;
                 // v0.6.0 stores hidden_states AFTER resnet+attention as the skip.
@@ -722,17 +741,18 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
     }
 
     // --- mid block: resnet0 -> attn -> resnet1 (at 8x8, 1280ch) ---
+    _ = work.arena.reset(.retain_capacity);
     const mid_c: usize = 1280;
     const m0 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[0], &weights.mid_resnets[0], m0);
+    try resnetForward(&work, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[0], &weights.mid_resnets[0], m0);
     if (cap) |cp| try cp.record("mid.resnet.0", m0);
     cur = m0;
     const ma = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try spatialTransformer(scratch, alloc, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, null, ma);
+    try spatialTransformer(&work, alloc, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, null, ma);
     if (cap) |cp| try cp.record("mid.attn", ma);
     cur = ma;
     const m1 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[1], &weights.mid_resnets[1], m1);
+    try resnetForward(&work, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[1], &weights.mid_resnets[1], m1);
     if (cap) |cp| try cp.record("mid.resnet.1", m1);
     cur = m1;
 
@@ -761,12 +781,13 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
         const has_attn = ub >= 1;
         const has_upsample = ub < 3;
         for (0..3) |rn| {
+            _ = work.arena.reset(.retain_capacity);
             // pop skip (last remaining)
             skip_ptr -= 1;
             const skip = skips[skip_ptr];
             const skip_c = up_skip_c[ub][rn];
             const concat_c = up_c + skip_c;
-            const cat = try scratch.allocator().alloc(f32, concat_c * up_h * up_w);
+            const cat = try work.allocator().alloc(f32, concat_c * up_h * up_w);
             concatChannels(cur, skip, up_c, skip_c, up_h, up_w, cat);
             cur = cat;
             const r_out = try scratch.allocator().alloc(f32, out_c * up_h * up_w);
@@ -784,13 +805,13 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                 .shortcut_w = weights.up_resnets[ub][rn].shortcut_w,
                 .shortcut_b = weights.up_resnets[ub][rn].shortcut_b,
             };
-            try resnetForward(scratch, cur, concat_c, out_c, up_h, up_w, prefix.up_time[ub][rn], &rw, r_out);
+            try resnetForward(&work, cur, concat_c, out_c, up_h, up_w, prefix.up_time[ub][rn], &rw, r_out);
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.resnet.{d}", .{ ub, rn }), r_out);
             cur = r_out;
             up_c = out_c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, out_c * up_h * up_w);
-                try spatialTransformer(scratch, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], null, a_out);
+                try spatialTransformer(&work, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], null, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.attn.{d}", .{ ub, rn }), a_out);
                 cur = a_out;
             }
@@ -798,7 +819,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
         if (has_upsample) {
             const size = skip_shapes[2 - ub];
             const us_out = try scratch.allocator().alloc(f32, out_c * size[0] * size[1]);
-            try upsampleTo(scratch, cur, out_c, up_h, up_w, size[0], size[1], weights.upsample_w[ub], weights.upsample_b[ub], us_out);
+            try upsampleTo(&work, cur, out_c, up_h, up_w, size[0], size[1], weights.upsample_w[ub], weights.upsample_b[ub], us_out);
             cur = us_out;
             up_h = size[0];
             up_w = size[1];

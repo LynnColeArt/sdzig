@@ -15,7 +15,7 @@ typedef struct {
     cl_program program;
     cl_kernel kernel;
     cl_kernel attention;
-    cl_kernel norm, add;
+    cl_kernel norm, add, geglu;
     Weight *weights;
 } Backend;
 
@@ -27,6 +27,7 @@ void sdzig_gpu_close(Backend *g) {
         clReleaseMemObject(entry->device);
         free(entry);
     }
+    if (g->geglu) clReleaseKernel(g->geglu);
     if (g->norm) clReleaseKernel(g->norm);
     if (g->add) clReleaseKernel(g->add);
     if (g->attention) clReleaseKernel(g->attention);
@@ -55,6 +56,7 @@ Backend *sdzig_gpu_open(const char *source) {
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->norm = clCreateKernel(g->program, "decoder_norm", NULL);
             g->add = clCreateKernel(g->program, "decoder_add", NULL);
+            g->geglu = clCreateKernel(g->program, "geglu", NULL);
             return g;
         }
         sdzig_gpu_close(g);
@@ -162,7 +164,7 @@ typedef struct {
 } DecoderResidual;
 
 static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
-                            const float *b, int in_c, int channels, int k, int h, int width) {
+                            const float *b, int in_c, int channels, int k, int h, int width, int dense) {
     int depth = in_c*k*k;
     cl_int status = CL_SUCCESS;
     cl_mem buffers[] = {x, NULL, NULL, out};
@@ -170,7 +172,57 @@ static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
     if (status != CL_SUCCESS) return status;
     buffers[2] = weight_buffer(g, b, channels, &status);
     if (status != CL_SUCCESS) return status;
-    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, 1, 0);
+    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, 1, dense);
+}
+
+// After a resource failure, drain any submitted work before retrying through
+// the operation-by-operation path with a smaller live set.
+static cl_int resident_status(Backend *g, cl_int status) {
+    if (status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
+        status == CL_OUT_OF_HOST_MEMORY) {
+        if (clFinish(g->queue) == CL_SUCCESS) return 1;
+    }
+    return status;
+}
+
+// Keep the expanded activation on the device between the two projections.
+int sdzig_gpu_feed_forward(Backend *g, const float *input, float *output, int tokens,
+                           int dim, const float *w1, const float *b1, const float *w2,
+                           const float *b2) {
+    if (!g->geglu) return 1;
+    int inner = 4*dim;
+    size_t bytes = (size_t)tokens*dim*sizeof(float);
+    cl_int status;
+    // The input is dead after the gate. Reuse its allocation for the result.
+    cl_mem rows = clCreateBuffer(g->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                                 bytes, (void *)input, &status);
+    cl_mem gated = NULL;
+    if (status != CL_SUCCESS) goto done;
+    gated = clCreateBuffer(g->context, CL_MEM_READ_WRITE, 4*bytes, NULL, &status);
+    if (status != CL_SUCCESS) goto done;
+    cl_mem args[] = {rows, NULL, NULL, gated};
+    args[1] = weight_buffer(g, w1, (size_t)2*inner*dim, &status);
+    if (status != CL_SUCCESS) goto done;
+    args[2] = weight_buffer(g, b1, 2*inner, &status);
+    if (status != CL_SUCCESS) goto done;
+    status = bind_buffers(g->geglu, args, 4);
+    if (status != CL_SUCCESS) goto done;
+    int shape[] = {tokens, dim, inner};
+    for (int i = 0; i < 3; ++i) {
+        status = clSetKernelArg(g->geglu, i+4, sizeof(int), &shape[i]);
+        if (status != CL_SUCCESS) goto done;
+    }
+    size_t global[] = {((size_t)tokens+15)/16*16, ((size_t)inner+15)/16*16};
+    size_t local[] = {16, 16};
+    status = clEnqueueNDRangeKernel(g->queue, g->geglu, 2, NULL, global, local, 0, NULL, NULL);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_conv(g, gated, rows, w2, b2, inner, dim, 1, 1, tokens, 1);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, rows, CL_TRUE, 0, bytes, output, 0, NULL, NULL);
+done:
+    if (rows) clReleaseMemObject(rows);
+    if (gated) clReleaseMemObject(gated);
+    return resident_status(g, status);
 }
 
 static cl_int resident_norm(Backend *g, cl_mem x, cl_mem out, const float *w,
@@ -213,14 +265,14 @@ int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
         int channels = i == 0 ? 256 : 128;
         status = resident_norm(g, x, norm, r->norm1_w, r->norm1_b, channels, spatial);
         if (status != CL_SUCCESS) goto done;
-        status = resident_conv(g, norm, temp, r->conv1_w, r->conv1_b, channels, 128, 3, h, w);
+        status = resident_conv(g, norm, temp, r->conv1_w, r->conv1_b, channels, 128, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;
         status = resident_norm(g, temp, norm, r->norm2_w, r->norm2_b, 128, spatial);
         if (status != CL_SUCCESS) goto done;
-        status = resident_conv(g, norm, y, r->conv2_w, r->conv2_b, 128, 128, 3, h, w);
+        status = resident_conv(g, norm, y, r->conv2_w, r->conv2_b, 128, 128, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;
         if (i == 0) {
-            status = resident_conv(g, x, shortcut, r->shortcut_w, r->shortcut_b, 256, 128, 1, h, w);
+            status = resident_conv(g, x, shortcut, r->shortcut_w, r->shortcut_b, 256, 128, 1, h, w, 0);
             if (status != CL_SUCCESS) goto done;
         }
         cl_mem add_args[] = {y, i == 0 ? shortcut : x};
@@ -233,11 +285,5 @@ int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
     status = clEnqueueReadBuffer(g->queue, x, CL_TRUE, 0, n*sizeof(float), output, 0, NULL, NULL);
 done:
     for (int i = 0; i < 5; ++i) if (mem[i]) clReleaseMemObject(mem[i]);
-    // Allow the caller to retry the existing per-operation GPU path when
-    // keeping the whole stage on this device exceeds its available memory.
-    if (status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
-        status == CL_OUT_OF_HOST_MEMORY) {
-        if (clFinish(g->queue) == CL_SUCCESS) return 1;
-    }
-    return status;
+    return resident_status(g, status);
 }

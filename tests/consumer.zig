@@ -41,6 +41,40 @@ fn checkGpuAttention(ctx: *sd.Context) !void {
     }
 }
 
+fn checkGpuFeedForward(ctx: *sd.Context) !void {
+    const gpu = ctx.gpu orelse return;
+    const dispatch = gpu.feed_forward orelse return;
+    const tokens = 19;
+    const dim = 11;
+    const inner = 4 * dim;
+    var input: [tokens * dim]f32 = undefined;
+    var w1: [2 * inner * dim]f32 = undefined;
+    var b1: [2 * inner]f32 = undefined;
+    var w2: [dim * inner]f32 = undefined;
+    var b2: [dim]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(101);
+    for ([_][]f32{ &input, &w1, &b1, &w2, &b2 }) |field|
+        for (field) |*x| {
+            x.* = rng.random().float(f32) - 0.5;
+        };
+    var actual: [tokens * dim]f32 = undefined;
+    const rc = dispatch(gpu.handle, &input, &actual, tokens, dim, &w1, &b1, &w2, &b2);
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+    for (0..tokens) |t| {
+        var proj: [2 * inner]f32 = undefined;
+        for (&proj, 0..) |*v, j| {
+            var sum: f32 = 0;
+            for (0..dim) |k| sum = @mulAdd(f32, input[t * dim + k], w1[j * dim + k], sum);
+            v.* = sum + b1[j];
+        }
+        for (0..dim) |o| {
+            var sum: f32 = 0;
+            for (0..inner) |k| sum = @mulAdd(f32, proj[k] * sd.math.geluExact(proj[inner + k]), w2[o * inner + k], sum);
+            try std.testing.expectApproxEqAbs(sum + b2[o], actual[t * dim + o], 2e-6);
+        }
+    }
+}
+
 // Check that sharing across guidance branches preserves both predictions.
 fn checkGuidedPair(ctx: *sd.Context) !void {
     const allocator = ctx.allocator;
@@ -138,6 +172,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 defer allocator.free(original);
                 for (resident, original) |a, b| try std.testing.expect(@abs(@as(i16, a) - b) <= 1);
             }
+            try checkGpuFeedForward(&ctx);
         } else try checkGuidedPair(&ctx);
     }
     try std.testing.expectEqual(counts.allocated_bytes, counts.freed_bytes);

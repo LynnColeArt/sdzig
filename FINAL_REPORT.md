@@ -22,6 +22,35 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### Feed-forward data flow and temporary storage, December 8
+
+We tested FP32 SD 1.5 at 256×256 with the astronaut prompt, saved starting noise, four DDIM steps, guidance 7.5, 12 Ryzen 5 5600X host threads and one RTX 4070. Every process generated two images on one context. The timer covered the public generation call through RGB8 and included lazy work on the first image. Each Zig GPU variant ran in three fresh processes on the same workstation. The previous build was `b48019a`.
+
+| Cumulative change | Median first image | Median repeat | All three repeats |
+|---|---:|---:|---|
+| Previous OpenCL build | 13.272 s | 9.008 s | 9.209, 8.569, 9.008 s |
+| CLIP projections share each weight load across eight tokens | 12.355 s | 7.332 s | 7.332, 7.718, 7.224 s |
+| Keep GEGLU and its output projection on the GPU | 10.657 s | 5.808 s | 5.576, 6.317, 5.808 s |
+| Reuse host temporaries between UNet blocks | 9.853 s | 5.034 s | 5.034, 5.058, 4.851 s |
+
+The GEGLU kernel folds the two halves of the input projection and the gate into one producer. At each of the 16 feed-forward sites, this removes the download of eight values per token channel and the upload of four. Summing the actual SD 1.5 shapes over both guidance branches and four steps removes **1,108,869,120 bytes** of activation transfers per image. This count excludes weights and biases. Across the two-image processes, median Linux minor page faults fell from 3.52 million before temporary storage reuse to 2.84 million after. Peak process RSS for both variants was about 7.24 GiB.
+
+The CLIP-only four-step RGB8 output matched the previous build byte-for-byte. Reusing block storage preserved the preceding GPU variant’s output byte-for-byte. Against the previous build, 99.897% of four-step channel values matched, and the maximum difference was one level out of 255. The OpenCL gate uses the device erf implementation. The host gate uses the project's existing polynomial approximation. At 25 steps, the new GPU output differed from the previous GPU fixture by at most one level (mean absolute difference 0.029). Against the recorded 25-step Diffusers image, RGB correlation was 0.999385 and mean absolute difference was 1.015 levels.
+
+On a second prompt (“a red tram crossing a snowy bridge at dusk”), seed 73, four guided steps at 512×512, the first generation took 34.658 s in the previous build and 24.455 s in the new build using the pipeline’s internal total timer. This was one fresh process per build. The largest RGB8 difference was 1 and the mean was 0.0008 levels.
+
+Fresh CPU and CUDA runs used the same four-step fixture. On CPU, the previous Zig build took 29.568 s first and 26.455 s warm. The revised build took 27.190 s and 24.382 s, with byte-identical CPU images. Diffusers 0.38.0 / PyTorch 2.12.0 took 41.688 s and 41.828 s on the same CPU with 12 threads. Each CPU build had one process and one warm observation. On the RTX 4070, Diffusers took 0.315 s warm with strict FP32 and 0.132 s warm with FP16 (median of three repeats each). CUDA was synchronized at each timing boundary. The new Zig image differed from the newly generated FP32 CUDA image by at most two RGB levels, mean 0.098.
+
+In a separate single-image run, a counter at each plugin entry point summed requested input/output activation bytes and successful blocking readbacks. The instrumented image matched the production output. The first four-step image requested 2,117,267,456 bytes of uploads and 1,630,985,216 bytes of downloads across 1,995 calls (3.49 GiB combined). This is application-level payload and excludes model parameters, driver staging and physical bus transactions. Linear projections accounted for 1,379 MiB, convolutions 1,348 MiB, attention 575 MiB, feed-forward 176 MiB and the resident decoder stage 96 MiB. Keeping the normalized self-attention input, Q/K/V and attention output on-device until the output projection would remove an estimated 831 MiB on this fixture, accounting for the already shared first self-attention at each guidance step.
+
+To repeat the two-image timing, build the plugin and run the benchmark in three fresh processes. Omit the last argument to measure CPU.
+
+```sh
+zig build -Dopencl=true
+zig build benchmark -- /models/sd15 /models/sd15/tokenizer/tokenizer.json \
+    .ref/verified_init_256.f32 "$PWD/zig-out/lib/libsdzig-opencl.so"
+```
+
 ### Resident decoder and shared guidance prefix, December 8
 
 We reused the 256×256 four-step fixture, 12 host threads, ReleaseFast, RTX 4070 and FP32. Three processes per variant each generated two images from identical inputs. Times include generation through RGB8, with setup excluded. The previous GPU path used the convolution and attention plugin from `e9feec5`. The second variant added a resident final VAE decoder stage. The third also shared the prompt-independent UNet prefix and timestep projections between guidance branches.

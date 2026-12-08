@@ -18,6 +18,7 @@ pub const DecoderResidual = extern struct {
     shortcut_w: ?[*]const f32,
     shortcut_b: ?[*]const f32,
 };
+const FeedForward = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, [*]const f32, [*]const f32, [*]const f32, [*]const f32) callconv(.c) c_int;
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
 
 pub const Backend = struct {
@@ -26,6 +27,7 @@ pub const Backend = struct {
     close: Close,
     convolve: Convolve,
     attention: ?Attention = null,
+    feed_forward: ?FeedForward = null,
     decoder_last: ?DecoderLast = null,
     failed: bool = false,
     dispatches: usize = 0,
@@ -38,12 +40,13 @@ pub const Backend = struct {
         const open = lib.lookup(Open, "sdzig_gpu_open") orelse return error.InvalidGpuBackend;
         const close = lib.lookup(Close, "sdzig_gpu_close") orelse return error.InvalidGpuBackend;
         const convolve = lib.lookup(Convolve, "sdzig_gpu_conv") orelse return error.InvalidGpuBackend;
-        const source = @embedFile("gpu/convolution.cl") ++ "\n" ++ @embedFile("gpu/attention.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl");
+        const source = @embedFile("gpu/convolution.cl") ++ "\n" ++ @embedFile("gpu/attention.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");
         return .{
             .lib = lib,
             .handle = open(source) orelse return error.GpuUnavailable,
             .close = close,
             .convolve = convolve,
+            .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
             .attention = lib.lookup(Attention, "sdzig_gpu_attention"),
         };
