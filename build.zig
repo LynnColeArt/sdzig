@@ -89,7 +89,7 @@ pub fn build(b: *std.Build) void {
     bench.root_module.addImport("sd", sd_module);
     const run_bench = b.addRunArtifact(bench);
     if (b.args) |args| run_bench.addArgs(args);
-    b.step("benchmark", "Time the first and repeat four-step SD 1.5 image").dependOn(&run_bench.step);
+    b.step("benchmark", "Time first and repeat SD 1.5 images").dependOn(&run_bench.step);
 
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

@@ -22,6 +22,89 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### stable-diffusion.cpp and Diffusers, December 8
+
+On the RTX 4070, the fastest stable-diffusion.cpp backend tested was Vulkan. With default weight handling it took **0.183 s** warm at 256×256 and four steps, and **1.918 s** at 512×512 and 20 steps. sdzig OpenCL took **4.838 s** and **69.126 s**, respectively. At 512×512 the two warm sdzig calls spent 62.5–62.9 s in guided denoising and 5.9–6.1 s in the VAE. The corresponding stable-diffusion.cpp Vulkan calls spent 1.76–1.77 s sampling and about 0.15 s decoding.
+
+CPU ranking depends on the thread count. At 12 threads sdzig won the four-step test. Using six threads, the physical-core count on this Ryzen 5 5600X and the upstream default, stable-diffusion.cpp fell to **14.008 s** while sdzig took **24.951 s**. Comparing the best settings tested for each gives stable-diffusion.cpp a 1.75× speed advantage.
+
+Both native runtimes used the same SD 1.5 component files (FP16 UNet and CLIP, FP32 VAE), the astronaut prompt, an empty negative prompt, CFG 7.5, seed 42 and the same denoising timestep indices. The C++ driver used the CPU MT19937 generator and supplied its exact Gaussian draws to sdzig. Upstream kept its normal kernel selection and conditioning cache. Its `f32` option requests conversion for eligible weights and allows mixed-precision kernels. sdzig uses FP32. Diffusers 0.38.0 / PyTorch 2.12.0 used explicit dtypes, synchronized CUDA timing and the same 512×512 noise. The earlier 256×256 Diffusers measurements below were **0.315 s** warm in strict FP32 and **0.132 s** in FP16.
+
+Each row used one process and one context with a repeated prompt. Times in seconds include the public generation call through host RGB8, including lazy loads on the first image. Context creation, PPM/PNG writes and comparison are outside the timer. First-image measurements used existing system/driver caches. CPU rows used the official Linux Vulkan distribution's Haswell CPU backend. GPU runs used the official Vulkan release and the Linux amd64 CUDA container binaries, both identifying upstream revision `682da3a`. sdzig ran at `98bba15` with Zig 0.16.0 ReleaseFast. [Upstream source](https://github.com/leejet/stable-diffusion.cpp/tree/682da3a5331d58b9b2a42e5374cfef77227441b7)
+
+| Runtime | Size | First (s) | Warm observations (s) | Warm median (s) |
+|---|---:|---:|---|---:|
+| sdzig CPU, 12 threads | 256² | 26.874 | 24.146, 24.966, 24.451 | **24.451** |
+| stable-diffusion.cpp CPU, 12 threads, default weights | 256² | 39.556 | 35.882, 36.926, 33.626 | **35.882** |
+| stable-diffusion.cpp CPU, 12 threads, f32 weights requested | 256² | 41.321 | 38.664, 35.981, 34.180 | **35.981** |
+| sdzig CPU, 6 threads | 256² | 27.124 | 24.951, 24.968, 24.782 | **24.951** |
+| stable-diffusion.cpp CPU, 6 threads, default weights | 256² | 15.369 | 14.340, 14.008, 13.667 | **14.008** |
+| sdzig OpenCL | 256² | 9.406 | 4.838, 4.896, 4.827 | **4.838** |
+| stable-diffusion.cpp Vulkan, default weights | 256² | 1.505 | 0.184, 0.183, 0.178 | **0.183** |
+| stable-diffusion.cpp Vulkan, f32 weights requested | 256² | 1.781 | 0.223, 0.209, 0.211 | **0.211** |
+| stable-diffusion.cpp CUDA, default weights | 256² | 1.471 | 0.218, 0.215, 0.215 | **0.215** |
+| stable-diffusion.cpp CUDA, f32 weights requested | 256² | 1.700 | 0.253, 0.239, 0.241 | **0.241** |
+| sdzig OpenCL | 512² | 73.693 | 69.027, 69.224 | **69.126** |
+| stable-diffusion.cpp Vulkan, default weights | 512² | 3.243 | 1.916, 1.920 | **1.918** |
+| stable-diffusion.cpp Vulkan, f32 weights requested | 512² | 3.732 | 2.045, 2.091 | **2.068** |
+| stable-diffusion.cpp CUDA, default weights | 512² | 3.400 | 2.005, 2.005 | **2.005** |
+| stable-diffusion.cpp CUDA, f32 weights requested | 512² | 3.688 | 2.228, 2.192 | **2.210** |
+| Diffusers CUDA, FP32 (TF32 disabled) | 512² | 3.737 | 3.592, 3.558 | **3.575** |
+| Diffusers CUDA, FP16 | 512² | 1.669 | 1.186, 1.166 | **1.176** |
+
+#### Why the four-step renders diverged
+
+At 256×256 the raw noise returned by the upstream graph matched the sdzig input byte for byte. The first UNet instead saw differently **scaled** noise. Diffusers initializes its DDIM latent to unit Gaussian noise. Upstream starts in sigma space with `sigma × noise` and scales the model input by `1 / sqrt(1 + sigma²)`. At the first of our four leading timesteps (751) the first UNet input is consequently **0.971741 × noise**. Starting its sigma-space latent at `sqrt(1 + sigma²) × noise` matches the Diffusers input. The four-step schedule also ends differently. The public upstream image options require terminal sigma zero, while the Diffusers configuration uses the first training alpha product, 0.99915. Matching that endpoint uses sigma 0.0291672 and converts the final sigma-space latent to DDIM normalization before decoding.
+
+Only the listed boundaries changed in these upstream Vulkan graph replays. Correlations and mean absolute channel differences use the actual full-resolution RGB8 data and strict FP32 Diffusers as the reference. The 256×256 four-step image is a numerical stress fixture. The 512×512 case shows the same prompt at normal SD 1.5 resolution.
+
+| Runtime or modification | 256², four steps, RGB correlation | Mean absolute channel difference (0–255) |
+|---|---:|---:|
+| sdzig OpenCL | 0.999995 | 0.098 |
+| stable-diffusion.cpp, stock boundaries | 0.464320 | 69.775 |
+| Match only the starting scale | 0.997770 | 3.774 |
+| Match only the final step | 0.464197 | 69.790 |
+| Match both | 0.997780 | 3.769 |
+
+The reverse experiment kept the Diffusers model and kernels fixed and applied the upstream starting and ending conventions in Diffusers. Its image reached **0.992092** correlation with the stock upstream image. In this experiment the two Diffusers latent trajectories had already fallen to 0.8223 correlation after the first guided step. Smaller residual differences persist with matching boundaries. Supplying the exact Diffusers positive and negative embeddings to the aligned graph yielded 0.998155 RGB correlation. Decoding the exact Diffusers final latent with the upstream VAE yielded 0.999983. These checks locate most of the remaining error before decoding. They do not isolate an individual UNet kernel.
+
+At 512×512 and 20 steps the starting multiplier is 0.995914. Stock Vulkan reached 0.963951 correlation with Diffusers. Matching both boundaries raised it to **0.986768**, with a mean absolute error of 2.381 channel levels. sdzig reached **0.999989**, with mean error 0.030. The comparisons cover one prompt and seed.
+
+![Outputs from Diffusers, sdzig and the stable-diffusion.cpp boundary experiments](benchmarks/ddim-boundaries.png)
+
+#### Timing the matched DDIM graph
+
+Replaying the matched graph through the upstream DGL API preserves the GPU speed advantage. It uses the same persistent-context and host RGB8 timing boundaries. These observations come from separate processes from the public image API runs above.
+
+| Vulkan weight setting | Size and steps | First (s) | Warm observations (s) | Warm median (s) |
+|---|---|---:|---|---:|
+| Default | 256², 4 | 1.551 | 0.189, 0.186, 0.191 | **0.189** |
+| f32 requested | 256², 4 | 1.775 | 0.204, 0.200, 0.197 | **0.200** |
+| Default | 512², 20 | 3.380 | 2.019, 2.014 | **2.017** |
+| f32 requested | 512², 20 | 3.672 | 2.094, 2.064 | **2.079** |
+
+To replay on Linux, point `SDCPP_SRC` at the pinned source, `SDCPP_LIB` at the matching extracted backend libraries and `MODEL` at the Diffusers-style SD 1.5 model directory. Build on a system compatible with the upstream binary's runtime libraries. The compiler only needs its public header and the header-only RNG. Loading dynamic backends from their own directory also works for CUDA and CPU. Use the device name reported by the driver.
+
+```sh
+repo="$PWD"
+g++ -std=c++17 -O2 -I"$SDCPP_SRC/include" -I"$SDCPP_SRC/src" \
+  "$repo/tests/bench_sdcpp.cpp" -L"$SDCPP_LIB" -lstable-diffusion \
+  -Wl,--allow-shlib-undefined -o /tmp/bench_sdcpp
+(
+  cd "$SDCPP_LIB" || exit 1
+  export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  /tmp/bench_sdcpp --write-noise 256 /tmp/noise.f32
+  /tmp/bench_sdcpp "$MODEL" Vulkan0 f32 256 4 4 /tmp/upstream.ppm > /tmp/sdcpp.log 2>&1
+  python3 "$repo/tests/sdcpp_ddim_graph.py" /tmp/sdcpp.log both > /tmp/aligned.dgl
+  /tmp/bench_sdcpp --graph /tmp/aligned.dgl 256 4 /tmp/aligned.ppm
+)
+zig build -Dopencl=true
+zig build benchmark -- "$MODEL" "$MODEL/tokenizer/tokenizer.json" /tmp/noise.f32 \
+  "$repo/zig-out/lib/libsdzig-opencl.so" 256 4 4 /tmp/sdzig.ppm
+```
+
+The graph extractor accepts `stock`, `start`, `end` and `both`. Use backend `CPU` for the C++ driver and `cpu` in place of the Zig plugin path for CPU tests. Both benchmark runners default to 12 threads and accept `SDZIG_THREADS=6` for the physical-core comparison. For 512², regenerate the noise at size 512 and use 20 steps and three images.
+
 ### Device-resident UNet self-attention, December 8
 
 The OpenCL path reuses the same projection and attention kernels as the preceding build. It uploads the normalized rows once, keeps Q, K, V and the attention output on the GPU, and reads the final projection once. The existing CPU layer normalization and residual addition sit on either side of this subgraph.
