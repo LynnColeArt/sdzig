@@ -44,6 +44,37 @@ fn checkGpuConvolution(ctx: *sd.Context) !void {
     }
 }
 
+fn checkGpuProjection(ctx: *sd.Context) !void {
+    const gpu = ctx.gpu orelse return;
+    const depth = 96;
+    const channels = 64;
+    var input: [65 * depth]f32 = undefined;
+    var weights: [channels * depth]f32 = undefined;
+    var bias: [channels]f32 = undefined;
+    var output: [65 * channels]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(1280);
+    for ([_][]f32{ &input, &weights, &bias }) |data|
+        for (data) |*v| {
+            v.* = rng.random().float(f32) - 0.5;
+        };
+
+    // Two full token tiles and a partial-tile fallback. Check every output
+    // against the same ascending-depth FP32 dot product, with and without bias.
+    for ([_]usize{ 64, 65 }) |tokens| {
+        for ([_]bool{ true, false }) |use_bias| {
+            const rc = gpu.convolve(gpu.handle, &input, &weights, if (use_bias) &bias else null, &output, 1, @intCast(tokens), depth, channels, 1, 1, 0, 1);
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            for (0..tokens) |t| {
+                for (0..channels) |c| {
+                    var sum: f32 = 0;
+                    for (0..depth) |k| sum = @mulAdd(f32, weights[c * depth + k], input[t * depth + k], sum);
+                    try std.testing.expectEqual(sum + (if (use_bias) bias[c] else 0), output[t * channels + c]);
+                }
+            }
+        }
+    }
+}
+
 // Check both the cross-attention tail and the tiled self-attention path
 // against the single-head CPU implementation.
 fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: usize) !void {
@@ -191,6 +222,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (args.len == 4) {
             try ctx.enableGpu(std.mem.span(args[3]));
             try checkGpuConvolution(&ctx);
+            try checkGpuProjection(&ctx);
             try checkGpuAttention(&ctx, 3, 77);
             try checkGpuAttention(&ctx, 2048, 2048);
             try checkGpuAttention(&ctx, 2049, 2049);

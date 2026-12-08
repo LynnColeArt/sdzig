@@ -86,3 +86,50 @@ __kernel void convolution_3x3_tile(__global const float *input, __global const f
             output[(channel*height + tile_y + row)*width + tile_x + x] = sum[c][row] + bias[channel];
     }
 }
+
+// An 8x8 workgroup multiplies 32 token rows by 32 output-channel rows.
+// Stage 32 input features at a time. The extra float4 separates successive
+// rows in local memory to reduce bank conflicts when lanes read across rows.
+__kernel void projection_32x32(__global const float *input, __global const float *weights,
+                               __global const float *bias, __global float *output,
+                               int tokens, int depth, int channels, int use_bias, int layout) {
+    int x = get_local_id(0), y = get_local_id(1), lane = y*8 + x;
+    int first_token = get_group_id(1)*32, first_channel = get_group_id(0)*32;
+    __local float4 inputs[32][9], filters[32][9];
+    float sum[4][4] = {0};
+    for (int base = 0; base < depth; base += 32) {
+        for (int i = lane; i < 32*8; i += 64) {
+            int row = i/8, k = i%8;
+            inputs[row][k] = vload4(0, input + (size_t)(first_token + row)*depth + base + k*4);
+            filters[row][k] = vload4(0, weights + (size_t)(first_channel + row)*depth + base + k*4);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float4 v = inputs[y + r*8][k];
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float4 w = filters[x + c*8][k];
+                    float a = sum[r][c];
+                    a = fma(w.s0, v.s0, a);
+                    a = fma(w.s1, v.s1, a);
+                    a = fma(w.s2, v.s2, a);
+                    sum[r][c] = fma(w.s3, v.s3, a);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int r = 0; r < 4; ++r) {
+        int token = first_token + y + r*8;
+        for (int c = 0; c < 4; ++c) {
+            int channel = first_channel + x + c*8;
+            size_t index = layout == 3 ? (size_t)channel*tokens + token : (size_t)token*channels + channel;
+            float projected = sum[r][c] + (use_bias ? bias[channel] : 0.f);
+            output[index] = layout >= 2 ? projected + output[index] : projected;
+        }
+    }
+}

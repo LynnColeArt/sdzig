@@ -22,6 +22,55 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 tiled linear projections, December 8
+
+The starting point was `69fc4e3`. Both builds generated FP32 SD 1.5 at 512×512 with the same seed-42 astronaut noise, CFG 7.5 and 20 DDIM steps. Kernel times come from OpenCL events in two separately profiled first images. End-to-end times use uninstrumented plugins.
+
+**Kernel time.** The requested projection multiplies 256 token rows of 1,280 features by 1,280 output-channel weight rows. A sweep of workgroup layouts, tile widths and staging depths compared signed FP32 outputs with the generic kernel. On the requested shape the selected tile averaged 88.6 µs across 15 timed launches after three warm-ups. The generic kernel in that sweep averaged 413.7 µs. The selected workgroup has 8×8 lanes, computes a 32-token × 32-channel output tile, and loads 32 features at a time. It stages four FP32 values per vector load and executes four scalar fused multiply-adds in the original order. Each lane accumulates 16 output values. The store applies the original bias and residual operations.
+
+| 256 tokens, 1,280→1,280 | Calls per image | Baseline GPU time (ms) | Tiled GPU time (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| Plain token-major output | 1,000 | 376.941 | 88.656 | 4.25× |
+| Add token-major residual | 400 | 151.068 | 39.643 | 3.81× |
+| Add channel-major residual | 200 | 75.576 | 18.612 | 4.06× |
+| All three outputs | 1,600 | 603.586 | 146.911 | 4.11× |
+
+The plain projection averaged 376.9 → 88.7 µs per call in the full image. Across all 5,704 ordinary linear projections, including residual adds, GPU time fell from 2.679 s to 0.794 s. Of these, 5,640 used the tile. The 64 projections with 77 text tokens used the generic kernel. GEGLU has its own kernel and is excluded from these totals. [Measurements by shape and output layout](benchmarks/linear-shapes-4070.csv)
+
+**512×512 image time.** The same ReleaseFast executable ran three plugin configurations. The middle configuration enabled the tile only for 256 tokens and 1,280 input and output channels, including its two residual layouts. The production configuration enabled it for aligned projections with at least 64 tokens and all three dimensions divisible by 32. Six fresh processes ran baseline, requested shape only, all eligible shapes, then the reverse order. Each process generated three images on one context with 12 host threads. The first image warmed the context and the next two contributed to the warm means. All 18 images had the same RGB8 hash.
+
+| End-to-end timing (seconds) | Baseline | Requested shape only | All eligible shapes |
+|---|---:|---:|---:|
+| First images | 23.838, 23.551 | 23.190, 23.127 | 22.137, 22.452 |
+| Warm image observations | 19.439, 19.347, 19.268, 19.495 | 18.948, 19.246, 18.700, 18.767 | 17.563, 17.879, 18.090, 17.220 |
+| **Warm image mean** | **19.387** | **18.915** | **17.688** |
+| Warm denoising mean | 13.903 | 13.388 | 12.110 |
+| Warm VAE decode mean | 5.088 | 5.114 | 5.143 |
+
+Tiling the requested shape alone saved 0.472 s per warm image. Enabling the tile across eligible shapes saved 1.699 s per image (8.76% lower latency, 1.10× speedup). These are small workstation samples. Strict-FP32 Diffusers previously measured 3.575 s on this fixture.
+
+**Diffusers parity.** All four RGB8 renders and the 25-step final FP32 latent matched the preceding sdzig build byte-for-byte. RGB errors against the saved Diffusers outputs use the 0–255 scale.
+
+| Fixture | RGB correlation | Mean absolute error | Maximum channel error |
+|---|---:|---:|---:|
+| 512², 20 steps, astronaut / 42 | 0.999989491 | 0.029627 | 2 |
+| 256², 4 steps, astronaut / 42 | 0.999994668 | 0.097844 | 2 |
+| 512×256, 8 steps, tram / 73, negative “fog” | 0.999990951 | 0.079404 | 5 |
+| 256², 25 steps, historical astronaut / 42 | 0.999385097 | 1.014654 | 35 |
+
+All 46 unit tests and the real-weight OpenCL consumer passed. The consumer checked biased and unbiased projections against a scalar FP32 FMA reference for both 64 tokens and a 65-token fallback. A direct comparison at the requested shape matched all 327,680 FP32 output elements for each of six combinations of output layout and bias, including nonzero initial residuals. An injected tiled launch rejection forced a retry through the generic kernel and reproduced the ordinary four-step render.
+
+Reproduce the profile and the production timing from the repository root.
+
+```sh
+zig build -Dopencl=true
+cc -std=c11 -O2 -fPIC -shared tests/profile_opencl.c -lOpenCL -o /tmp/sdzig-profile.so
+zig build benchmark -- "$MODEL" "$MODEL/tokenizer/tokenizer.json" "$NOISE512" /tmp/sdzig-profile.so 512 20 1
+zig build benchmark -- "$MODEL" "$MODEL/tokenizer/tokenizer.json" "$NOISE512" "$PWD/zig-out/lib/libsdzig-opencl.so" 512 20 3
+```
+
+Use the baseline plugin from `69fc4e3` for the original timing. For the restricted comparison, build a copy of the current plugin with the tiled-projection dispatch additionally requiring `pixels == 256 && in_c == 1280 && channels == 1280`. In the profile, group kernel events by the preceding `[opencl-shape]` record, retaining the layout field to distinguish the three output forms.
+
 ### RTX 4070 convolution and projection profile, December 8
 
 A shape-tagged OpenCL event profile ranked all 68 convolution and projection shapes from a complete 512×512 SD 1.5 generation, including the UNet and VAE. Both profiles used seed 42, identical starting noise, the astronaut prompt, CFG 7.5, FP32 and 20 DDIM steps. The baseline was `4390a59`. Device times below sum successful kernel events measured from start to end. Image timing used the ordinary plugin in separate runs.
