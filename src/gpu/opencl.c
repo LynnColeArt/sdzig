@@ -15,6 +15,7 @@ typedef struct {
     cl_program program;
     cl_kernel kernel;
     cl_kernel attention;
+    cl_kernel norm, add;
     Weight *weights;
 } Backend;
 
@@ -26,6 +27,8 @@ void sdzig_gpu_close(Backend *g) {
         clReleaseMemObject(entry->device);
         free(entry);
     }
+    if (g->norm) clReleaseKernel(g->norm);
+    if (g->add) clReleaseKernel(g->add);
     if (g->attention) clReleaseKernel(g->attention);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
@@ -50,6 +53,8 @@ Backend *sdzig_gpu_open(const char *source) {
             g->kernel = clCreateKernel(g->program, "convolution", NULL);
         if (g->kernel) {
             g->attention = clCreateKernel(g->program, "attention", NULL);
+            g->norm = clCreateKernel(g->program, "decoder_norm", NULL);
+            g->add = clCreateKernel(g->program, "decoder_add", NULL);
             return g;
         }
         sdzig_gpu_close(g);
@@ -73,12 +78,32 @@ static cl_mem weight_buffer(Backend *g, const float *host, size_t count, cl_int 
     return entry->device;
 }
 
+static cl_int bind_buffers(cl_kernel kernel, cl_mem *buffers, int count) {
+    for (int i = 0; i < count; ++i) {
+        cl_int status = clSetKernelArg(kernel, i, sizeof(cl_mem), &buffers[i]);
+        if (status != CL_SUCCESS) return status;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int in_c,
+                                  int channels, int k, int stride, int pad, int use_bias, int dense) {
+    int ow = (w + 2*pad - k) / stride + 1;
+    int pixels = ow * ((h + 2*pad - k) / stride + 1);
+    int args[] = {h, w, ow, pixels, in_c*k*k, channels, k, stride, pad, use_bias, dense};
+    cl_int status = bind_buffers(g->kernel, buffers, 4);
+    for (int i = 0; i < 11 && status == CL_SUCCESS; ++i)
+        status = clSetKernelArg(g->kernel, i+4, sizeof(int), &args[i]);
+    if (status != CL_SUCCESS) return status;
+    size_t local[] = {16, 16}, global[] = {((size_t)pixels+15)/16*16, ((size_t)channels+15)/16*16};
+    return clEnqueueNDRangeKernel(g->queue, g->kernel, 2, NULL, global, local, 0, NULL, NULL);
+}
+
 int sdzig_gpu_conv(Backend *g, const float *input, const float *weights, const float *bias,
                    float *out, int h, int w, int in_c, int channels, int k, int stride, int pad, int dense) {
     int ow = (w + 2 * pad - k) / stride + 1;
     int pixels = ow * ((h + 2 * pad - k) / stride + 1);
     int depth = in_c * k * k, use_bias = bias != NULL;
-    int args[] = {h, w, ow, pixels, depth, channels, k, stride, pad, use_bias, dense};
     float zero = 0;
     size_t sizes[] = {(size_t)h*w*in_c, (size_t)depth*channels, bias ? (size_t)channels : 1, (size_t)pixels*channels};
     const float *data[] = {input, weights, bias ? bias : &zero, NULL};
@@ -88,15 +113,8 @@ int sdzig_gpu_conv(Backend *g, const float *input, const float *weights, const f
         cl_mem_flags flags = data[i] ? CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR : CL_MEM_WRITE_ONLY;
         buffers[i] = i == 1 ? weight_buffer(g, weights, sizes[1], &status) : clCreateBuffer(g->context, flags, sizes[i]*sizeof(float), (void *)data[i], &status);
         if (status != CL_SUCCESS) goto done;
-        status = clSetKernelArg(g->kernel, i, sizeof(cl_mem), &buffers[i]);
-        if (status != CL_SUCCESS) goto done;
     }
-    for (int i = 0; i < 11; ++i) {
-        status = clSetKernelArg(g->kernel, i+4, sizeof(int), &args[i]);
-        if (status != CL_SUCCESS) goto done;
-    }
-    size_t local[] = {16, 16}, global[] = {((size_t)pixels+15)/16*16, ((size_t)channels+15)/16*16};
-    status = clEnqueueNDRangeKernel(g->queue, g->kernel, 2, NULL, global, local, 0, NULL, NULL);
+    status = enqueue_convolution(g, buffers, h, w, in_c, channels, k, stride, pad, use_bias, dense);
     if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, buffers[3], CL_TRUE, 0, sizes[3]*sizeof(float), out, 0, NULL, NULL);
 done:
@@ -134,5 +152,92 @@ int sdzig_gpu_attention(Backend *g, const float *q, const float *k, const float 
         status = clEnqueueReadBuffer(g->queue, buffers[3], CL_TRUE, 0, sizes[3], out, 0, NULL, NULL);
 done:
     for (int i = 0; i < 4; ++i) if (buffers[i]) clReleaseMemObject(buffers[i]);
+    return status;
+}
+
+typedef struct {
+    const float *norm1_w, *norm1_b, *conv1_w, *conv1_b;
+    const float *norm2_w, *norm2_b, *conv2_w, *conv2_b;
+    const float *shortcut_w, *shortcut_b;
+} DecoderResidual;
+
+static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
+                            const float *b, int in_c, int channels, int k, int h, int width) {
+    int depth = in_c*k*k;
+    cl_int status = CL_SUCCESS;
+    cl_mem buffers[] = {x, NULL, NULL, out};
+    buffers[1] = weight_buffer(g, w, (size_t)depth*channels, &status);
+    if (status != CL_SUCCESS) return status;
+    buffers[2] = weight_buffer(g, b, channels, &status);
+    if (status != CL_SUCCESS) return status;
+    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, 1, k/2, 1, 0);
+}
+
+static cl_int resident_norm(Backend *g, cl_mem x, cl_mem out, const float *w,
+                            const float *b, int channels, int spatial) {
+    int per_group = channels/32 * spatial;
+    cl_int status = CL_SUCCESS;
+    cl_mem buffers[] = {x, out, NULL, NULL};
+    buffers[2] = weight_buffer(g, w, channels, &status);
+    if (status != CL_SUCCESS) return status;
+    buffers[3] = weight_buffer(g, b, channels, &status);
+    if (status != CL_SUCCESS) return status;
+    status = bind_buffers(g->norm, buffers, 4);
+    if (status != CL_SUCCESS) return status;
+    status = clSetKernelArg(g->norm, 4, sizeof(int), &spatial);
+    if (status != CL_SUCCESS) return status;
+    status = clSetKernelArg(g->norm, 5, sizeof(int), &per_group);
+    if (status != CL_SUCCESS) return status;
+    size_t global = 32*256, local = 256;
+    return clEnqueueNDRangeKernel(g->queue, g->norm, 1, NULL, &global, &local, 0, NULL, NULL);
+}
+
+// Last SD 1.5 decoder stage: 256 -> 128 -> 128 -> 128 channels.
+int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
+                           int w, const DecoderResidual *blocks) {
+    if (!g->norm || !g->add) return CL_INVALID_KERNEL;
+    if (!blocks[0].shortcut_w || !blocks[0].shortcut_b) return CL_INVALID_VALUE;
+    int spatial = h*w;
+    size_t n = (size_t)128*spatial;
+    cl_mem mem[5] = {0};
+    cl_int status;
+    for (int i = 0; i < 5; ++i) {
+        size_t bytes = (i < 2 ? 2*n : n)*sizeof(float);
+        mem[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE | (i == 0 ? CL_MEM_COPY_HOST_PTR : 0),
+                                bytes, i == 0 ? (void *)input : NULL, &status);
+        if (status != CL_SUCCESS) goto done;
+    }
+    cl_mem x = mem[0], norm = mem[1], temp = mem[2], y = mem[3], shortcut = mem[4];
+    for (int i = 0; i < 3; ++i) {
+        const DecoderResidual *r = &blocks[i];
+        int channels = i == 0 ? 256 : 128;
+        status = resident_norm(g, x, norm, r->norm1_w, r->norm1_b, channels, spatial);
+        if (status != CL_SUCCESS) goto done;
+        status = resident_conv(g, norm, temp, r->conv1_w, r->conv1_b, channels, 128, 3, h, w);
+        if (status != CL_SUCCESS) goto done;
+        status = resident_norm(g, temp, norm, r->norm2_w, r->norm2_b, 128, spatial);
+        if (status != CL_SUCCESS) goto done;
+        status = resident_conv(g, norm, y, r->conv2_w, r->conv2_b, 128, 128, 3, h, w);
+        if (status != CL_SUCCESS) goto done;
+        if (i == 0) {
+            status = resident_conv(g, x, shortcut, r->shortcut_w, r->shortcut_b, 256, 128, 1, h, w);
+            if (status != CL_SUCCESS) goto done;
+        }
+        cl_mem add_args[] = {y, i == 0 ? shortcut : x};
+        status = bind_buffers(g->add, add_args, 2);
+        if (status != CL_SUCCESS) goto done;
+        status = clEnqueueNDRangeKernel(g->queue, g->add, 1, NULL, &n, NULL, 0, NULL, NULL);
+        if (status != CL_SUCCESS) goto done;
+        cl_mem swap = x; x = y; y = swap;
+    }
+    status = clEnqueueReadBuffer(g->queue, x, CL_TRUE, 0, n*sizeof(float), output, 0, NULL, NULL);
+done:
+    for (int i = 0; i < 5; ++i) if (mem[i]) clReleaseMemObject(mem[i]);
+    // Allow the caller to retry the existing per-operation GPU path when
+    // keeping the whole stage on this device exceeds its available memory.
+    if (status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
+        status == CL_OUT_OF_HOST_MEMORY) {
+        if (clFinish(g->queue) == CL_SUCCESS) return 1;
+    }
     return status;
 }

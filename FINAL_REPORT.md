@@ -22,6 +22,18 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### Resident decoder and shared guidance prefix, December 8
+
+We reused the 256×256 four-step fixture, 12 host threads, ReleaseFast, RTX 4070 and FP32. Three processes per variant each generated two images from identical inputs. Times include generation through RGB8, with setup excluded. The previous GPU path used the convolution and attention plugin from `e9feec5`. The second variant added a resident final VAE decoder stage. The third also shared the prompt-independent UNet prefix and timestep projections between guidance branches.
+
+| GPU path | First image, median | Second image, median | All three second images |
+|---|---:|---:|---|
+| Previous | 15.512 s | 10.433 s | 10.696, 9.974, 10.433 s |
+| Resident decoder | 14.130 s | 9.212 s | 9.199, 9.212, 9.746 s |
+| Resident decoder and shared prefix | 13.773 s | 8.891 s | 8.891, 8.996, 8.625 s |
+
+Sharing the initial cross-attention query and the rest of the prefix saved 40 GPU launches across four guided steps compared with the resident decoder alone. The two guidance implementations yielded byte-identical four-step denoising latents and RGB images with the resident decoder. The new decoder uses parallel reductions for group normalization. Its four-step RGB output differed from the earlier OpenCL image by at most one level per channel. At 25 steps, the maximum channel difference from the previous OpenCL path was also one level and RGB correlation with the recorded Diffusers reference was 0.999356. These numerical checks cover the astronaut fixture.
+
 ### RTX 4070 attention experiment, December 8
 
 On the Ryzen 5 5600X and RTX 4070, we timed two consecutive calls on one context per build. Both used ReleaseFast, 12 CPU threads, the same SD 1.5 weights, the astronaut prompt and initial noise below, 256×256 output, four DDIM steps and guidance 7.5. Timing covered the call through RGB8 generation, including lazy setup on the first call. The repeat used the same prompt. Each cell represents one observation.

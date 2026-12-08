@@ -293,17 +293,7 @@ fn fnv1aBytes(bytes: []const u8) u64 {
     return hash;
 }
 
-fn basicTransformerBlock(
-    scratch: *Scratch,
-    alloc: std.mem.Allocator,
-    x: []const f32, // [seq, dim]
-    seq: usize,
-    dim: usize,
-    ctx: []const f32,
-    text_seq: usize,
-    aw: *AttnW,
-    out: []f32, // [seq, dim]
-) !void {
+fn selfAttention(scratch: *Scratch, x: []const f32, seq: usize, dim: usize, aw: *AttnW, out: []f32) !void {
     @memcpy(out, x);
 
     // --- attn1: self-attention ---
@@ -319,11 +309,16 @@ fn basicTransformerBlock(
     const a1o = try scratch.allocator().alloc(f32, seq * dim);
     linearRows(a1o, a1, seq, dim, dim, aw.a1_out_w, aw.a1_out_b);
     for (out, a1o) |*o, av| o.* += av;
+}
 
-    // --- attn2: cross-attention (K/V from text embeddings) ---
-    const ln2 = try tokenLayerNorm(scratch, out, seq, dim, aw.ln2_w, aw.ln2_b);
-    const q2 = try scratch.allocator().alloc(f32, seq * dim);
-    linearRows(q2, ln2, seq, dim, dim, aw.a2_q, null);
+fn crossQuery(scratch: *Scratch, tokens: []const f32, seq: usize, dim: usize, aw: *AttnW) ![]f32 {
+    const normalized = try tokenLayerNorm(scratch, tokens, seq, dim, aw.ln2_w, aw.ln2_b);
+    const query = try scratch.allocator().alloc(f32, seq * dim);
+    linearRows(query, normalized, seq, dim, dim, aw.a2_q, null);
+    return query;
+}
+
+fn conditionedAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32, seq: usize, dim: usize, ctx: []const f32, text_seq: usize, aw: *AttnW, q2: []const f32) !void {
     // K/V projections depend only on ctx and the (dim, text_seq) shape, both
     // constant across DDIM steps: cache them in the Weights struct instead of
     // recomputing per step (2 x text_seq x 768 x dim MACs saved per block).
@@ -356,19 +351,7 @@ fn basicTransformerBlock(
 
 /// SpatialTransformer forward: residual = x; h = GN(x); h = proj_in(h);
 /// tokens [seq, dim]; BasicTransformerBlock; proj_out; out = h + residual.
-fn spatialTransformer(
-    scratch: *Scratch,
-    alloc: std.mem.Allocator,
-    x: []const f32, // [c, h, w] NCHW
-    c: usize,
-    h: usize,
-    w: usize,
-    ctx: []const f32,
-    text_seq: usize,
-    aw: *AttnW,
-    out: []f32, // [c, h, w]
-) !void {
-    const seq = h * w;
+fn spatialPrefix(scratch: *Scratch, x: []const f32, c: usize, seq: usize, aw: *AttnW) ![]f32 {
     const groups: usize = 32;
     // GN in NCHW
     const g = try scratch.allocator().alloc(f32, c * seq);
@@ -384,7 +367,27 @@ fn spatialTransformer(
     const tok_in = try scratch.allocator().alloc(f32, seq * c);
     linearRows(tok_in, g_t, seq, c, c, aw.proj_in_w, aw.proj_in_b);
     const tok_out = try scratch.allocator().alloc(f32, seq * c);
-    try basicTransformerBlock(scratch, alloc, tok_in, seq, c, ctx, text_seq, aw, tok_out);
+    try selfAttention(scratch, tok_in, seq, c, aw, tok_out);
+    return tok_out;
+}
+
+fn spatialTransformer(
+    scratch: *Scratch,
+    alloc: std.mem.Allocator,
+    x: []const f32, // [c, h, w] NCHW
+    c: usize,
+    h: usize,
+    w: usize,
+    ctx: []const f32,
+    text_seq: usize,
+    aw: *AttnW,
+    shared: ?*const Prefix,
+    out: []f32, // [c, h, w]
+) !void {
+    const seq = h * w;
+    const tok_out = if (shared) |prefix| try scratch.allocator().dupe(f32, prefix.tokens) else try spatialPrefix(scratch, x, c, seq, aw);
+    const query = if (shared) |prefix| prefix.query else try crossQuery(scratch, tok_out, seq, c, aw);
+    try conditionedAttention(scratch, alloc, tok_out, seq, c, ctx, text_seq, aw, query);
     // proj_out: 1x1 conv == per-token linear [c, c] (SIMD via linearRows),
     // then transpose back to NCHW with the residual add.
     const proj_out_t = try scratch.allocator().alloc(f32, seq * c);
@@ -394,6 +397,17 @@ fn spatialTransformer(
             out[o * seq + s] = proj_out_t[s * c + o] + x[o * seq + s];
         }
     }
+}
+
+fn projectTime(allocator: std.mem.Allocator, activated_time_emb: []const f32, rw: *const ResnetW) ![]f32 {
+    const out_c = rw.temb_b.len;
+    const temb_proj = try allocator.alloc(f32, out_c);
+    for (0..out_c) |o| {
+        var acc: f32 = rw.temb_b[o];
+        for (0..1280) |i| acc += activated_time_emb[i] * rw.temb_w[o * 1280 + i];
+        temb_proj[o] = acc;
+    }
+    return temb_proj;
 }
 
 /// ResnetBlock2D (diffusers v0.6.0 order):
@@ -406,7 +420,7 @@ fn resnetForward(
     out_c: usize,
     h: usize,
     w: usize,
-    activated_time_emb: []const f32, // [1280]
+    temb_proj: []const f32,
     rw: *const ResnetW,
     out: []f32, // [out_c, h, w]
 ) !void {
@@ -421,12 +435,6 @@ fn resnetForward(
     const c1 = try scratch.allocator().alloc(f32, out_c * seq);
     conv.conv2d(p1, hbuf, h, w, rw.conv1_w, rw.conv1_b, c1);
     // + time_emb_proj(silu(temb)) broadcast over spatial
-    const temb_proj = try scratch.allocator().alloc(f32, out_c);
-    for (0..out_c) |o| {
-        var acc: f32 = rw.temb_b[o];
-        for (0..1280) |i| acc += activated_time_emb[i] * rw.temb_w[o * 1280 + i];
-        temb_proj[o] = acc;
-    }
     for (0..out_c) |o| {
         const t = temb_proj[o];
         for (0..seq) |s| c1[o * seq + s] += t;
@@ -561,13 +569,24 @@ pub const Capture = struct {
     }
 };
 
-fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture) !void {
+const Prefix = struct {
+    height: usize,
+    width: usize,
+    conv_in: []f32,
+    first_resnet: []f32,
+    tokens: []f32,
+    query: []f32,
+    down_time: [4][2][]f32,
+    mid_time: [2][]f32,
+    up_time: [4][3][]f32,
+};
+
+fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []f32, cap: ?*Capture) !Prefix {
     const latent_n = input.latent.len;
     const side = std.math.sqrt(latent_n / 4);
     const h0 = if (input.shape) |shape| shape.h else side;
     const w0 = if (input.shape) |shape| shape.w else side;
     if (h0 == 0 or w0 == 0 or latent_n % 4 != 0 or latent_n / 4 / h0 != w0 or latent_n / 4 % h0 != 0 or out.len != latent_n) return error.InvalidLatentShape;
-    var skip_shapes: [3][2]usize = undefined;
 
     const time_emb = try scratch.allocator().alloc(f32, 1280);
     try timestepEmbedding(scratch, weights, input.timestep, time_emb);
@@ -576,10 +595,59 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
     for (time_emb) |*value| value.* = math.silu(value.*);
 
     // --- conv_in: 4 -> 320 ---
-    var cur = try scratch.allocator().alloc(f32, 320 * h0 * w0);
+    const cur = try scratch.allocator().alloc(f32, 320 * h0 * w0);
     const p_in = conv.ConvParams{ .in_c = 4, .out_c = 320, .k = 3, .padding = 1 };
     conv.conv2d(p_in, input.latent, h0, w0, weights.conv_in_w, weights.conv_in_b, cur);
     if (cap) |c| try c.record("conv_in", cur);
+
+    var prefix: Prefix = undefined;
+    prefix.height = h0;
+    prefix.width = w0;
+    prefix.conv_in = cur;
+    for (&weights.down_resnets, &prefix.down_time) |*block, *times|
+        for (block, times) |*rw, *dst| {
+            dst.* = try projectTime(scratch.allocator(), time_emb, rw);
+        };
+    for (&weights.mid_resnets, &prefix.mid_time) |*rw, *dst| dst.* = try projectTime(scratch.allocator(), time_emb, rw);
+    for (&weights.up_resnets, &prefix.up_time) |*block, *times|
+        for (block, times) |*rw, *dst| {
+            dst.* = try projectTime(scratch.allocator(), time_emb, rw);
+        };
+    prefix.first_resnet = try scratch.allocator().alloc(f32, cur.len);
+    var temporary = Scratch.init(scratch.arena.child_allocator);
+    defer temporary.deinit();
+    try resnetForward(&temporary, cur, 320, 320, h0, w0, prefix.down_time[0][0], &weights.down_resnets[0][0], prefix.first_resnet);
+    prefix.tokens = try scratch.allocator().dupe(f32, try spatialPrefix(&temporary, prefix.first_resnet, 320, h0 * w0, &weights.down_attn[0][0]));
+    prefix.query = try scratch.allocator().dupe(f32, try crossQuery(&temporary, prefix.tokens, h0 * w0, 320, &weights.down_attn[0][0]));
+    return prefix;
+}
+
+fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture) !void {
+    const prefix = try preparePrefix(scratch, weights, input, out, cap);
+    try forwardConditioned(scratch, weights, alloc, input, out, cap, &prefix);
+}
+
+/// Both guidance branches use the same latent and timestep. Keep common
+/// results until both predictions finish and release each branch's scratch.
+pub fn forwardGuided(allocator: std.mem.Allocator, weights: *Weights, weight_alloc: std.mem.Allocator, input: UnetInput, negative: []const f32, positive_out: []f32, negative_out: []f32) !void {
+    if (negative_out.len != positive_out.len) return error.InvalidLatentShape;
+    var shared = Scratch.init(allocator);
+    defer shared.deinit();
+    const prefix = try preparePrefix(&shared, weights, input, positive_out, null);
+    for ([_][]const f32{ input.text_emb, negative }, [_][]f32{ positive_out, negative_out }) |text, dst| {
+        var branch = Scratch.init(allocator);
+        defer branch.deinit();
+        var conditioned = input;
+        conditioned.text_emb = text;
+        try forwardConditioned(&branch, weights, weight_alloc, conditioned, dst, null, &prefix);
+    }
+}
+
+fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture, prefix: *const Prefix) !void {
+    var cur = prefix.conv_in;
+    const h0 = prefix.height;
+    const w0 = prefix.width;
+    var skip_shapes: [3][2]usize = undefined;
 
     // --- down blocks ---
     // Each down block b: resnet.0 takes the same-resolution input (cur_c) and
@@ -601,7 +669,8 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
         const c = down_channels[block];
         const has_attn = block < 3;
         for (0..2) |rn| {
-            const r_out = try scratch.allocator().alloc(f32, c * cur_h * cur_w);
+            const first = block == 0 and rn == 0;
+            const r_out = if (first) prefix.first_resnet else try scratch.allocator().alloc(f32, c * cur_h * cur_w);
             const in_c = if (rn == 0) cur_c else c;
             // conv_shortcut on down_blocks.{1,2}.resnets.0 (in != out)
             const has_sc = block >= 1 and rn == 0;
@@ -619,13 +688,13 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                 .shortcut_w = if (has_sc) weights.down_resnets[block][rn].shortcut_w else null,
                 .shortcut_b = if (has_sc) weights.down_resnets[block][rn].shortcut_b else null,
             };
-            try resnetForward(scratch, cur, in_c, c, cur_h, cur_w, time_emb, &rw, r_out);
+            if (!first) try resnetForward(scratch, cur, in_c, c, cur_h, cur_w, prefix.down_time[block][rn], &rw, r_out);
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.resnet.{d}", .{ block, rn }), r_out);
             cur = r_out;
             cur_c = c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, c * cur_h * cur_w);
-                try spatialTransformer(scratch, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], a_out);
+                try spatialTransformer(scratch, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], if (first) prefix else null, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.attn.{d}", .{ block, rn }), a_out);
                 cur = a_out;
                 // v0.6.0 stores hidden_states AFTER resnet+attention as the skip.
@@ -655,15 +724,15 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
     // --- mid block: resnet0 -> attn -> resnet1 (at 8x8, 1280ch) ---
     const mid_c: usize = 1280;
     const m0 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, time_emb, &weights.mid_resnets[0], m0);
+    try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[0], &weights.mid_resnets[0], m0);
     if (cap) |cp| try cp.record("mid.resnet.0", m0);
     cur = m0;
     const ma = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try spatialTransformer(scratch, alloc, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, ma);
+    try spatialTransformer(scratch, alloc, cur, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, null, ma);
     if (cap) |cp| try cp.record("mid.attn", ma);
     cur = ma;
     const m1 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-    try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, time_emb, &weights.mid_resnets[1], m1);
+    try resnetForward(scratch, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[1], &weights.mid_resnets[1], m1);
     if (cap) |cp| try cp.record("mid.resnet.1", m1);
     cur = m1;
 
@@ -715,13 +784,13 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                 .shortcut_w = weights.up_resnets[ub][rn].shortcut_w,
                 .shortcut_b = weights.up_resnets[ub][rn].shortcut_b,
             };
-            try resnetForward(scratch, cur, concat_c, out_c, up_h, up_w, time_emb, &rw, r_out);
+            try resnetForward(scratch, cur, concat_c, out_c, up_h, up_w, prefix.up_time[ub][rn], &rw, r_out);
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.resnet.{d}", .{ ub, rn }), r_out);
             cur = r_out;
             up_c = out_c;
             if (has_attn) {
                 const a_out = try scratch.allocator().alloc(f32, out_c * up_h * up_w);
-                try spatialTransformer(scratch, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], a_out);
+                try spatialTransformer(scratch, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], null, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.attn.{d}", .{ ub, rn }), a_out);
                 cur = a_out;
             }

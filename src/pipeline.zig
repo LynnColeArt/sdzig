@@ -262,32 +262,14 @@ pub const Context = struct {
             const prev_t_idx: usize = if (t_idx >= step_ratio) t_idx - step_ratio else sampler_mod.num_train_timesteps; // >= n triggers final_alpha_cumprod
             const ts = std.Io.Timestamp.now(self.io, .real);
             if (use_cfg) {
-                // Conditional pass
-                {
-                    const input = unet_mod.UnetInput{
-                        .latent = x,
-                        .shape = .{ .h = latent_h, .w = latent_w },
-                        .timestep = @floatFromInt(t_idx),
-                        .text_emb = text_emb,
-                        .text_seq = tokenizer_mod.Tokenizer.context_length,
-                    };
-                    var step_scratch = unet_mod.Scratch.init(self.allocator);
-                    defer step_scratch.deinit();
-                    try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, out_buf);
-                }
-                // Unconditional pass (empty prompt)
-                {
-                    const input = unet_mod.UnetInput{
-                        .latent = x,
-                        .shape = .{ .h = latent_h, .w = latent_w },
-                        .timestep = @floatFromInt(t_idx),
-                        .text_emb = uncond_emb.?,
-                        .text_seq = tokenizer_mod.Tokenizer.context_length,
-                    };
-                    var step_scratch = unet_mod.Scratch.init(self.allocator);
-                    defer step_scratch.deinit();
-                    try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, eps_uncond);
-                }
+                const input = unet_mod.UnetInput{
+                    .latent = x,
+                    .shape = .{ .h = latent_h, .w = latent_w },
+                    .timestep = @floatFromInt(t_idx),
+                    .text_emb = text_emb,
+                    .text_seq = tokenizer_mod.Tokenizer.context_length,
+                };
+                try unet_mod.forwardGuided(self.allocator, uw, self.weight_arena.allocator(), input, uncond_emb.?, out_buf, eps_uncond);
                 // Combine: eps = eps_uncond + scale * (eps_cond - eps_uncond)
                 const scale = opts.guidance_scale;
                 for (out_buf, eps_uncond) |*ec, eu| ec.* = eu + scale * (ec.* - eu);

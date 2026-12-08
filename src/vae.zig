@@ -415,6 +415,34 @@ pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const 
     const up_out_c = [4]usize{ 512, 512, 256, 128 };
     for (0..4) |ub| {
         const out_c = up_out_c[ub];
+        if (ub == 3 and cap == null) {
+            if (@import("gpu.zig").active) |gpu| if (gpu.decoder_last) |dispatch| {
+                const result = try scratch.allocator().alloc(f32, out_c * ch * cw);
+                var blocks: [3]@import("gpu.zig").DecoderResidual = undefined;
+                for (weights.dec_resnets[ub], &blocks) |rw, *dst| {
+                    dst.* = .{
+                        .norm1_w = rw.gn1_w.ptr,
+                        .norm1_b = rw.gn1_b.ptr,
+                        .conv1_w = rw.conv1_w.ptr,
+                        .conv1_b = rw.conv1_b.ptr,
+                        .norm2_w = rw.gn2_w.ptr,
+                        .norm2_b = rw.gn2_b.ptr,
+                        .conv2_w = rw.conv2_w.ptr,
+                        .conv2_b = rw.conv2_b.ptr,
+                        .shortcut_w = if (rw.shortcut_w) |weight| weight.ptr else null,
+                        .shortcut_b = if (rw.shortcut_b) |b| b.ptr else null,
+                    };
+                }
+                const status = dispatch(gpu.handle, cur.ptr, result.ptr, @intCast(ch), @intCast(cw), &blocks);
+                if (status == 0) {
+                    gpu.dispatches += 16;
+                    cur = result;
+                    break;
+                }
+                if (status != 1) return error.GpuDispatchFailed;
+                scratch.allocator().free(result);
+            };
+        }
         for (0..3) |rn| {
             const in_c = if (rn == 0) (if (ub == 0) 512 else up_out_c[ub - 1]) else out_c;
             const r = try scratch.allocator().alloc(f32, out_c * ch * cw);

@@ -41,6 +41,35 @@ fn checkGpuAttention(ctx: *sd.Context) !void {
     }
 }
 
+// Check that sharing across guidance branches preserves both predictions.
+fn checkGuidedPair(ctx: *sd.Context) !void {
+    const allocator = ctx.allocator;
+    var embeddings = sd.unet.Scratch.init(allocator);
+    defer embeddings.deinit();
+    const positive = try ctx.embedPrompt(&embeddings, "a red car");
+    const negative = try ctx.embedPrompt(&embeddings, "cloudy");
+    var noise: [4 * 5 * 7]f32 = undefined;
+    for (&noise, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)));
+    var pair: [2][noise.len]f32 = undefined;
+    const weights = ctx.cached_unet_weights.?;
+    var input = sd.unet.UnetInput{
+        .latent = &noise,
+        .timestep = 501,
+        .shape = .{ .h = 5, .w = 7 },
+        .text_emb = positive,
+        .text_seq = 77,
+    };
+    try sd.unet.forwardGuided(allocator, weights, ctx.weight_arena.allocator(), input, negative, &pair[0], &pair[1]);
+    for ([_][]const f32{ positive, negative }, &pair) |text, *actual| {
+        input.text_emb = text;
+        var branch = sd.unet.Scratch.init(allocator);
+        defer branch.deinit();
+        var expected: [noise.len]f32 = undefined;
+        try sd.unet.forward(&branch, weights, ctx.weight_arena.allocator(), input, &expected);
+        try std.testing.expectEqualSlices(f32, &expected, actual);
+    }
+}
+
 const Progress = struct {
     calls: usize = 0,
     cancel: bool = false,
@@ -98,7 +127,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const live = counts.allocated_bytes - counts.freed_bytes;
             if (iteration == 0) warm_bytes = live else try std.testing.expectEqual(warm_bytes, live);
         }
-        if (ctx.gpu) |backend| try std.testing.expect(backend.dispatches > 0);
+        if (ctx.gpu) |*backend| {
+            try std.testing.expect(backend.dispatches > 0);
+            if (backend.decoder_last != null) {
+                options.progress_callback = null;
+                const resident = try ctx.text2img("a red car", options);
+                defer allocator.free(resident);
+                backend.decoder_last = null;
+                const original = try ctx.text2img("a red car", options);
+                defer allocator.free(original);
+                for (resident, original) |a, b| try std.testing.expect(@abs(@as(i16, a) - b) <= 1);
+            }
+        } else try checkGuidedPair(&ctx);
     }
     try std.testing.expectEqual(counts.allocated_bytes, counts.freed_bytes);
     std.debug.print("Native consumer passed, all host allocations released.\n", .{});
