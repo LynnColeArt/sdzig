@@ -14,7 +14,7 @@ typedef struct {
     cl_command_queue queue;
     cl_program program;
     cl_kernel kernel;
-    cl_kernel attention;
+    cl_kernel attention, tiled_attention;
     cl_kernel norm, add, geglu;
     Weight *weights;
 } Backend;
@@ -30,6 +30,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->geglu) clReleaseKernel(g->geglu);
     if (g->norm) clReleaseKernel(g->norm);
     if (g->add) clReleaseKernel(g->add);
+    if (g->tiled_attention) clReleaseKernel(g->tiled_attention);
     if (g->attention) clReleaseKernel(g->attention);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
@@ -54,6 +55,7 @@ Backend *sdzig_gpu_open(const char *source) {
             g->kernel = clCreateKernel(g->program, "convolution", NULL);
         if (g->kernel) {
             g->attention = clCreateKernel(g->program, "attention", NULL);
+            g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
             g->norm = clCreateKernel(g->program, "decoder_norm", NULL);
             g->add = clCreateKernel(g->program, "decoder_add", NULL);
             g->geglu = clCreateKernel(g->program, "geglu", NULL);
@@ -126,6 +128,19 @@ done:
 
 static cl_int enqueue_attention(Backend *g, cl_mem *buffers, int queries, int keys,
                                 int heads, int width, float scale) {
+    if (g->tiled_attention && width == 40 && queries == keys && keys >= 256 && keys % 32 == 0) {
+        cl_kernel kernel = g->tiled_attention;
+        cl_int status = bind_buffers(kernel, buffers, 4);
+        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(int), &keys);
+        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 5, sizeof(int), &heads);
+        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 6, sizeof(float), &scale);
+        if (status != CL_SUCCESS) return status;
+        size_t local[] = {32, 4}, global[] = {(size_t)queries / 16 * 32, (size_t)heads * 4};
+        status = clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
+        if (status != CL_OUT_OF_RESOURCES && status != CL_INVALID_WORK_GROUP_SIZE &&
+            status != CL_INVALID_WORK_ITEM_SIZE) return status;
+        // The row kernel fits devices with a smaller workgroup resource limit.
+    }
     cl_int status = bind_buffers(g->attention, buffers, 4);
     if (status != CL_SUCCESS) return status;
     int args[] = {keys, heads, width};

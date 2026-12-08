@@ -1,0 +1,210 @@
+backend,measurement,operation,shape,calls_per_guided_step,ms_per_guided_step
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=4096 keys=4096 heads=8 head_width=40,9.0,628.157264
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=1024 keys=1024 heads=8 head_width=80,10.0,78.981104
+sdzig OpenCL baseline,OpenCL kernel event,geglu,,32.0,54.206544
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=16 width=16 in=1280 out=1280 kernel=3 dense=0,16.0,53.907264
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=320 out=320 kernel=3 dense=0,14.0,43.255856
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=640 out=640 kernel=3 dense=0,14.0,43.039264
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=640 out=320 kernel=3 dense=0,4.0,30.620864
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=16 width=16 in=2560 out=1280 kernel=3 dense=0,4.0,30.07096
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=256 in=1280 out=1280 kernel=1 dense=1,80.0,30.035664
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=1024 in=640 out=640 kernel=1 dense=1,80.0,29.451456
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=640 out=640 kernel=3 dense=0,2.0,28.662192
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=1280 out=1280 kernel=3 dense=0,2.0,27.972496
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=8 width=8 in=1280 out=1280 kernel=3 dense=0,22.0,27.615456
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=4096 in=320 out=320 kernel=1 dense=1,74.0,27.18912
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=960 out=320 kernel=3 dense=0,2.0,22.071104
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=1920 out=640 kernel=3 dense=0,2.0,21.046656
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=8 width=8 in=2560 out=1280 kernel=3 dense=0,6.0,15.716128
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=1280 out=640 kernel=3 dense=0,2.0,14.862752
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=256 in=5120 out=1280 kernel=1 dense=1,10.0,14.791216
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=1024 in=2560 out=640 kernel=1 dense=1,10.0,14.39256
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=4096 in=1280 out=320 kernel=1 dense=1,10.0,14.227088
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=4096 keys=77 heads=8 head_width=40,10.0,11.823824
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=16 width=16 in=1920 out=1280 kernel=3 dense=0,2.0,11.507632
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=960 out=640 kernel=3 dense=0,2.0,10.806768
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=256 keys=256 heads=8 head_width=160,10.0,8.062912
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=1024 keys=77 heads=8 head_width=80,10.0,5.352496
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=16 width=16 in=640 out=1280 kernel=3 dense=0,2.0,3.482736
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=320 out=640 kernel=3 dense=0,2.0,3.375408
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=16 width=16 in=2560 out=1280 kernel=1 dense=0,4.0,3.153152
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=640 out=320 kernel=1 dense=0,4.0,3.035264
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=256 keys=77 heads=8 head_width=160,10.0,2.5728
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=1920 out=640 kernel=1 dense=0,2.0,2.302272
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=960 out=320 kernel=1 dense=0,2.0,2.250624
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=64 in=1280 out=1280 kernel=1 dense=1,16.0,2.066192
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=8 width=8 in=2560 out=1280 kernel=1 dense=0,6.0,1.640896
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=1280 out=640 kernel=1 dense=0,2.0,1.523232
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=16 width=16 in=1920 out=1280 kernel=1 dense=0,2.0,1.187152
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=960 out=640 kernel=1 dense=0,2.0,1.143488
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=1 width=64 in=5120 out=1280 kernel=1 dense=1,2.0,1.02312
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=320 out=4 kernel=3 dense=0,2.0,0.428032
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=16 width=16 in=640 out=1280 kernel=1 dense=0,2.0,0.406992
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=32 width=32 in=320 out=640 kernel=1 dense=0,2.0,0.395648
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=64 keys=77 heads=8 head_width=160,2.0,0.140544
+sdzig OpenCL baseline,OpenCL kernel event,attention,queries=64 keys=64 heads=8 head_width=160,2.0,0.12032
+sdzig OpenCL baseline,OpenCL kernel event,convolution,height=64 width=64 in=4 out=320 kernel=3 dense=0,1.0,0.071168
+sdzig OpenCL tiled,OpenCL kernel event,attention_tile40,queries=4096 keys=4096 heads=8 head_width=40,9.0,106.55264
+sdzig OpenCL tiled,OpenCL kernel event,attention,queries=1024 keys=1024 heads=8 head_width=80,10.0,79.903072
+sdzig OpenCL tiled,OpenCL kernel event,geglu,,32.0,54.55992
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=16 width=16 in=1280 out=1280 kernel=3 dense=0,16.0,53.191616
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=640 out=640 kernel=3 dense=0,14.0,43.868464
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=320 out=320 kernel=3 dense=0,14.0,43.801584
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=256 in=1280 out=1280 kernel=1 dense=1,80.0,30.41824
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=1024 in=640 out=640 kernel=1 dense=1,80.0,29.549744
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=16 width=16 in=2560 out=1280 kernel=3 dense=0,4.0,29.365488
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=640 out=320 kernel=3 dense=0,4.0,28.811264
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=640 out=640 kernel=3 dense=0,2.0,28.404048
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=1280 out=1280 kernel=3 dense=0,2.0,27.845136
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=8 width=8 in=1280 out=1280 kernel=3 dense=0,22.0,27.672048
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=4096 in=320 out=320 kernel=1 dense=1,74.0,27.25
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=1920 out=640 kernel=3 dense=0,2.0,21.09648
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=960 out=320 kernel=3 dense=0,2.0,21.000784
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=8 width=8 in=2560 out=1280 kernel=3 dense=0,6.0,15.37648
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=256 in=5120 out=1280 kernel=1 dense=1,10.0,14.903408
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=1024 in=2560 out=640 kernel=1 dense=1,10.0,14.430976
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=4096 in=1280 out=320 kernel=1 dense=1,10.0,14.245568
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=1280 out=640 kernel=3 dense=0,2.0,14.18944
+sdzig OpenCL tiled,OpenCL kernel event,attention,queries=4096 keys=77 heads=8 head_width=40,10.0,11.848512
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=960 out=640 kernel=3 dense=0,2.0,10.773536
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=16 width=16 in=1920 out=1280 kernel=3 dense=0,2.0,10.629312
+sdzig OpenCL tiled,OpenCL kernel event,attention,queries=256 keys=256 heads=8 head_width=160,10.0,8.108256
+sdzig OpenCL tiled,OpenCL kernel event,attention,queries=1024 keys=77 heads=8 head_width=80,10.0,5.344544
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=16 width=16 in=640 out=1280 kernel=3 dense=0,2.0,3.525216
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=320 out=640 kernel=3 dense=0,2.0,3.384384
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=16 width=16 in=2560 out=1280 kernel=1 dense=0,4.0,3.17048
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=640 out=320 kernel=1 dense=0,4.0,3.021184
+sdzig OpenCL tiled,OpenCL kernel event,attention,queries=256 keys=77 heads=8 head_width=160,10.0,2.579888
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=1920 out=640 kernel=1 dense=0,2.0,2.277616
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=960 out=320 kernel=1 dense=0,2.0,2.258176
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=64 in=1280 out=1280 kernel=1 dense=1,16.0,2.068816
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=8 width=8 in=2560 out=1280 kernel=1 dense=0,6.0,1.641904
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=1280 out=640 kernel=1 dense=0,2.0,1.523232
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=16 width=16 in=1920 out=1280 kernel=1 dense=0,2.0,1.188704
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=960 out=640 kernel=1 dense=0,2.0,1.151184
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=1 width=64 in=5120 out=1280 kernel=1 dense=1,2.0,1.029104
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=320 out=4 kernel=3 dense=0,2.0,0.461392
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=16 width=16 in=640 out=1280 kernel=1 dense=0,2.0,0.40776
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=32 width=32 in=320 out=640 kernel=1 dense=0,2.0,0.3988
+sdzig OpenCL tiled,OpenCL kernel event,attention,queries=64 keys=77 heads=8 head_width=160,2.0,0.141664
+sdzig OpenCL tiled,OpenCL kernel event,attention,queries=64 keys=64 heads=8 head_width=160,2.0,0.119728
+sdzig OpenCL tiled,OpenCL kernel event,convolution,height=64 width=64 in=4 out=320 kernel=3 dense=0,1.0,0.071824
+stable-diffusion.cpp CUDA,Nsight kernel,"void conv2d_implicit_gemm_f16<(int)3, (int)3, (bool)1>(const __half *, const __half *, float *, conv_params, int)",,52.0,28.104374
+stable-diffusion.cpp CUDA,Nsight kernel,"void k_bin_bcast<&op_add, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)",,379.0,8.022692
+stable-diffusion.cpp CUDA,Nsight kernel,"void sd_fattn_cute::kernel<(int)64, (int)64, (int)64, (bool)1, (int)4, (bool)0>(sd_fattn_cute::Params)",,5.0,6.703243
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_h16816gemm_256x128_ldg8_stages_32x3_tn,,86.0,6.525325
+stable-diffusion.cpp CUDA,Nsight kernel,"void cpy_scalar<&cpy_1_scalar<float, float>>(const char *, char *, long, long, long, long, long, long, long, long, long, long, long, long, long, long, long)",,122.0,4.276212
+stable-diffusion.cpp CUDA,Nsight kernel,"void convert_unary_cont_vec4<__half, float>(const void *, T2 *, long)",,160.0,2.988369
+stable-diffusion.cpp CUDA,Nsight kernel,"pad_f32(const float *, unsigned long, unsigned long, unsigned long, unsigned long, float *, int, int, int, int, int, int, int, int, int, int, int, int, bool)",,30.0,2.864308
+stable-diffusion.cpp CUDA,Nsight kernel,"void convert_unary_cont_vec4<float, __half>(const void *, T2 *, long)",,206.0,2.47059
+stable-diffusion.cpp CUDA,Nsight kernel,"void unary_gated_op_kernel<&op_gelu, float>(const T2 *, const T2 *, T2 *, long, long, long, long)",,16.0,2.306433
+stable-diffusion.cpp CUDA,Nsight kernel,"void group_norm_f32<(int)1024>(const float *, float *, int, int, float)",,61.0,1.516346
+stable-diffusion.cpp CUDA,Nsight kernel,"void k_bin_bcast<&op_mul, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)",,109.0,1.314154
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_h16816gemm_128x128_ldg8_stages_32x5_tn,,35.0,1.220052
+stable-diffusion.cpp CUDA,Nsight kernel,"conv2d_pad_f16(const float *, __half *, int, int, int, int, int, int, int)",,52.0,0.898174
+stable-diffusion.cpp CUDA,Nsight kernel,"void flash_attn_ext_f16<(int)64, (int)64, (int)64, (int)1, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",,5.0,0.84641
+stable-diffusion.cpp CUDA,Nsight kernel,"void flash_attn_ext_f16<(int)80, (int)80, (int)64, (int)1, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",,10.0,0.669528
+stable-diffusion.cpp CUDA,Nsight kernel,"void concat_cont<unsigned int, (int)2>(const T1 *, const T1 *, T1 *, long, long, long, long, long, long, long, unsigned long, unsigned long, unsigned long)",,12.0,0.502948
+stable-diffusion.cpp CUDA,Nsight kernel,"void copy_to_half<float>(const char *, __half *, long, long, long, long, unsigned long, unsigned long, unsigned long, float)",,17.0,0.476028
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_s16816gemm_fp16_128x128_ldg8_stages_32x5_nn,,20.0,0.45997
+stable-diffusion.cpp CUDA,Nsight kernel,void cutlass::Kernel<cutlass_80_tensorop_s16816gemm_f16_128x128_32x4_nn_align8>(T1::Params),,14.0,0.449448
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_s16816gemm_fp16_128x64_ldg8_nn,,20.0,0.42241
+stable-diffusion.cpp CUDA,Nsight kernel,void cutlass::Kernel<cutlass_80_tensorop_s16816gemm_f16_64x128_32x6_nn_align8>(T1::Params),,22.0,0.416714
+stable-diffusion.cpp CUDA,Nsight kernel,"void unary_op_kernel<&op_silu, float>(const T2 *, T2 *, int)",,68.0,0.410293
+stable-diffusion.cpp CUDA,Nsight kernel,"conv2d_reduce_split_k(const float *, float *, int, int, int)",,39.0,0.406716
+stable-diffusion.cpp CUDA,Nsight kernel,"void norm_f32<(int)32>(const float *, float *, int, int, int, long, long, long, float)",,30.0,0.393723
+stable-diffusion.cpp CUDA,Nsight kernel,"void cpy_scalar_contiguous<float, __half>(const char *, char *, long)",,32.0,0.353048
+stable-diffusion.cpp CUDA,Nsight kernel,"void sd_fattn_cute::kernel<(int)64, (int)64, (int)192, (bool)0, (int)4, (bool)0>(sd_fattn_cute::Params)",,12.0,0.340894
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_s1688gemm_fp16_256x64_ldg8_stages_32x1_nn,,6.0,0.284431
+stable-diffusion.cpp CUDA,Nsight kernel,"void norm_f32<(int)1024>(const float *, float *, int, int, int, long, long, long, float)",,18.0,0.277377
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_s16816gemm_fp16_128x128_ldg8_stages_64x3_nn,,6.0,0.230911
+stable-diffusion.cpp CUDA,Nsight kernel,"void mul_mat_vec_f<__half, __half, (int)1, (int)224, (bool)1, (bool)0>(const T1 *, const float *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, uint3, int, int, int, uint3, int, int, int, uint3, int, int, int, int)",,23.0,0.202365
+stable-diffusion.cpp CUDA,Nsight kernel,"k_compute_batched_ptrs(const void *, const void *, char *, const void **, void **, long, long, long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, long, long)",,160.0,0.161716
+stable-diffusion.cpp CUDA,Nsight kernel,"void sd_cuda::sd_affine_cuda::cast_strided<(bool)0>(const float *, __half2 *, long, long, long, long, long, long, long, float)",,32.0,0.143543
+stable-diffusion.cpp CUDA,Nsight kernel,"upscale_f32(const float *, float *, int, int, int, int, int, int, int, int, float, float, float, float)",,3.0,0.134023
+stable-diffusion.cpp CUDA,Nsight kernel,"void flash_attn_stream_k_fixup_general<(int)80, (int)64, (int)1>(float *, const float2 *, int, int, int, int, uint3, uint3, uint3, uint3)",,10.0,0.120076
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_h16816gemm_64x64_ldg8_stages_64x6_tn,,20.0,0.117534
+stable-diffusion.cpp CUDA,Nsight kernel,"void cpy_scalar_transpose<float>(const char *, char *, long, long, long, long, long, long, long, long, long, long, long, long, long, long, long)",,16.0,0.117196
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_h16816gemm_64x128_ldg8_stages_32x6_tn,,7.0,0.115039
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_h16816gemm_128x64_ldg8_stages_32x6_tn,,12.0,0.114697
+stable-diffusion.cpp CUDA,Nsight kernel,ampere_s16816gemm_fp16_128x64_ldg8_stages_32x6_nn,,4.0,0.04756
+stable-diffusion.cpp CUDA,Nsight kernel,"void flash_attn_stream_k_fixup_general<(int)64, (int)64, (int)1>(float *, const float2 *, int, int, int, int, uint3, uint3, uint3, uint3)",,5.0,0.028562
+stable-diffusion.cpp CUDA,Nsight kernel,"void splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)1, (bool)0, (bool)0>(cublasSplitKParams<T6>, const T4 *, const T5 *, T5 *, const T6 *, const T6 *, const T7 *, const T4 *, T7 *, void *, long, T6 *, int *)",,10.0,0.021482
+stable-diffusion.cpp CUDA,Nsight kernel,"void mul_mat_vec_f<__half, __half, (int)1, (int)160, (bool)1, (bool)0>(const T1 *, const float *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, uint3, int, int, int, uint3, int, int, int, uint3, int, int, int, int)",,1.0,0.005414
+stable-diffusion.cpp CUDA,Nsight kernel,"void scale_f32<float>(const T1 *, T1 *, float, float, unsigned int, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int)",,1.0,0.000995
+stable-diffusion.cpp CUDA,Nsight kernel,"timestep_embedding_f32(const float *, float *, int, int, int)",,1.0,0.000843
+stable-diffusion.cpp Vulkan,ggml graph operation,ADD,,384.0,11.085725
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(40,16,4096,1),  q(40,4096,16,1),  k(40,4096,16,1),  v(40,4096,16,1),  m(0,0,0,0)",,5.0,6.130022
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=11520, N=N*OW*OH=512",,7.0,4.590336
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=2880, N=N*OW*OH=8192",,7.0,3.577549
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=5760, N=N*OW*OH=2048",,6.0,3.492863
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=11520, N=N*OW*OH=128",,12.0,3.26825
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=23040, N=N*OW*OH=512",,2.0,3.085465
+stable-diffusion.cpp Vulkan,ggml graph operation,GLU,,16.0,2.240083
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=320 n=4096 k=320 batch=2,,30.0,2.217986
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=17280, N=N*OW*OH=2048",,1.0,2.081587
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL,,109.0,2.069063
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=320 n=4096 k=1280 batch=2,,5.0,1.993574
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=5760, N=N*OW*OH=8192",,2.0,1.968997
+stable-diffusion.cpp Vulkan,ggml graph operation,NORM,,48.0,1.949644
+stable-diffusion.cpp Vulkan,ggml graph operation,GROUP_NORM,,61.0,1.904128
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=2560 n=4096 k=320 batch=2,,5.0,1.845299
+stable-diffusion.cpp Vulkan,ggml graph operation,CONT,,128.0,1.80831
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=23040, N=N*OW*OH=128",,3.0,1.633383
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=8640, N=N*OW*OH=8192",,1.0,1.562728
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=11520, N=N*OW*OH=2048",,1.0,1.561754
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=11520, N=N*OW*OH=2048",,1.0,1.415526
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=5120 n=1024 k=640 batch=2,,5.0,1.33801
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=10240 n=256 k=1280 batch=2,,5.0,1.253018
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=640 n=1024 k=640 batch=2,,30.0,1.228031
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=5760, N=N*OW*OH=8192",,1.0,1.224039
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=1280 n=256 k=1280 batch=2,,30.0,1.167155
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=17280, N=N*OW*OH=512",,1.0,1.156463
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=320, N=N*OW*OH=8192",,10.0,1.028659
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=640 n=1024 k=2560 batch=2,,5.0,1.022976
+stable-diffusion.cpp Vulkan,ggml graph operation,SILU,,68.0,0.938291
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=8640, N=N*OW*OH=2048",,1.0,0.909773
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=1280 n=256 k=5120 batch=2,,5.0,0.866667
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=640, N=N*OW*OH=2048",,10.0,0.863488
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=1280, N=N*OW*OH=512",,10.0,0.779674
+stable-diffusion.cpp Vulkan,ggml graph operation,CPY,,64.0,0.537694
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(80,16,1024,1),  q(80,1024,16,1),  k(80,1024,16,1),  v(80,1024,16,1),  m(0,0,0,0)",,5.0,0.52439
+stable-diffusion.cpp Vulkan,ggml graph operation,CONCAT,,12.0,0.46423
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(40,16,4096,1),  q(40,4096,16,1),  k(40,77,16,1),  v(40,77,16,1),  m(0,0,0,0)",,5.0,0.427213
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=1280 n=77 k=768 batch=2,,12.0,0.31872
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=2560, N=N*OW*OH=512",,2.0,0.309043
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(80,16,1024,1),  q(80,1024,16,1),  k(80,77,16,1),  v(80,77,16,1),  m(0,0,0,0)",,5.0,0.300186
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=5760, N=N*OW*OH=512",,1.0,0.290509
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=2880, N=N*OW*OH=2048",,1.0,0.278579
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(160,16,256,1),  q(160,256,16,1),  k(160,77,16,1),  v(160,77,16,1),  m(0,0,0,0)",,5.0,0.264089
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=640, N=N*OW*OH=8192",,2.0,0.25815
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=320 n=77 k=768 batch=2,,10.0,0.253901
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=1920, N=N*OW*OH=2048",,1.0,0.235264
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=640 n=77 k=768 batch=2,,10.0,0.22616
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(160,16,256,1),  q(160,256,16,1),  k(160,256,16,1),  v(160,256,16,1),  m(0,0,0,0)",,5.0,0.212378
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=2560, N=N*OW*OH=128",,3.0,0.193075
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=960, N=N*OW*OH=8192",,1.0,0.185498
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=5760, N=N*OW*OH=512",,1.0,0.179872
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=1280, N=N*OW*OH=2048",,1.0,0.158464
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=4, K=Cin*KW*KH=2880, N=N*OW*OH=8192",,1.0,0.152371
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=2880, N=N*OW*OH=2048",,1.0,0.150118
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=1920, N=N*OW*OH=512",,1.0,0.14505
+stable-diffusion.cpp Vulkan,ggml graph operation,UPSCALE,,3.0,0.129587
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=960, N=N*OW*OH=2048",,1.0,0.120422
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=1280 n=64 k=1280 batch=2,,6.0,0.1088
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=10240 n=64 k=1280 batch=2,,1.0,0.10025
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT_ADD MUL_MAT_VEC f16 m=1280 n=1 k=1280,,9.0,0.094528
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=320, K=Cin*KW*KH=36, N=N*OW*OH=8192",,1.0,0.066157
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=1280, N=N*OW*OH=128",,2.0,0.062861
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT f16 m=1280 n=64 k=5120 batch=2,,1.0,0.053504
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT_VEC f16 m=1280 n=1 k=1280,,4.0,0.040192
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=1280, K=Cin*KW*KH=640, N=N*OW*OH=512",,1.0,0.039526
+stable-diffusion.cpp Vulkan,ggml graph operation,"CONV_2D M=Cout=640, K=Cin*KW*KH=320, N=N*OW*OH=2048",,1.0,0.039526
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT_ADD MUL_MAT_VEC f16 m=640 n=1 k=1280,,4.0,0.028058
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT_ADD MUL_MAT_VEC f16 m=320 n=1 k=1280,,5.0,0.025651
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(160,16,64,1),  q(160,64,16,1),  k(160,77,16,1),  v(160,77,16,1),  m(0,0,0,0)",,1.0,0.023552
+stable-diffusion.cpp Vulkan,ggml graph operation,"FLASH_ATTN_EXT dst(160,16,64,1),  q(160,64,16,1),  k(160,64,16,1),  v(160,64,16,1),  m(0,0,0,0)",,1.0,0.01664
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT_VEC f16 m=640 n=1 k=1280,,1.0,0.006502
+stable-diffusion.cpp Vulkan,ggml graph operation,MUL_MAT_ADD MUL_MAT_VEC f16 m=1280 n=1 k=320,,1.0,0.005478
+stable-diffusion.cpp Vulkan,ggml graph operation,SCALE,,1.0,0.002406
+stable-diffusion.cpp Vulkan,ggml graph operation,TIMESTEP_EMBEDDING,,1.0,0.002202

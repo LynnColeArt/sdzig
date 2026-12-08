@@ -22,6 +22,51 @@ Maximum embedding error on this prompt was 0.0000534. The rectangular case exerc
 
 ## Timing
 
+### RTX 4070 guided UNet profile and tiled FP32 self-attention, December 8
+
+We profiled SD 1.5 on the Ryzen 5 5600X and RTX 4070 using the preceding matched DDIM fixture (512×512, CFG 7.5, astronaut prompt, seed 42). The baseline was `7e85caf`. For stable-diffusion.cpp we used the same pinned upstream binaries and replaced the final decode in its matched graph with `return {latent = latent}`. We warmed the graph on one context and profiled its next generation. This excludes VAE work and model upload. Its conditioning-cache hits remain in the request. sdzig kernel times below are OpenCL event END minus START, averaged over the two steps of a warm two-step generation. The UNet runs the same shape and guidance path at all 20 timesteps. Uninstrumented intervals from full 20-step images are reported separately.
+
+**Where the time went.** The baseline sdzig step took about 3.14 s wall time. Its GPU kernels accounted for 1.33 s. Attention was the largest kernel family at 735 ms, including 628 ms in nine 4,096-token self-attention calls. The next family was 3×3 convolution at 389 ms, followed by dense projections at 133 ms. Another trace timed host calls. Residual-block group normalization with SiLU took 506 ms on the CPU, transformer output transpose plus residual addition took 223 ms, and blocking reads took 308 ms even after explicitly waiting for each preceding GPU kernel. Host call totals include host-side overhead. The step wall clock is the end-to-end measure.
+
+**What upstream does differently.** Nsight Systems captured stable-diffusion.cpp CUDA's second 20-step generation using the CUDA profiler API. Per guided step it spent 77.5 ms in all GPU kernels, including 8.71 ms in fused attention and 28.1 ms in its largest kernel, FP16 3×3 implicit-GEMM convolution. The trace also showed tensor-core GEMMs and GPU group normalization. The upstream graph can batch the positive and negative predictions and operate on device tensors between layers. sdzig shares the branch-independent prefix and then runs two conditioned passes. Its OpenCL plugin keeps selected subgraphs on device and its host code handles normalization, residuals and layout changes. Upstream's default weight handling uses mixed precision. [Upstream CFG implementation](https://github.com/leejet/stable-diffusion.cpp/blob/682da3a5331d58b9b2a42e5374cfef77227441b7/src/dgl/ops/predictor.cpp)
+
+The Vulkan backend's graph timestamps measured **7.90 ms** for all fused attention operations per guided step. At 4,096 tokens it issued **five** fused operations of 16 heads each (two guidance branches of eight heads), taking **6.13 ms** combined. sdzig's nine eight-head operations include the shared first self-attention. Vulkan reported 37.07 ms for convolution, 1.90 ms for group normalization and 0.94 ms for SiLU across the graph. The Vulkan capture used `GGML_VK_PERF_LOGGER=1` and `GGML_VK_PERF_LOGGER_FREQUENCY=1` on the warmed latent-only graph. Vulkan times cover ggml operations, CUDA times cover device kernels, and neither set of timestamps includes the whole request wall time.
+
+**The change.** sdzig's original kernel assigned a workgroup to a single query and head. The new OpenCL kernel computes 16 queries per workgroup, transposes a 32-key tile in local memory, reuses its keys and values across queries, and updates each row's softmax denominator and weighted value sum as it scans the tiles. Its dot products, exponentials and accumulators use FP32. The kernel requires 15,008 bytes of workgroup memory and uses the existing input and output buffers. The dispatcher selects 40-wide heads and equal query/key counts of at least 256 in multiples of 32. Other shapes use the existing row kernel. Both resident and standalone attention use this dispatcher.
+
+An isolated 4,096-token, eight-head benchmark included the plugin's input and output transfers. Six repeats after the initial call gave a median of 78.3 ms for the original kernel and 17.0 ms for tiled attention. A separate prototype transposed keys in advance and preserved the original accumulation order. It produced byte-identical attention output and took 28.1 ms. The tiled implementation's maximum absolute error against the original kernel was 8.5e-7 on the same random FP32 tensors.
+
+The tiled implementation brought the nine largest attention calls from 628.16 to **106.55 ms per guided step** (5.90×). Across all attention shapes the total fell from 735.21 to **214.60 ms** (3.43×). All OpenCL kernels combined fell from 1,328.15 to 803.56 ms.
+
+**Whole-image timing.** Two back-to-back A/B comparisons used opposite orders. Each process generated a first and repeat image on one context. The first comparison ran a prototype of the same kernel, and the reversed comparison ran the library build. Their 512² RGB outputs agreed byte-for-byte for each variant. The table gives both warm observations, excluding instrumentation and disk writes. Denoising includes guidance, DDIM and the negative text embedding. The separate per-step timer surrounds the guided UNet.
+
+| Warm 512², 20 DDIM steps | Original | Tiled FP32 |
+|---|---:|---:|
+| Public generation through RGB8, seconds | 68.602, 67.742 | 58.047, 57.581 |
+| Denoising loop, seconds | 62.254, 61.431 | 51.734, 51.277 |
+| Individual UNet step, median of 40, ms | 3,078.5 | 2,562.5 |
+
+Measured this way, the change saved 10.36 s per warm image (15.2% lower latency) and 16.7% of denoising-loop time. The matched upstream Vulkan image remained substantially faster at 2.017 s with default weights, and the previously measured strict FP32 Diffusers image took 3.575 s. Stage-specific GPU times and end-to-end wall times answer different questions.
+
+**Diffusers parity.** We used identical initial noise within each comparison. The first three rows use strict FP32 Diffusers CUDA, the last uses the saved 25-step Diffusers fixture. The tram image used an explicit negative prompt (“fog”). All cases used guidance 7.5. RGB correlation is Pearson correlation across interleaved channels. Absolute differences are in RGB8 levels.
+
+| Resolution, steps, prompt / seed | Correlation, original → tiled | Mean absolute difference vs Diffusers, original → tiled | Maximum vs Diffusers, original → tiled | Maximum tiled vs original |
+|---|---:|---:|---:|---:|
+| 256², 4, astronaut / 42 | 0.99999467 → 0.99999467 | 0.09784 → 0.09786 | 2 → 2 | 1 |
+| 512², 20, astronaut / 42 | 0.99998946 → 0.99998949 | 0.02972 → 0.02963 | 2 → 2 | 1 |
+| 512×256, 8, tram / 73 | 0.99999095 → 0.99999095 | 0.07937 → 0.07940 | 5 → 5 | 1 |
+| 256², 25, historical astronaut / 42 | 0.99938510 → 0.99937150 | 1.01465 → 1.02708 | 35 → 35 | 1 |
+
+On the archived 25-step reference the original and tiled final latents had mean absolute errors of 0.008923 and 0.009040, respectively. The native integration check also compares both the aligned 256-token shape and the 257-token fallback with CPU attention, including logits above the naive FP32 exponential range. All 46 unit tests and the real-weight OpenCL consumer passed.
+
+The [profile data](benchmarks/unet-4070-kernels.csv) records per-operation calls and time per guided step. The OpenCL event profiler can be built separately from the normal plugin. From the repository root, run the commands below with the same model and initial noise used by the 512² fixture. Use the regular plugin for wall-clock timing. The profiling plugin waits for each event and logs the kernel name, global launch dimensions and device nanoseconds. Sum entries between the warm `unet weights` line and `unet step 0`, then between successive step lines.
+
+```sh
+cc -std=c11 -O2 -fPIC -shared tests/profile_opencl.c -lOpenCL -o /tmp/sdzig-profile.so
+zig build benchmark -- "$MODEL" "$MODEL/tokenizer/tokenizer.json" /tmp/noise512.f32 \
+  /tmp/sdzig-profile.so 512 2 2 > /tmp/sdzig-profile.log 2>&1
+```
+
 ### stable-diffusion.cpp and Diffusers, December 8
 
 On the RTX 4070, the fastest stable-diffusion.cpp backend tested was Vulkan. With default weight handling it took **0.183 s** warm at 256×256 and four steps, and **1.918 s** at 512×512 and 20 steps. sdzig OpenCL took **4.838 s** and **69.126 s**, respectively. At 512×512 the two warm sdzig calls spent 62.5–62.9 s in guided denoising and 5.9–6.1 s in the VAE. The corresponding stable-diffusion.cpp Vulkan calls spent 1.76–1.77 s sampling and about 0.15 s decoding.

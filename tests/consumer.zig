@@ -2,15 +2,13 @@
 const std = @import("std");
 const sd = @import("sd");
 
-// Compare token-major OpenCL attention against the single-head CPU routine
-// with different query and key counts and a partial final workgroup of keys.
-fn checkGpuAttention(ctx: *sd.Context) !void {
+// Check both the cross-attention tail and the tiled self-attention path
+// against the single-head CPU implementation.
+fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: usize) !void {
     const gpu = ctx.gpu orelse return;
     const dispatch = gpu.attention orelse return;
     const heads = 2;
     const width = 40;
-    const queries = 3;
-    const keys = 77;
     var q: [queries][heads][width]f32 = undefined;
     var k: [keys][heads][width]f32 = undefined;
     var v: [keys][heads][width]f32 = undefined;
@@ -18,6 +16,18 @@ fn checkGpuAttention(ctx: *sd.Context) !void {
     var prng = std.Random.DefaultPrng.init(42);
     for ([_][]f32{ @ptrCast(&q), @ptrCast(&k), @ptrCast(&v) }) |field| {
         for (field) |*x| x.* = 2 * prng.random().float(f32) - 1;
+    }
+    if (queries == keys) {
+        // Make the maximum rise across tiles in one head and fall in the other.
+        // The largest unshifted logits exceed the FP32 exp range.
+        for (&q) |*row| {
+            row[0][0] = 48;
+            row[1][0] = -48;
+        }
+        for (&k, 0..) |*row, i| {
+            const trend = @as(f32, @floatFromInt(i / 32)) * 4 - 14;
+            for (row) |*head| head[0] = trend;
+        }
     }
     const rc = dispatch(gpu.handle, @ptrCast(&q), @ptrCast(&k), @ptrCast(&v), @ptrCast(&out), queries, keys, heads, width, 1 / @sqrt(@as(f32, width)));
     try std.testing.expectEqual(@as(c_int, 0), rc);
@@ -129,7 +139,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         defer ctx.deinit();
         if (args.len == 4) {
             try ctx.enableGpu(std.mem.span(args[3]));
-            try checkGpuAttention(&ctx);
+            try checkGpuAttention(&ctx, 3, 77);
+            try checkGpuAttention(&ctx, 256, 256);
+            try checkGpuAttention(&ctx, 257, 257);
         }
         var progress = Progress{};
         var options = sd.Text2ImgOptions{
