@@ -1,6 +1,7 @@
 //! sdzig — pure-Zig Stable Diffusion (SD1.5-class) inference runtime.
-//! Public module surface. CPU-only, zero external runtime dependencies.
+//! Public API for native CPU inference and the optional OpenCL backend.
 
+pub const ppm = @import("ppm.zig");
 pub const math = @import("math.zig");
 pub const tensor = @import("tensor.zig");
 pub const safetensors = @import("safetensors.zig");
@@ -13,10 +14,14 @@ pub const vae = @import("vae.zig");
 pub const sampler = @import("sampler.zig");
 pub const pipeline = @import("pipeline.zig");
 
+pub const Img2ImgOptions = pipeline.Img2ImgOptions;
+pub const RgbImage = @import("image.zig").RgbImage;
 pub const Context = pipeline.Context;
 pub const Text2ImgOptions = pipeline.Text2ImgOptions;
 
 test {
+    _ = ppm;
+    _ = @import("image.zig");
     _ = @import("pipeline.zig");
     _ = @import("math.zig");
     _ = @import("tensor.zig");

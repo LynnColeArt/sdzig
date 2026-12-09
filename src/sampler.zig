@@ -1,4 +1,4 @@
-//! DDIM sampler + scaled-linear beta schedule (SD1.5 / diffusers convention).
+//! DDIM and DPM-Solver++(2M) samplers with the scaled-linear beta schedule (SD1.5 / diffusers convention).
 //!
 //! DDIM update (deterministic, eta=0):
 //!   x_{t-1} = sqrt(alpha_prev) * x0_pred
@@ -111,6 +111,99 @@ pub fn ddimStep(
         const x0 = (xi - sqrt_one_minus_alpha_t * ei) / sqrt_alpha_t;
         oi.* = sqrt_alpha_prev * x0 + sqrt_one_minus_alpha_prev * ei;
     }
+}
+
+/// DDIM retains the original leading grid. Both trailing variants start at 999.
+pub const Sampler = enum {
+    ddim,
+    ddim_trailing,
+    dpmpp,
+
+    pub fn timestep(self: Sampler, steps: usize, index: usize) usize {
+        if (self == .ddim) return (steps - 1 - index) * (num_train_timesteps / steps) + 1;
+        // NumPy arange(start, stop, step) uses (start + step) - start as
+        // its floating-point increment. Round ties to even as in Diffusers.
+        const start: f64 = num_train_timesteps;
+        const increment = (start - start / @as(f64, @floatFromInt(steps))) - start;
+        const value = start + @as(f64, @floatFromInt(index)) * increment;
+        const floor: usize = @intFromFloat(@floor(value));
+        const fraction = value - @floor(value);
+        return floor + @intFromBool(fraction > 0.5 or (fraction == 0.5 and floor % 2 == 1)) - 1;
+    }
+};
+
+const NoiseLevel = struct {
+    alpha: f32,
+    sigma: f32,
+    lambda: f32,
+
+    fn at(schedule: *const Schedule, t: usize) NoiseLevel {
+        const ac = schedule.alphas_cumprod[t];
+        const ratio = @sqrt((1 - ac) / ac);
+        const alpha = 1 / @sqrt(1 + ratio * ratio);
+        const sigma = ratio * alpha;
+        return .{ .alpha = alpha, .sigma = sigma, .lambda = @log(alpha) - @log(sigma) };
+    }
+};
+
+/// Deterministic DPM-Solver++(2M), epsilon prediction, midpoint update and
+/// terminal sigma zero. Create a fresh history for each denoising trajectory.
+pub const DpmppHistory = struct {
+    previous_x0: []f32,
+    previous_lambda: ?f32 = null,
+
+    pub fn step(self: *DpmppHistory, schedule: *const Schedule, x: []f32, eps: []const f32, t: usize, next: ?usize) void {
+        const current = NoiseLevel.at(schedule, t);
+        const next_t = next orelse {
+            for (x, eps) |*v, e| v.* = (v.* - current.sigma * e) / current.alpha;
+            return;
+        };
+        const target = NoiseLevel.at(schedule, next_t);
+        const h = target.lambda - current.lambda;
+        const sample_weight = target.sigma / current.sigma;
+        const prediction_weight = target.alpha * (1 - @exp(-h));
+        const correction: f32 = if (self.previous_lambda) |prev| 0.5 * prediction_weight * h / (current.lambda - prev) else 0;
+        for (x, eps, self.previous_x0) |*v, e, *old| {
+            const x0 = (v.* - current.sigma * e) / current.alpha;
+            const delta = if (self.previous_lambda != null) x0 - old.* else 0;
+            v.* = sample_weight * v.* + prediction_weight * x0 + correction * delta;
+            old.* = x0;
+        }
+        self.previous_lambda = current.lambda;
+    }
+};
+
+test "trailing DPM++ midpoint trajectory matches Diffusers" {
+    const schedule = Schedule.initScaledLinear();
+    const grid = [_]usize{ 999, 916, 832, 749, 666, 582, 499, 416, 332, 249, 166, 82 };
+    const expected = [_]f32{ 0.6014721, 0.9806900, 1.4365613, 1.9653012, 2.5545621, 3.1615224, 3.7589562, 4.3195906, 4.8012018, 5.1896138, 5.4735498, 5.6131120 };
+    var x = [_]f32{0.3};
+    var old: [1]f32 = undefined;
+    var solver = DpmppHistory{ .previous_x0 = &old };
+    for (grid, expected, 0..) |t, target, i| {
+        try std.testing.expectEqual(t, Sampler.dpmpp.timestep(grid.len, i));
+        const e = 0.05 * (@as(f32, @floatFromInt(i)) - 4);
+        solver.step(&schedule, &x, &.{e}, t, if (i + 1 < grid.len) grid[i + 1] else null);
+        try std.testing.expectApproxEqAbs(target, x[0], 1e-5);
+    }
+    try std.testing.expectEqual(937, Sampler.ddim_trailing.timestep(16, 1));
+    try std.testing.expectEqual(811, Sampler.ddim_trailing.timestep(16, 3));
+}
+
+test "DPM++ starts with empty history on strength-selected suffixes and one-step runs" {
+    const schedule = Schedule.initScaledLinear();
+    var old = [_]f32{std.math.nan(f32)};
+    var solver = DpmppHistory{ .previous_x0 = &old };
+    var x = [_]f32{0.3};
+    solver.step(&schedule, &x, &.{0.17}, 166, 82);
+    try std.testing.expectApproxEqAbs(0.28920493, x[0], 1e-6);
+    solver.step(&schedule, &x, &.{0.17}, 82, null);
+    try std.testing.expectApproxEqAbs(0.25068843, x[0], 1e-6);
+
+    solver = .{ .previous_x0 = &old };
+    x[0] = 0.3;
+    solver.step(&schedule, &x, &.{0.17}, Sampler.dpmpp.timestep(1, 0), null);
+    try std.testing.expectApproxEqAbs(1.9101561, x[0], 1e-5);
 }
 
 // ---------- tests ----------

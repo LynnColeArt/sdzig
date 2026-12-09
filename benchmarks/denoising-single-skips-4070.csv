@@ -1,0 +1,17 @@
+split,prompt,seed,step,local_latent_rms,masked_mae_vs_ddim8
+calibration,a bronze eagle statue,73,1,0.0137459,2.38677
+calibration,a bronze eagle statue,73,2,0.0220376,2.63928
+calibration,a bronze eagle statue,73,3,0.0362439,2.48020
+calibration,a bronze eagle statue,73,4,0.0272816,1.15346
+calibration,a bronze eagle statue,73,5,0.0232275,0.98674
+calibration,a bronze eagle statue,73,6,0.0143406,0.70225
+calibration,a bronze eagle statue,73,7,0.0248935,1.35037
+calibration,a carved wooden owl,211,1,0.0156166,10.74310
+calibration,a carved wooden owl,211,2,0.0197383,10.64286
+calibration,a carved wooden owl,211,3,0.0186428,8.52176
+calibration,a carved wooden owl,211,4,0.0264778,5.15308
+calibration,a carved wooden owl,211,5,0.0575912,4.63454
+calibration,a carved wooden owl,211,6,0.0581508,3.70669
+calibration,a carved wooden owl,211,7,0.0544169,3.44843
+validation,a blue porcelain teapot,487,7,0.0183305,0.83123
+validation,a red fox in snow,991,7,0.0254533,1.79848

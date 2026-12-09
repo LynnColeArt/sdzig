@@ -14,6 +14,14 @@ pub const WeightSet = struct {
     /// the WeightSet's lifetime.
     cache: std.StringHashMap([]f32),
 
+    pub fn loadFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !WeightSet {
+        var reader = try safetensors.Reader.open(allocator, io, path);
+        errdefer reader.deinit();
+        var readers = std.array_list.Managed(safetensors.Reader).init(allocator);
+        try readers.append(reader);
+        return .{ .readers = readers, .allocator = allocator, .io = io, .cache = std.StringHashMap([]f32).init(allocator) };
+    }
+
     pub fn loadDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !WeightSet {
         var readers = std.array_list.Managed(safetensors.Reader).init(allocator);
         errdefer {

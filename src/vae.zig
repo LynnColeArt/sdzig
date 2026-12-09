@@ -1,9 +1,9 @@
 //! VAE encoder/decoder for SD1.5 (diffusers v0.6.0 AutoencoderKL), verified
 //! against the real vae.safetensors header (248 keys) and the upstream v0.6.0 model sources.
 //!
-//! Encoder: 3 -> 8ch@H/8 (mean+logvar moments). Down blocks all-128ch:
-//!   block0: r0,r1 @H (no ds) | block1: r0 128->256 @H, ds 256 @H/2, r1 256
-//!   block2: r0 256->512 @H/2, ds 512 @H/4, r1 512 | block3: r0,r1 512 @H/4
+//! Encoder: 3 -> 8ch@H/8 (mean+logvar moments). Each down block has two
+//! ResNets, with output widths 128, 256, 512, 512 across the four blocks.
+//! Blocks 0..2 end in a stride-2 convolution padded on the right and bottom.
 //! mid: r0 -> AttentionBlock(512, 1 head) -> r1 (eps 1e-6)
 //! conv_norm_out(GN 32, eps 1e-6) -> silu -> conv_out 512->8.
 //! Then quant_conv 8->8 1x1 (caller); latent = moments[0:4] (mode).
@@ -174,9 +174,11 @@ fn attentionBlock(
             vt[i * c + ch_] = v[ch_ * seq + i];
         }
     }
-    const scores = try scratch.allocator().alloc(f32, seq);
     const attn_out = try scratch.allocator().alloc(f32, seq * c); // [seq, c]
-    attention.attention(seq, seq, c, qt, kt, vt, attn_out, scores);
+    if (!try @import("gpu.zig").tryAttention(seq, seq, 1, c, qt, kt, vt, attn_out)) {
+        const scores = try scratch.allocator().alloc(f32, seq);
+        attention.attention(seq, seq, c, qt, kt, vt, attn_out, scores);
+    }
 
     // Transpose back to channel-major [c, seq] for the linear layer.
     const attn_t = try scratch.allocator().alloc(f32, c * seq);
@@ -192,14 +194,7 @@ fn attentionBlock(
 
 /// y[o, i] = sum_c W[o, c] * x[c, i] + b[o]; x and y are [c, seq] / [o, seq].
 fn linearLayer(w: []const f32, b: []const f32, x: []const f32, c: usize, seq: usize, y: []f32) void {
-    for (0..c) |o| {
-        const wb = o * c;
-        for (0..seq) |i| {
-            var acc: f32 = b[o];
-            for (0..c) |ic| acc += w[wb + ic] * x[ic * seq + i];
-            y[o * seq + i] = acc;
-        }
-    }
+    conv.conv2d(.{ .in_c = c, .out_c = c, .k = 1 }, x, 1, seq, w, b, y);
 }
 
 /// Nearest 2x upsample: out [c, 2h, 2w].
@@ -221,7 +216,7 @@ fn upsampleNearest(x: []const f32, c: usize, h: usize, w: usize, out: []f32) voi
 }
 
 /// Downsample2D with padding=0 (VAE): asymmetric pad right/bottom (+1), then
-/// stride-2 3x3 conv. in [c, h, w] -> out [c, (h+1)/2, (w+1)/2].
+/// stride-2 3x3 conv. in [c, h, w] -> out [c, h/2, w/2].
 fn downsampleVae(
     scratch: *Scratch,
     x: []const f32,
@@ -307,12 +302,34 @@ fn midForward(
 }
 
 /// Encode [3, H, W] RGB -> moments [8, H/8, W/8] (pre-quant_conv).
-/// For the SD1.5 pipeline the latent is moments[0:4] (posterior mode).
+/// Apply quantConv before sampling the posterior mean and log variance.
 pub fn encode(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, out: []f32) !void {
     try encodeCap(scratch, weights, rgb, h, w, out, null);
 }
 
-pub fn encodeCap(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, out: []f32, cap: ?*Capture) !void {
+fn encoderDown(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, cap: ?*Capture) ![]f32 {
+    if (cap == null) {
+        if (@import("gpu.zig").active) |gpu| if (gpu.encoder_down) |dispatch| {
+            var graph: @import("gpu.zig").EncoderDownWeights = undefined;
+            graph.input_w = weights.enc_conv_in_w.ptr;
+            graph.input_b = weights.enc_conv_in_b.ptr;
+            for (weights.enc_resnets, &graph.blocks) |block, *dst| {
+                for (block, dst) |rw, *r| r.* = vaeResidual(rw);
+            }
+            for (0..3) |b| {
+                graph.down_w[b] = weights.enc_ds_w[b].ptr;
+                graph.down_b[b] = weights.enc_ds_b[b].ptr;
+            }
+            const result = try scratch.allocator().alloc(f32, 512 * (h / 8) * (w / 8));
+            const status = dispatch(gpu.handle, rgb.ptr, result.ptr, @intCast(h), @intCast(w), &graph);
+            if (status == 0) {
+                gpu.dispatches += 46;
+                return result;
+            }
+            if (status != 1) return error.GpuDispatchFailed;
+            scratch.allocator().free(result);
+        };
+    }
     // conv_in: 3 -> 128
     var cur = try scratch.allocator().alloc(f32, 128 * h * w);
     const p_in = conv.ConvParams{ .in_c = 3, .out_c = 128, .k = 3, .padding = 1 };
@@ -356,6 +373,13 @@ pub fn encodeCap(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32
         }
     }
 
+    return cur;
+}
+
+pub fn encodeCap(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, out: []f32, cap: ?*Capture) !void {
+    var cur = try encoderDown(scratch, weights, rgb, h, w, cap);
+    const ch = h / 8;
+    const cw = w / 8;
     // mid: resnet0 -> attention -> resnet1 @ 512 x H/8
     const m = try scratch.allocator().alloc(f32, 512 * ch * cw);
     try midForward(scratch, cur, ch, cw, &weights.enc_mid_resnets[0], &weights.enc_mid_attn, &weights.enc_mid_resnets[1], m, cap, "enc_mid");
@@ -379,6 +403,21 @@ pub fn quantConv(scratch: *Scratch, weights: *const VaeWeights, moments: []const
     _ = scratch;
     const p = conv.ConvParams{ .in_c = 8, .out_c = 8, .k = 1, .padding = 0 };
     conv.conv2d(p, moments, h, w, weights.quant_conv_w, weights.quant_conv_b, out);
+}
+
+fn vaeResidual(rw: ResnetW) @import("gpu.zig").ResidualWeights {
+    return .{
+        .norm1_w = rw.gn1_w.ptr,
+        .norm1_b = rw.gn1_b.ptr,
+        .conv1_w = rw.conv1_w.ptr,
+        .conv1_b = rw.conv1_b.ptr,
+        .norm2_w = rw.gn2_w.ptr,
+        .norm2_b = rw.gn2_b.ptr,
+        .conv2_w = rw.conv2_w.ptr,
+        .conv2_b = rw.conv2_b.ptr,
+        .shortcut_w = if (rw.shortcut_w) |weight| weight.ptr else null,
+        .shortcut_b = if (rw.shortcut_b) |b| b.ptr else null,
+    };
 }
 
 /// Decode [4, h, w] latent -> [3, h*8, w*8] RGB. Input should already be
@@ -410,6 +449,28 @@ pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const 
     try midForward(scratch, cur, h, w, &weights.dec_mid_resnets[0], &weights.dec_mid_attn, &weights.dec_mid_resnets[1], m, cap, "dec_mid");
     cur = m;
     std.debug.print("[vae] mid: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real)).toMilliseconds()});
+    if (cap == null) {
+        if (@import("gpu.zig").active) |gpu| if (gpu.decoder_up) |dispatch| {
+            var graph: @import("gpu.zig").DecoderUpWeights = undefined;
+            for (weights.dec_resnets, &graph.blocks) |block, *dst| {
+                for (block, dst) |rw, *r| r.* = vaeResidual(rw);
+            }
+            for (0..3) |b| {
+                graph.up_w[b] = weights.dec_up_w[b].ptr;
+                graph.up_b[b] = weights.dec_up_b[b].ptr;
+            }
+            graph.norm_w = weights.dec_norm_out_w.ptr;
+            graph.norm_b = weights.dec_norm_out_b.ptr;
+            graph.rgb_w = weights.dec_conv_out_w.ptr;
+            graph.rgb_b = weights.dec_conv_out_b.ptr;
+            const status = dispatch(gpu.handle, cur.ptr, out.ptr, @intCast(h), @intCast(w), &graph);
+            if (status == 0) {
+                gpu.dispatches += 70;
+                return;
+            }
+            if (status != 1) return error.GpuDispatchFailed;
+        };
+    }
     const t2 = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real);
     var ch = h;
     var cw = w;
@@ -420,6 +481,21 @@ pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const 
     const up_out_c = [4]usize{ 512, 512, 256, 128 };
     for (0..4) |ub| {
         const out_c = up_out_c[ub];
+        if (ub == 3 and cap == null) {
+            if (@import("gpu.zig").active) |gpu| if (gpu.decoder_last) |dispatch| {
+                const result = try scratch.allocator().alloc(f32, out_c * ch * cw);
+                var blocks: [3]@import("gpu.zig").DecoderResidual = undefined;
+                for (weights.dec_resnets[ub], &blocks) |rw, *dst| dst.* = vaeResidual(rw);
+                const status = dispatch(gpu.handle, cur.ptr, result.ptr, @intCast(ch), @intCast(cw), &blocks);
+                if (status == 0) {
+                    gpu.dispatches += 16;
+                    cur = result;
+                    break;
+                }
+                if (status != 1) return error.GpuDispatchFailed;
+                scratch.allocator().free(result);
+            };
+        }
         for (0..3) |rn| {
             const in_c = if (rn == 0) (if (ub == 0) 512 else up_out_c[ub - 1]) else out_c;
             const r = try scratch.allocator().alloc(f32, out_c * ch * cw);

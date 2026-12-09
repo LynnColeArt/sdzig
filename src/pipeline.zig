@@ -1,9 +1,9 @@
-//! End-to-end text→image pipeline.
+//! SD 1.5 text- and image-conditioned diffusion pipelines.
 //!
 //! Context holds loaded weights + tokenizer + schedule. text2img():
 //!   1. tokenize prompt (CLIP BPE, 77 tokens)
 //!   2. text encoder forward -> [77, 768] embeddings
-//!   3. DDIM loop: UNet noise prediction at each timestep
+//!   3. Denoising loop: UNet noise prediction at each timestep
 //!   4. VAE decode latent -> RGB
 //!   5. scale/clamp -> u8
 //!
@@ -15,9 +15,10 @@ const tokenizer_mod = @import("tokenizer.zig");
 const unet_mod = @import("unet.zig");
 const vae_mod = @import("vae.zig");
 const sampler_mod = @import("sampler.zig");
+const controlnet = @import("controlnet.zig");
 const math = @import("math.zig");
 
-/// Progress callback signature. Called after each DDIM step with:
+/// Progress callback signature. Called after each denoising step with:
 ///   - current_step: 0-indexed step number (0 to steps-1)
 ///   - total_steps: total number of steps
 ///   - user_data: opaque pointer passed through from options
@@ -32,6 +33,7 @@ pub const Text2ImgOptions = struct {
     width: usize = 512,
     height: usize = 512,
     steps: usize = 25,
+    sampler: sampler_mod.Sampler = .ddim,
     seed: u64 = 42,
     /// Classifier-free guidance scale. 1.0 = single UNet pass (no guidance);
     /// >1.0 runs the UNet twice per step (conditional + unconditional) and
@@ -41,14 +43,24 @@ pub const Text2ImgOptions = struct {
     /// unconditional pass uses the empty prompt (diffusers default). Set a
     /// non-empty string to steer away from specific content.
     negative_prompt: ?[]const u8 = null,
-    /// Optional progress callback. Called after each DDIM step. Return false
+    /// Optional progress callback. Called after each denoising step. Return false
     /// from the callback to cancel generation early.
     progress_callback: ?ProgressCallback = null,
     /// Opaque user data passed to progress_callback.
     progress_user_data: ?*anyopaque = null,
 };
 
-/// Optional path (set via SDZIG_DBG_LATENT) to dump the post-DDIM latent.
+pub const Img2ImgOptions = struct {
+    generation: Text2ImgOptions = .{},
+    strength: f64 = 0.75,
+};
+
+fn denoisingSteps(steps: usize, strength: f64) !usize {
+    if (!std.math.isFinite(strength) or strength < 0 or strength > 1) return error.InvalidStrength;
+    return @intFromFloat(@as(f64, @floatFromInt(steps)) * strength);
+}
+
+/// Optional path (set via SDZIG_DBG_LATENT) to dump the final denoised latent.
 pub var debug_latent_path: ?[]const u8 = null;
 /// Optional path (set via SDZIG_DBG_EMB) to dump the text embedding.
 pub var debug_emb_path: ?[]const u8 = null;
@@ -57,9 +69,27 @@ pub var debug_init_latent_path: ?[]const u8 = null;
 /// Optional path (set via SDZIG_LOAD_INIT_LATENT) to load an external init
 /// latent (f32, length = latent_n) instead of generating from the seed.
 pub var debug_init_latent_load_path: ?[]const u8 = null;
+/// Optional validation draw for the dedicated masked-image VAE posterior.
+pub var debug_masked_noise_load_path: ?[]const u8 = null;
+
+fn loadNoise(io: std.Io, allocator: std.mem.Allocator, path: []const u8, dst: []f32) !void {
+    const bytes = std.mem.sliceAsBytes(dst);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(bytes.len + 1));
+    defer allocator.free(raw);
+    if (raw.len != bytes.len) return error.InvalidLatent;
+    @memcpy(bytes, raw);
+}
+
 /// Optional path prefix (set via SDZIG_DBG_STEPS) to dump per-step latent as
-/// <prefix>.<i>.bin for each DDIM step i.
+/// <prefix>.<i>.bin for each denoising step i.
 pub var debug_steps_path: ?[]const u8 = null;
+
+const ControlModel = struct {
+    ws: weights_mod.WeightSet,
+    encoder: unet_mod.Weights,
+    heads: controlnet.Heads,
+};
+const ControlInput = struct { rgb: []const u8, scale: f32 };
 
 pub const Context = struct {
     allocator: std.mem.Allocator,
@@ -67,6 +97,7 @@ pub const Context = struct {
     ws: weights_mod.WeightSet,
     gpu: ?@import("gpu.zig").Backend = null,
     weight_arena: std.heap.ArenaAllocator,
+    control: ?ControlModel = null,
     tok: tokenizer_mod.Tokenizer,
     schedule: sampler_mod.Schedule,
 
@@ -124,6 +155,7 @@ pub const Context = struct {
 
     pub fn deinit(self: *Context) void {
         self.disableGpu();
+        if (self.control) |*model| model.ws.deinit();
         self.weight_arena.deinit();
         self.ws.deinit();
         self.tok.deinit();
@@ -169,12 +201,93 @@ pub const Context = struct {
 
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts, null, 1.0, null, null);
+    }
+
+    /// Load an RGB SD 1.5 ControlNet in Diffusers format for this context.
+    pub fn loadControlNet(self: *Context, directory: []const u8) !void {
+        if (self.control != null) return error.ControlNetAlreadyLoaded;
+        var ws = try controlnet.open(self.allocator, self.io, directory, &self.ws);
+        errdefer ws.deinit();
+        var tmp = unet_mod.Scratch.init(self.allocator);
+        defer tmp.deinit();
+        const heads = try controlnet.Heads.load(&ws);
+        // Reuse the encoder structure and executor. Only the down and mid
+        // blocks run on this copy, and all their weights come from ControlNet.
+        var encoder = (try self.getUnetWeights()).*;
+        try loadEncoderWeights(&ws, tmp.allocator(), &encoder);
+        self.control = .{ .ws = ws, .encoder = encoder, .heads = heads };
+    }
+
+    pub fn control2img(self: *Context, prompt: []const u8, conditioning_rgb: []const u8, scale: f32, opts: Text2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts, null, 1.0, null, .{ .rgb = conditioning_rgb, .scale = scale });
+    }
+
+    /// Source and result are tightly packed RGB8 at the generation dimensions.
+    pub fn img2img(self: *Context, prompt: []const u8, rgb: []const u8, opts: Img2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts.generation, rgb, opts.strength, null, null);
+    }
+
+    /// Enlarge the source with bilinear interpolation and refine at the target dimensions.
+    pub fn upscale(self: *Context, prompt: []const u8, source: @import("image.zig").RgbImage, opts: Img2ImgOptions) ![]u8 {
+        const resized = try @import("image.zig").resize(self.allocator, source, opts.generation.width, opts.generation.height);
+        defer self.allocator.free(resized);
+        return self.img2img(prompt, resized, opts);
+    }
+
+    /// Base or dedicated nine-channel SD 1.5 inpainting. Mask values >= 128 select pixels to edit.
+    pub fn inpaint(self: *Context, prompt: []const u8, rgb: []const u8, mask: []const u8, opts: Img2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts.generation, rgb, opts.strength, mask, null);
+    }
+
+    fn encodeImage(self: *Context, rgb: []const u8, mask: ?[]const u8, width: usize, height: usize, rng: *sampler_mod.Rng, latent: []f32) !void {
+        const start = std.Io.Timestamp.now(self.io, .real);
+        var enc = vae_mod.Scratch.init(self.allocator);
+        defer enc.deinit();
+        const pixels = try enc.allocator().alloc(f32, rgb.len);
+        const plane = width * height;
+        for (0..plane) |i| for (0..3) |c| {
+            pixels[c * plane + i] = if (mask != null and mask.?[i] >= 128) 0 else @as(f32, @floatFromInt(rgb[i * 3 + c])) / 127.5 - 1;
+        };
+        const vw = try self.getVaeWeights();
+        const moments = try enc.allocator().alloc(f32, 2 * latent.len);
+        const quant = try enc.allocator().alloc(f32, moments.len);
+        try vae_mod.encode(&enc, vw, pixels, height, width, moments);
+        try vae_mod.quantConv(&enc, vw, moments, height / 8, width / 8, quant);
+        if (mask != null and debug_masked_noise_load_path != null) {
+            try loadNoise(self.io, self.allocator, debug_masked_noise_load_path.?, latent);
+        } else sampler_mod.fillNoise(rng, latent);
+        for (latent, quant[0..latent.len], quant[latent.len..]) |*x, mean, logvar| {
+            const stddev = @exp(0.5 * std.math.clamp(logvar, -30, 20));
+            x.* = (mean + x.* * stddev) * vae_mod.scaling_factor;
+        }
+        std.debug.print("[timing] vae encode: {d}ms\n", .{start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+    }
+
+    fn generate(self: *Context, prompt: []const u8, opts: Text2ImgOptions, source: ?[]const u8, strength: f64, mask: ?[]const u8, control_input: ?ControlInput) ![]u8 {
         if (opts.steps == 0 or opts.steps >= sampler_mod.num_train_timesteps) return error.InvalidSteps;
         // The VAE downsamples by 8; width/height must be multiples of 8.
         if (opts.width == 0 or opts.width % 8 != 0) return error.InvalidResolution;
         if (opts.height == 0 or opts.height % 8 != 0) return error.InvalidResolution;
         if (opts.width > 4096 or opts.height > 4096) return error.InvalidResolution;
         if (!std.math.isFinite(opts.guidance_scale)) return error.InvalidGuidance;
+        if (control_input) |c| {
+            if (c.rgb.len != opts.width * opts.height * 3) return error.InvalidImageLength;
+            if (!std.math.isFinite(c.scale) or c.scale < 0) return error.InvalidControlScale;
+            if (c.scale != 0 and self.control == null) return error.ControlNetRequired;
+        }
+        const input_channels = try unetInputChannels(&self.ws);
+        const dedicated = input_channels == 9;
+        if (dedicated and mask == null) return error.InpaintMaskRequired;
+        const active_steps = try denoisingSteps(opts.steps, strength);
+        if (source) |rgb| {
+            if (rgb.len != opts.width * opts.height * 3) return error.InvalidImageLength;
+            if (mask) |m| {
+                if (m.len != rgb.len / 3) return error.InvalidMaskLength;
+                if (std.mem.max(u8, m) < 128) return self.allocator.dupe(u8, rgb);
+            }
+            if (active_steps == 0) return self.allocator.dupe(u8, rgb);
+        }
         const backend = @import("gpu.zig");
         const previous = backend.active;
         backend.active = if (self.gpu) |*gpu| gpu else null;
@@ -199,7 +312,6 @@ pub const Context = struct {
             std.debug.print("[dbg] dumped embedding to {s}\n", .{dbg_path});
         }
         std.debug.print("[timing] text encoder: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
-        const t1 = std.Io.Timestamp.now(self.io, .real);
 
         // 2. initial noise. The UNet operates on the SCALED latent space
         // (latent * vae.scaling_factor). diffusers initializes the denoising
@@ -209,17 +321,46 @@ pub const Context = struct {
         // only at the encode/decode boundary (see step 5 below).
         const scaling_factor: f32 = vae_mod.scaling_factor;
         var rng = sampler_mod.Rng.init(opts.seed);
-        const x = try alloc.alloc(f32, latent_n);
+        // The first four planes are also the sampler state. The other five
+        // planes of a dedicated inpainting input are constant across steps.
+        const model_input = try alloc.alloc(f32, input_channels * latent_h * latent_w);
+        const x = model_input[0..latent_n];
+        const first_index = opts.steps - active_steps;
+        const clean = if (source != null and !(dedicated and strength == 1)) init: {
+            const z = try alloc.alloc(f32, latent_n);
+            try self.encodeImage(source.?, null, opts.width, opts.height, &rng, z);
+            break :init z;
+        } else null;
+        // Preserve the RNG position of the subsequent masked-image posterior
+        // even when a validation run overrides scheduler noise.
+        if (debug_init_latent_load_path == null or dedicated) sampler_mod.fillNoise(&rng, x);
         if (debug_init_latent_load_path) |load_path| {
             // Validation hook: load an externally-provided init latent (raw f32,
             // length latent_n) instead of generating from the seed. Used to
             // compare against an oracle with identical starting noise.
-            const raw = try std.Io.Dir.cwd().readFileAlloc(self.io, load_path, self.allocator, .limited(latent_n * @sizeOf(f32) + 1024));
-            defer self.allocator.free(raw);
-            if (raw.len != latent_n * @sizeOf(f32)) return error.InvalidLatent;
-            @memcpy(std.mem.sliceAsBytes(x), raw[0 .. latent_n * @sizeOf(f32)]);
-        } else {
-            sampler_mod.fillNoise(&rng, x);
+            try loadNoise(self.io, self.allocator, load_path, x);
+        }
+        if (dedicated) {
+            const plane = latent_h * latent_w;
+            const mask_plane = model_input[latent_n..][0..plane];
+            fillMaskPlane(mask_plane, mask.?, opts.width);
+            try self.encodeImage(source.?, mask, opts.width, opts.height, &rng, model_input[latent_n + plane ..]);
+        }
+        const blend_mask = if (dedicated) null else mask;
+        const original_noise = if (blend_mask != null) try alloc.dupe(f32, x) else null;
+        // Any selected pixel activates its 8x8 latent cell. Restore protected
+        // RGB pixels after decoding, including cells that cross the mask edge.
+        const latent_mask = if (blend_mask) |m| build: {
+            const cells = try alloc.alloc(bool, latent_w * latent_h);
+            @memset(cells, false);
+            for (m, 0..) |v, p| if (v >= 128) {
+                cells[(p / opts.width / 8) * latent_w + (p % opts.width / 8)] = true;
+            };
+            break :build cells;
+        } else null;
+        if (clean) |z| {
+            const alpha = self.schedule.alphas_cumprod[opts.sampler.timestep(opts.steps, first_index)];
+            for (x, z) |*v, orig| v.* = @sqrt(alpha) * orig + @sqrt(1 - alpha) * v.*;
         }
         if (debug_init_latent_path) |dbg_path| {
             const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
@@ -228,11 +369,12 @@ pub const Context = struct {
         }
 
         // 3. load UNet weights (cached in Context after first call)
+        const t1 = std.Io.Timestamp.now(self.io, .real);
         const uw = try self.getUnetWeights();
         std.debug.print("[timing] unet weights: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         const t2 = std.Io.Timestamp.now(self.io, .real);
 
-        // 4. DDIM loop. A fresh scratch per step keeps peak memory at one
+        // 4. Denoising loop. A fresh scratch per step keeps peak memory at one
         // step's intermediates and avoids arena growth across steps; the
         // reset cost is negligible next to a forward pass.
         //
@@ -248,64 +390,66 @@ pub const Context = struct {
             const neg = opts.negative_prompt orelse "";
             uncond_emb = try self.retainEmbedding(neg, alloc);
         }
-        // diffusers DDIMScheduler "leading" spacing with steps_offset=1:
-        //   step_ratio = 1000 // num_steps
-        //   timesteps[i] = (num_steps - 1 - i) * step_ratio + 1   (i = 0..num_steps-1)
-        // In step(): prev_timestep = timestep - step_ratio; if < 0, use
-        // final_alpha_cumprod (= alphas_cumprod[0]).
-        const step_ratio = sampler_mod.num_train_timesteps / opts.steps;
+        var dpmpp: ?sampler_mod.DpmppHistory = if (opts.sampler == .dpmpp)
+            .{ .previous_x0 = try alloc.alloc(f32, latent_n) }
+        else
+            null;
+        const hint = if (control_input != null and control_input.?.scale != 0)
+            try self.control.?.heads.encode(self.allocator, control_input.?.rgb, opts.height, opts.width)
+        else
+            null;
+        defer if (hint) |v| self.allocator.free(v);
         const out_buf = try alloc.alloc(f32, latent_n);
         const eps_uncond = try alloc.alloc(f32, latent_n);
         var i: usize = 0;
-        while (i < opts.steps) : (i += 1) {
-            const t_idx: usize = (opts.steps - 1 - i) * step_ratio + 1;
-            const prev_t_idx: usize = if (t_idx >= step_ratio) t_idx - step_ratio else sampler_mod.num_train_timesteps; // >= n triggers final_alpha_cumprod
+        while (i < active_steps) : (i += 1) {
+            const index = first_index + i;
+            const t_idx = opts.sampler.timestep(opts.steps, index);
+            const next_t = if (index + 1 < opts.steps) opts.sampler.timestep(opts.steps, index + 1) else null;
             const ts = std.Io.Timestamp.now(self.io, .real);
-            if (use_cfg) {
-                // Conditional pass
-                {
-                    const input = unet_mod.UnetInput{
-                        .latent = x,
-                        .shape = .{ .h = latent_h, .w = latent_w },
-                        .timestep = @floatFromInt(t_idx),
-                        .text_emb = text_emb,
-                        .text_seq = tokenizer_mod.Tokenizer.context_length,
-                    };
+            var input = unet_mod.UnetInput{
+                .latent = model_input,
+                .shape = .{ .h = latent_h, .w = latent_w },
+                .timestep = @floatFromInt(t_idx),
+                .text_emb = text_emb,
+                .text_seq = tokenizer_mod.Tokenizer.context_length,
+            };
+            if (hint) |encoded| {
+                const model = &self.control.?;
+                const branches: usize = if (use_cfg) 2 else 1;
+                for (0..branches) |branch| {
                     var step_scratch = unet_mod.Scratch.init(self.allocator);
                     defer step_scratch.deinit();
-                    try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, out_buf);
+                    if (branch == 1) input.text_emb = uncond_emb.?;
+                    try unet_mod.forwardControlled(&step_scratch, uw, &model.encoder, &model.heads, encoded, control_input.?.scale, self.weight_arena.allocator(), input, if (branch == 0) out_buf else eps_uncond);
                 }
-                // Unconditional pass (empty prompt)
-                {
-                    const input = unet_mod.UnetInput{
-                        .latent = x,
-                        .shape = .{ .h = latent_h, .w = latent_w },
-                        .timestep = @floatFromInt(t_idx),
-                        .text_emb = uncond_emb.?,
-                        .text_seq = tokenizer_mod.Tokenizer.context_length,
-                    };
-                    var step_scratch = unet_mod.Scratch.init(self.allocator);
-                    defer step_scratch.deinit();
-                    try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, eps_uncond);
-                }
-                // Combine: eps = eps_uncond + scale * (eps_cond - eps_uncond)
-                const scale = opts.guidance_scale;
-                for (out_buf, eps_uncond) |*ec, eu| ec.* = eu + scale * (ec.* - eu);
+            } else if (use_cfg) {
+                try unet_mod.forwardGuided(self.allocator, uw, self.weight_arena.allocator(), input, uncond_emb.?, out_buf, eps_uncond);
             } else {
-                const input = unet_mod.UnetInput{
-                    .latent = x,
-                    .shape = .{ .h = latent_h, .w = latent_w },
-                    .timestep = @floatFromInt(t_idx),
-                    .text_emb = text_emb,
-                    .text_seq = tokenizer_mod.Tokenizer.context_length,
-                };
                 var step_scratch = unet_mod.Scratch.init(self.allocator);
                 defer step_scratch.deinit();
                 try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, out_buf);
             }
+            if (use_cfg) for (out_buf, eps_uncond) |*ec, eu| {
+                ec.* = eu + opts.guidance_scale * (ec.* - eu);
+            };
             std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
             if (self.gpu) |gpu| if (gpu.failed) return error.GpuDispatchFailed;
-            sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t_idx, x);
+            if (dpmpp) |*history| {
+                history.step(&self.schedule, x, out_buf, t_idx, next_t);
+            } else {
+                // Diffusers DDIM advances by the floored stride even on a
+                // trailing grid, where consecutive timesteps can differ by one more.
+                const stride = sampler_mod.num_train_timesteps / opts.steps;
+                const prev_t = if (t_idx >= stride) t_idx - stride else sampler_mod.num_train_timesteps;
+                sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t, x);
+            }
+            if (latent_mask) |cells| {
+                const alpha = if (next_t) |t| self.schedule.alphas_cumprod[t] else 1;
+                for (x, clean.?, original_noise.?, 0..) |*v, orig, noise, j| {
+                    if (!cells[j % cells.len]) v.* = @sqrt(alpha) * orig + @sqrt(1 - alpha) * noise;
+                }
+            }
             if (debug_steps_path) |dbg_path| {
                 const sp = try std.fmt.allocPrint(self.allocator, "{s}.{d}.bin", .{ dbg_path, i });
                 defer self.allocator.free(sp);
@@ -318,14 +462,14 @@ pub const Context = struct {
                 const current = backend.active;
                 backend.active = null;
                 defer backend.active = current;
-                const should_continue = cb(i, opts.steps, opts.progress_user_data);
+                const should_continue = cb(i, active_steps, opts.progress_user_data);
                 if (!should_continue) {
-                    std.debug.print("[info] generation cancelled at step {d}/{d}\n", .{ i + 1, opts.steps });
+                    std.debug.print("[info] generation cancelled at step {d}/{d}\n", .{ i + 1, active_steps });
                     return error.Cancelled;
                 }
             }
         }
-        std.debug.print("[timing] ddimer total: {d}ms\n", .{t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+        std.debug.print("[timing] {s} total: {d}ms\n", .{ if (dpmpp != null) "dpmpp" else "ddimer", t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
         if (debug_latent_path) |dbg_path| {
             const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
             defer df.close(self.io);
@@ -359,6 +503,9 @@ pub const Context = struct {
                 out[p * 3 + c] = @intFromFloat(@round((clamped + 1.0) * 127.5));
             }
         }
+        if (mask) |m| for (m, 0..) |v, p| {
+            if (v < 128) @memcpy(out[p * 3 ..][0..3], source.?[p * 3 ..][0..3]);
+        };
         return out;
     }
 
@@ -434,32 +581,35 @@ pub fn loadUnetWeightsPublic(ws: *weights_mod.WeightSet, alloc: std.mem.Allocato
     return loadUnetWeightsImpl(ws, alloc);
 }
 
-fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*unet_mod.Weights {
-    var uw_mut = try alloc.create(unet_mod.Weights);
-    uw_mut.* = .{
-        .conv_in_w = try ws.get("conv_in.weight"),
-        .conv_in_b = try ws.get("conv_in.bias"),
-        .conv_out_w = try ws.get("conv_out.weight"),
-        .conv_out_b = try ws.get("conv_out.bias"),
-        .conv_norm_w = try ws.get("conv_norm_out.weight"),
-        .conv_norm_b = try ws.get("conv_norm_out.bias"),
-        // time embedding: linear_1 (256->1280), linear_2 (1280->1280). No time_proj.
-        .time_linear1_w = try ws.get("time_embedding.linear_1.weight"),
-        .time_linear1_b = try ws.get("time_embedding.linear_1.bias"),
-        .time_linear2_w = try ws.get("time_embedding.linear_2.weight"),
-        .time_linear2_b = try ws.get("time_embedding.linear_2.bias"),
-        .down_resnets = undefined,
-        .down_attn = undefined,
-        .downsample_w = undefined,
-        .downsample_b = undefined,
-        .mid_resnets = undefined,
-        .mid_attn = undefined,
-        .up_resnets = undefined,
-        .up_attn = undefined,
-        .upsample_w = undefined,
-        .upsample_b = undefined,
-    };
+// Match Diffusers' nearest-neighbor downsampling of the binary mask.
+fn fillMaskPlane(out: []f32, mask: []const u8, width: usize) void {
+    const latent_width = width / 8;
+    for (out, 0..) |*v, i| {
+        const p = i / latent_width * 8 * width + i % latent_width * 8;
+        v.* = if (mask[p] >= 128) 1 else 0;
+    }
+}
 
+fn unetInputChannels(ws: *const weights_mod.WeightSet) !usize {
+    for (ws.readers.items) |*reader| {
+        if (reader.get("conv_in.weight")) |tensor| {
+            const shape = tensor.shape;
+            if (shape.len != 4 or shape[0] != 320 or shape[2] != 3 or shape[3] != 3 or
+                (shape[1] != 4 and shape[1] != 9)) return error.UnsupportedUnetInput;
+            return @intCast(shape[1]);
+        }
+    }
+    return error.TensorNotFound;
+}
+
+fn loadEncoderWeights(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, uw_mut: *unet_mod.Weights) !void {
+    uw_mut.input_channels = try unetInputChannels(ws);
+    uw_mut.conv_in_w = try ws.get("conv_in.weight");
+    uw_mut.conv_in_b = try ws.get("conv_in.bias");
+    uw_mut.time_linear1_w = try ws.get("time_embedding.linear_1.weight");
+    uw_mut.time_linear1_b = try ws.get("time_embedding.linear_1.bias");
+    uw_mut.time_linear2_w = try ws.get("time_embedding.linear_2.weight");
+    uw_mut.time_linear2_b = try ws.get("time_embedding.linear_2.bias");
     // down blocks: 4 blocks x 2 resnets; attention on blocks 0..2
     for (0..4) |b| {
         for (0..2) |rn| {
@@ -483,6 +633,35 @@ fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*u
         uw_mut.mid_resnets[rn] = try loadResnetWeights(ws, alloc, prefix);
     }
     uw_mut.mid_attn = try loadAttnWeights(ws, alloc, "mid_block.attentions.0");
+}
+
+fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*unet_mod.Weights {
+    var uw_mut = try alloc.create(unet_mod.Weights);
+    uw_mut.* = .{
+        .conv_in_w = undefined,
+        .conv_in_b = undefined,
+        .conv_out_w = try ws.get("conv_out.weight"),
+        .conv_out_b = try ws.get("conv_out.bias"),
+        .conv_norm_w = try ws.get("conv_norm_out.weight"),
+        .conv_norm_b = try ws.get("conv_norm_out.bias"),
+        // time embedding: linear_1 (256->1280), linear_2 (1280->1280). No time_proj.
+        .time_linear1_w = undefined,
+        .time_linear1_b = undefined,
+        .time_linear2_w = undefined,
+        .time_linear2_b = undefined,
+        .down_resnets = undefined,
+        .down_attn = undefined,
+        .downsample_w = undefined,
+        .downsample_b = undefined,
+        .mid_resnets = undefined,
+        .mid_attn = undefined,
+        .up_resnets = undefined,
+        .up_attn = undefined,
+        .upsample_w = undefined,
+        .upsample_b = undefined,
+    };
+
+    try loadEncoderWeights(ws, alloc, uw_mut);
 
     // up blocks: 4 blocks x 3 resnets; attention on blocks 1..3 (after every resnet);
     // upsampler on blocks 0..2
@@ -653,6 +832,7 @@ pub const TeCapture = struct {
 };
 
 fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet, token_ids: []const u32, cap: ?*TeCapture) ![]f32 {
+    const projection = @import("projection.zig");
     const alloc = scratch.allocator();
     const seq = token_ids.len;
     const dim = 768;
@@ -712,22 +892,9 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         const q_out = try scratch.allocator().alloc(f32, seq * dim);
         const k_out = try scratch.allocator().alloc(f32, seq * dim);
         const v_out = try scratch.allocator().alloc(f32, seq * dim);
-        for (0..seq) |s| {
-            for (0..dim) |o| {
-                var qa: f32 = q_b[o];
-                var ka: f32 = k_b[o];
-                var va: f32 = v_b[o];
-                for (0..dim) |i| {
-                    const xv = xn[s * dim + i];
-                    qa += xv * q_w[o * dim + i];
-                    ka += xv * k_w[o * dim + i];
-                    va += xv * v_w[o * dim + i];
-                }
-                q_out[s * dim + o] = qa;
-                k_out[s * dim + o] = ka;
-                v_out[s * dim + o] = va;
-            }
-        }
+        projection.rows(.scalar, q_out, xn, seq, dim, dim, q_w, q_b);
+        projection.rows(.scalar, k_out, xn, seq, dim, dim, k_w, k_b);
+        projection.rows(.scalar, v_out, xn, seq, dim, dim, v_w, v_b);
         if (cap) |c| {
             if (l == 0) {
                 try c.record("L0.q", q_out);
@@ -766,13 +933,8 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         if (cap) |c| if (l == 0) try c.record("L0.att", attn_out);
         // proj + residual
         const proj = try scratch.allocator().alloc(f32, seq * dim);
-        for (0..seq) |s| {
-            for (0..dim) |o| {
-                var acc: f32 = proj_b[o];
-                for (0..dim) |i| acc += attn_out[s * dim + i] * proj_w[o * dim + i];
-                proj[s * dim + o] = acc + x[s * dim + o];
-            }
-        }
+        projection.rows(.scalar, proj, attn_out, seq, dim, dim, proj_w, proj_b);
+        for (proj, x) |*value, residual| value.* += residual;
         if (cap) |c| {
             if (l == 0) try c.record("L0.proj_res", proj);
         }
@@ -781,22 +943,12 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         layerNorm(proj, xn2, seq, dim, ln2_w, ln2_b);
         if (cap) |c| if (l == 0) try c.record("L0.ln2", xn2);
         const hidden = try scratch.allocator().alloc(f32, seq * 4 * dim);
-        for (0..seq) |s| {
-            for (0..4 * dim) |o| {
-                var acc: f32 = fc1_b[o];
-                for (0..dim) |i| acc += xn2[s * dim + i] * fc1_w[o * dim + i];
-                hidden[s * 4 * dim + o] = acc / (1.0 + @exp(-1.702 * acc));
-            }
-        }
+        projection.rows(.scalar, hidden, xn2, seq, dim, 4 * dim, fc1_w, fc1_b);
+        for (hidden) |*value| value.* /= 1.0 + @exp(-1.702 * value.*);
         if (cap) |c| if (l == 0) try c.record("L0.mlp1", hidden);
         const out = try scratch.allocator().alloc(f32, seq * dim);
-        for (0..seq) |s| {
-            for (0..dim) |o| {
-                var acc: f32 = fc2_b[o];
-                for (0..4 * dim) |i| acc += hidden[s * 4 * dim + i] * fc2_w[o * 4 * dim + i];
-                out[s * dim + o] = acc + proj[s * dim + o];
-            }
-        }
+        projection.rows(.scalar, out, hidden, seq, 4 * dim, dim, fc2_w, fc2_b);
+        for (out, proj) |*value, residual| value.* += residual;
         if (cap) |c| if (l == 0) try c.record("L0.mlp2_res", out);
         x = out;
         if (cap) |c| try c.record(try std.fmt.allocPrint(alloc, "layer.{d}", .{l}), x);
@@ -849,4 +1001,23 @@ test "reject invalid sampling options before loading model weights" {
         try std.testing.expectError(error.InvalidResolution, ctx.text2img("test", .{ .height = dimension }));
     }
     try std.testing.expectError(error.InvalidGuidance, ctx.text2img("test", .{ .guidance_scale = std.math.nan(f32) }));
+}
+
+test "image strength selects a suffix of the full schedule" {
+    try std.testing.expectEqual(0, try denoisingSteps(4, 0.24));
+    try std.testing.expectEqual(1, try denoisingSteps(4, 0.25));
+    try std.testing.expectEqual(4, try denoisingSteps(4, 1));
+    for ([_]f64{ -0.1, 1.1, std.math.nan(f64), std.math.inf(f64) }) |s|
+        try std.testing.expectError(error.InvalidStrength, denoisingSteps(4, s));
+}
+
+test "dedicated latent mask samples the top left pixel of each 8x8 cell" {
+    var mask = [_]u8{0} ** (16 * 16);
+    mask[1] = 255;
+    mask[8] = 128;
+    mask[8 * 16] = 127;
+    mask[8 * 16 + 8] = 255;
+    var out: [4]f32 = undefined;
+    fillMaskPlane(&out, &mask, 16);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1, 0, 1 }, &out);
 }
