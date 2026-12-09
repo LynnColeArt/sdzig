@@ -2,6 +2,17 @@
 
 A native Zig 0.16 library for Stable Diffusion 1.5 text-to-image inference. The CPU path runs on Linux x86_64. The optional OpenCL backend runs convolutions, UNet matrix projections, and UNet and VAE attention on a GPU. Attention with more than 4096 keys uses the CPU path. Text encoding and sampling run on the CPU.
 
+## Image workflows
+
+The Zig API and CLI expose the same generation workflow on CPU and OpenCL.
+
+| Workflow | Support | What the runtime provides |
+| --- | --- | --- |
+| Text-to-image | Supported | `Context.text2img` generates RGB8 pixels from a prompt and initial noise. |
+| Image-to-image | Unsupported | The low-level VAE encoder produces posterior moments. The generation API still needs a source image, denoising strength and a strength-dependent DDIM start step. |
+| Image upscaling | Unsupported | Width and height set the size of a new render. The UNet and VAE upsample internal feature maps. Enlarging a supplied image requires a separate workflow. |
+| SD 1.5 ControlNet | Unsupported | The UNet accepts a latent, timestep and text embeddings. ControlNet requires a conditioning image, ControlNet weights and a way to inject down-block and mid-block residuals. |
+
 ## Build and generate
 
 ```sh
