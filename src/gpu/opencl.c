@@ -45,7 +45,7 @@ typedef struct {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
-    cl_kernel clip_projection, clip_attention, clip_gelu;
+    cl_kernel clip_projection, clip_attention, clip_gelu, time_projection;
     cl_kernel kernel, tiled_conv, tiled_projection, pointwise64, projection64;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials, winograd_workspace;
@@ -155,6 +155,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->conv_partial) clReleaseKernel(g->conv_partial);
     if (g->conv_reduce) clReleaseKernel(g->conv_reduce);
     if (g->tiled_conv) clReleaseKernel(g->tiled_conv);
+    if (g->time_projection) clReleaseKernel(g->time_projection);
     if (g->clip_attention) clReleaseKernel(g->clip_attention);
     if (g->clip_gelu) clReleaseKernel(g->clip_gelu);
     if (g->clip_projection) clReleaseKernel(g->clip_projection);
@@ -219,6 +220,7 @@ void sdzig_gpu_init_unet_norm(Backend *g, const char *source) {
     cl_program program = clCreateProgramWithSource(g->context, 1, &source, NULL, NULL);
     if (!program) return;
     if (clBuildProgram(program, 1, &device, "-cl-fp32-correctly-rounded-divide-sqrt", NULL, NULL) == CL_SUCCESS) {
+        g->time_projection = clCreateKernel(program, "time_projection", NULL);
         g->clip_attention = clCreateKernel(program, "clip_causal_attention", NULL);
         g->clip_gelu = clCreateKernel(program, "clip_quick_gelu", NULL);
         g->output_norm = clCreateKernel(program, "output_norm_silu", NULL);
@@ -811,17 +813,62 @@ done:
     return resident_status(g, status);
 }
 
+typedef struct { const float *weight, *bias; int channels; } TimeAffine;
+typedef struct { cl_mem embedding[3], blocks[22]; } TimeBuffers;
+
+// Two embedding layers followed by the eight down, two mid and twelve up
+// projections. Each block output belongs to the caller for both CFG branches.
+int sdzig_gpu_prepare_times(Backend *g, const float *sinusoidal, const TimeAffine layers[24], TimeBuffers *out) {
+    if (!g->time_projection) return 1;
+    TimeBuffers t = {0};
+    cl_int status;
+    t.embedding[0] = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                    320*sizeof(float), (void *)sinusoidal, &status);
+    if (status != CL_SUCCESS) goto fail;
+    for (int i = 0; i < 24; ++i) {
+        int depth = i == 0 ? 320 : 1280, activate = i < 2;
+        int channels = layers[i].channels;
+        if ((activate && channels != 1280) || channels <= 0 || channels % 32) {
+            status = CL_INVALID_VALUE;
+            goto fail;
+        }
+        cl_mem *dst = activate ? &t.embedding[i+1] : &t.blocks[i-2];
+        *dst = clCreateBuffer(g->context, CL_MEM_READ_WRITE, (size_t)channels*sizeof(float), NULL, &status);
+        if (status != CL_SUCCESS) goto fail;
+        cl_mem args[] = {t.embedding[activate ? i : 2], NULL, NULL, *dst};
+        args[1] = weight_buffer(g, layers[i].weight, (size_t)depth*channels, &status);
+        if (!args[1]) goto fail;
+        args[2] = weight_buffer(g, layers[i].bias, channels, &status);
+        if (!args[2]) goto fail;
+        status = bind_buffers(g->time_projection, args, 4);
+        if (status != CL_SUCCESS) goto fail;
+        status = clSetKernelArg(g->time_projection, 4, sizeof(depth), &depth);
+        if (status != CL_SUCCESS) goto fail;
+        status = clSetKernelArg(g->time_projection, 5, sizeof(activate), &activate);
+        if (status != CL_SUCCESS) goto fail;
+        size_t global = channels, local = 32;
+        status = clEnqueueNDRangeKernel(g->queue, g->time_projection, 1, NULL, &global, &local, 0, NULL, NULL);
+        if (status != CL_SUCCESS) goto fail;
+    }
+    *out = t;
+    return CL_SUCCESS;
+fail:
+    for (int i = 0; i < 3; ++i) if (t.embedding[i]) clReleaseMemObject(t.embedding[i]);
+    for (int i = 0; i < 22; ++i) if (t.blocks[i]) clReleaseMemObject(t.blocks[i]);
+    return resident_status(g, status);
+}
+
 // The in-order queue lets both convolutions share their destination and both
 // normalizations share scratch. A projected shortcut can then overwrite scratch.
 static cl_int unet_residual(Backend *g, const float *input, cl_mem device_input, float *output, int h, int w,
-                            int in_c, int out_c, const float *time, const ResidualWeights *r, cl_mem *retained) {
+                            int in_c, int out_c, const float *time, cl_mem device_time, const ResidualWeights *r, cl_mem *retained) {
     if (!g->unet_norm || !g->time_add || !g->add) return 1;
     if (in_c % 32 || out_c % 32 || (!r->shortcut_w && in_c != out_c)) return CL_INVALID_VALUE;
     int spatial = h * w;
     size_t in_count = (size_t)in_c * spatial, out_count = (size_t)out_c * spatial;
     cl_int status;
     size_t scratch_bytes = (in_count > out_count ? in_count : out_count) * sizeof(float);
-    cl_mem x = device_input, scratch = NULL, result = NULL, timestep = NULL;
+    cl_mem x = device_input, scratch = NULL, result = NULL, timestep = device_time;
     if (!x) {
         x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                            in_count * sizeof(float), (void *)input, &status);
@@ -831,10 +878,11 @@ static cl_int unet_residual(Backend *g, const float *input, cl_mem device_input,
     if (status != CL_SUCCESS) goto done;
     result = take_temporary(g, out_count * sizeof(float), &status);
     if (status != CL_SUCCESS) goto done;
-    // Timestep projections change between steps even when their host address is reused.
-    timestep = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                              out_c * sizeof(float), (void *)time, &status);
-    if (status != CL_SUCCESS) goto done;
+    if (!timestep) {
+        timestep = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                  out_c * sizeof(float), (void *)time, &status);
+        if (status != CL_SUCCESS) goto done;
+    }
 
     status = resident_norm(g, g->unet_norm, x, scratch, r->norm1_w, r->norm1_b, in_c, spatial, 32);
     if (status != CL_SUCCESS) goto done;
@@ -865,7 +913,7 @@ static cl_int unet_residual(Backend *g, const float *input, cl_mem device_input,
     } else if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, out_count * sizeof(float), output, 0, NULL, NULL);
 done:
-    if (timestep) clReleaseMemObject(timestep);
+    if (timestep && !device_time) clReleaseMemObject(timestep);
     return_temporary(g, result, out_count * sizeof(float));
     return_temporary(g, scratch, scratch_bytes);
     if (x && !device_input) clReleaseMemObject(x);
@@ -874,7 +922,7 @@ done:
 
 int sdzig_gpu_unet_residual(Backend *g, const float *input, float *output, int h, int w,
                             int in_c, int out_c, const float *time, const ResidualWeights *r) {
-    return unet_residual(g, input, NULL, output, h, w, in_c, out_c, time, r, NULL);
+    return unet_residual(g, input, NULL, output, h, w, in_c, out_c, time, NULL, r, NULL);
 }
 
 // Sequential VAE ResNet blocks at one spatial resolution. The input is borrowed;
@@ -974,7 +1022,7 @@ int sdzig_gpu_prefix_read(Backend *g, const TransformerPrefix *p, float *output)
 }
 
 static int transformer_prefix(Backend *g, const float *input, cl_mem device_input, int h, int w, int in_c,
-                                 int dim, const float *time, const ResidualWeights *r,
+                                 int dim, const float *time, cl_mem device_time, const ResidualWeights *r,
                                  const PrefixWeights *aw, float scale, TransformerPrefix **out) {
     int tokens = h*w;
     if (tokens > 4096 || !g->spatial_norm || !g->layer_norm || !g->attention || !g->geglu) return 1;
@@ -985,7 +1033,7 @@ static int transformer_prefix(Backend *g, const float *input, cl_mem device_inpu
     p->dim = dim;
     size_t bytes = (size_t)tokens*dim*sizeof(float);
     cl_mem rows = NULL, k = NULL, v = NULL;
-    cl_int status = unet_residual(g, input, device_input, NULL, h, w, in_c, dim, time, r, &p->spatial);
+    cl_int status = unet_residual(g, input, device_input, NULL, h, w, in_c, dim, time, device_time, r, &p->spatial);
     if (status != CL_SUCCESS) goto done;
     cl_mem *buffers[] = {&p->token, &p->query, &rows, &k, &v};
     for (size_t i = 0; i < 5; ++i) {
@@ -1023,7 +1071,7 @@ done:
 int sdzig_gpu_transformer_prefix(Backend *g, const float *input, int h, int w, int in_c,
                                  int dim, const float *time, const ResidualWeights *r,
                                  const PrefixWeights *aw, float scale, TransformerPrefix **out) {
-    return transformer_prefix(g, input, NULL, h, w, in_c, dim, time, r, aw, scale, out);
+    return transformer_prefix(g, input, NULL, h, w, in_c, dim, time, NULL, r, aw, scale, out);
 }
 
 // A recycled host projection address can contain a different prompt. Use the
@@ -1291,8 +1339,8 @@ int sdzig_gpu_up_finish(Backend *g, cl_mem input, int c, int h, int w,
 
 // On the down path input is already the complete activation. On the up path
 // paste the current channels before the saved channels, exactly as in host CHW.
-int sdzig_gpu_skip_resnet(Backend *g, cl_mem input, const float *current, int current_c,
-                          int h, int w, int in_c, int dim, const float *time,
+static int skip_resnet(Backend *g, cl_mem input, const float *current, int current_c,
+                          int h, int w, int in_c, int dim, const float *time, cl_mem device_time,
                           const ResidualWeights *r, const PrefixWeights *aw, float scale,
                           float *host_out, void **out) {
     cl_int status;
@@ -1308,11 +1356,11 @@ int sdzig_gpu_skip_resnet(Backend *g, cl_mem input, const float *current, int cu
     }
     if (aw) {
         TransformerPrefix *p = NULL;
-        status = transformer_prefix(g, NULL, input, h, w, in_c, dim, time, r, aw, scale, &p);
+        status = transformer_prefix(g, NULL, input, h, w, in_c, dim, time, device_time, r, aw, scale, &p);
         if (status == CL_SUCCESS) *out = p;
     } else {
         cl_mem result = NULL;
-        status = unet_residual(g, NULL, input, host_out, h, w, in_c, dim, time, r,
+        status = unet_residual(g, NULL, input, host_out, h, w, in_c, dim, time, device_time, r,
                                host_out ? NULL : &result);
         if (status == CL_SUCCESS) *out = result;
     }
@@ -1320,4 +1368,18 @@ done:
     if (concat) clReleaseMemObject(concat);
     if (rows) clReleaseMemObject(rows);
     return resident_status(g, status);
+}
+
+int sdzig_gpu_skip_resnet(Backend *g, cl_mem input, const float *current, int current_c,
+                          int h, int w, int in_c, int dim, const float *time,
+                          const ResidualWeights *r, const PrefixWeights *aw, float scale,
+                          float *host_out, void **out) {
+    return skip_resnet(g, input, current, current_c, h, w, in_c, dim, time, NULL, r, aw, scale, host_out, out);
+}
+
+int sdzig_gpu_skip_resnet_device_time(Backend *g, cl_mem input, const float *current, int current_c,
+                          int h, int w, int in_c, int dim, cl_mem time,
+                          const ResidualWeights *r, const PrefixWeights *aw, float scale,
+                          float *host_out, void **out) {
+    return skip_resnet(g, input, current, current_c, h, w, in_c, dim, NULL, time, r, aw, scale, host_out, out);
 }

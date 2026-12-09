@@ -452,6 +452,8 @@ fn prefixWeights(attn: *const AttnW) @import("gpu.zig").PrefixWeights {
     };
 }
 
+const ProjectedTime = union(enum) { host: []const f32, device: *anyopaque };
+
 const SkipGraph = struct {
     gpu: *@import("gpu.zig").Backend,
     ops: @import("gpu.zig").SkipOps,
@@ -477,11 +479,17 @@ const SkipGraph = struct {
 
     // An attention block returns its prefix, a saved plain block returns a
     // device tensor, and a plain up block writes directly to its host consumer.
-    fn resnet(g: SkipGraph, skip: *anyopaque, current: ?[*]const f32, current_c: usize, h: usize, w: usize, in_c: usize, c: usize, time: []const f32, rw: *const ResnetW, aw: ?*const AttnW, host_out: ?[*]f32) !?*anyopaque {
+    fn resnet(g: SkipGraph, skip: *anyopaque, current: ?[*]const f32, current_c: usize, h: usize, w: usize, in_c: usize, c: usize, time: ProjectedTime, rw: *const ResnetW, aw: ?*const AttnW, host_out: ?[*]f32) !?*anyopaque {
         const weights = if (aw) |attn| prefixWeights(attn) else undefined;
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c / num_heads)));
         var result: ?*anyopaque = null;
-        try check(g.ops.resnet(g.gpu.handle, skip, current, @intCast(current_c), @intCast(h), @intCast(w), @intCast(in_c), @intCast(c), time.ptr, &residualWeights(rw), if (aw != null) &weights else null, scale, host_out, &result));
+        switch (time) {
+            inline else => |value, kind| {
+                const dispatch = if (kind == .device) g.gpu.time_ops.?.resnet else g.ops.resnet;
+                const arg = if (kind == .device) value else value.ptr;
+                try check(dispatch(g.gpu.handle, skip, current, @intCast(current_c), @intCast(h), @intCast(w), @intCast(in_c), @intCast(c), arg, &residualWeights(rw), if (aw != null) &weights else null, scale, host_out, &result));
+            },
+        }
         g.gpu.dispatches += @as(usize, if (rw.shortcut_w != null) 7 else 6) + @as(usize, if (aw != null) 10 else 0);
         return result;
     }
@@ -707,16 +715,11 @@ fn concatChannels(a: []const f32, b: []const f32, ca: usize, cb: usize, h: usize
     }
 }
 
-/// Sinusoidal timestep embedding + 2-layer MLP (diffusers Timesteps +
-/// TimestepEmbedding). flip_sin_to_cos=true, freq_shift=0, max_period=10000.
-/// Output is the raw 1280-dimensional timestep embedding.
-fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []f32) !void {
+fn sinusoidalTime(t: f32, sinusoidal: *[320]f32) void {
     // Timesteps(num_channels=320, flip_sin_to_cos=true, freq_shift=0):
     //   half_dim = 160; freq_i = exp(-log(10000) * i / 160); emb = t * freq_i;
     //   flip_sin_to_cos=true -> concat [cos(emb), sin(emb)].
     const dim_in = 320;
-    const dim_h = 1280;
-    const sinusoidal = try scratch.allocator().alloc(f32, dim_in);
     const half = dim_in / 2; // 160
     const max_period = 10000.0;
     for (0..half) |i| {
@@ -725,6 +728,16 @@ fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []
         sinusoidal[i] = @cos(arg);
         sinusoidal[half + i] = @sin(arg);
     }
+}
+
+/// Sinusoidal timestep embedding + 2-layer MLP (diffusers Timesteps +
+/// TimestepEmbedding). flip_sin_to_cos=true, freq_shift=0, max_period=10000.
+/// Output is the raw 1280-dimensional timestep embedding.
+fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []f32) !void {
+    var sinusoidal: [320]f32 = undefined;
+    sinusoidalTime(t, &sinusoidal);
+    const dim_in = 320;
+    const dim_h = 1280;
     const hidden = try scratch.allocator().alloc(f32, dim_h);
     for (0..dim_h) |o| {
         var acc: f32 = weights.time_linear1_b[o];
@@ -795,6 +808,89 @@ pub fn forwardControlled(scratch: *Scratch, base: *Weights, control: *Weights, h
     try forwardConditioned(scratch, base, weight_alloc, input, out, null, &prefix, .{ .inject = &residuals });
 }
 
+const StepTimes = union(enum) {
+    host: [22][]const f32,
+    device: @import("gpu.zig").TimeBuffers,
+
+    fn block(times: *const StepTimes, index: usize) ProjectedTime {
+        return switch (times.*) {
+            .host => |*values| .{ .host = values[index] },
+            .device => |*buffers| .{ .device = buffers.blocks[index] },
+        };
+    }
+
+    fn down(times: *const StepTimes, b: usize, r: usize) ProjectedTime {
+        return times.block(b * 2 + r);
+    }
+    fn mid(times: *const StepTimes, r: usize) ProjectedTime {
+        return times.block(8 + r);
+    }
+    fn up(times: *const StepTimes, b: usize, r: usize) ProjectedTime {
+        return times.block(10 + b * 3 + r);
+    }
+
+    fn release(times: *const StepTimes, graph: ?SkipGraph) void {
+        if (times.* == .device) {
+            const drop = graph.?.ops.release;
+            for (times.device.blocks) |handle| drop(handle);
+            for (times.device.embedding) |handle| drop(handle);
+        }
+    }
+};
+
+fn timeAffine(w: []const f32, b: []const f32, depth: usize, channels: usize) !@import("gpu.zig").TimeAffine {
+    if (b.len != channels or w.len != depth * channels) return error.InvalidTimeWeights;
+    return .{ .weight = w.ptr, .bias = b.ptr, .channels = @intCast(b.len) };
+}
+
+fn activatedTime(scratch: *Scratch, weights: *Weights, t: f32, cap: ?*Capture) ![]const f32 {
+    const embedding = try scratch.allocator().alloc(f32, 1280);
+    try timestepEmbedding(scratch, weights, t, embedding);
+    if (cap) |c| try c.record("time_emb", embedding);
+    for (embedding) |*value| value.* = math.silu(value.*);
+    return embedding;
+}
+
+fn prepareTimes(scratch: *Scratch, weights: *Weights, t: f32, host_embedding: ?[]const f32, graph: ?SkipGraph, encoder_only: bool) !StepTimes {
+    var blocks: [22]*const ResnetW = undefined;
+    for (&weights.down_resnets, 0..) |*block, b| for (block, 0..) |*rw, r| {
+        blocks[b * 2 + r] = rw;
+    };
+    for (&weights.mid_resnets, 0..) |*rw, r| blocks[8 + r] = rw;
+    if (!encoder_only) {
+        for (&weights.up_resnets, 0..) |*block, b| for (block, 0..) |*rw, r| {
+            blocks[10 + b * 3 + r] = rw;
+        };
+    }
+
+    if (graph) |g| if (g.gpu.time_ops) |ops| {
+        std.debug.assert(!encoder_only and host_embedding == null);
+        var layers: [24]@import("gpu.zig").TimeAffine = undefined;
+        layers[0] = try timeAffine(weights.time_linear1_w, weights.time_linear1_b, 320, 1280);
+        layers[1] = try timeAffine(weights.time_linear2_w, weights.time_linear2_b, 1280, 1280);
+        for (layers[2..], blocks, 0..) |*layer, rw, i| {
+            const channels = if (i < 8) down_channels[i / 2] else if (i < 10) 1280 else up_out_channels[(i - 10) / 3];
+            layer.* = try timeAffine(rw.temb_w, rw.temb_b, 1280, channels);
+        }
+        var sinusoidal: [320]f32 = undefined;
+        sinusoidalTime(t, &sinusoidal);
+        var buffers: @import("gpu.zig").TimeBuffers = undefined;
+        switch (ops.prepare(g.gpu.handle, &sinusoidal, &layers, &buffers)) {
+            0 => {
+                g.gpu.dispatches += layers.len;
+                return .{ .device = buffers };
+            },
+            1 => {}, // A missing kernel or resource shortage keeps the host path available.
+            else => return error.GpuDispatchFailed,
+        }
+    };
+    const embedding = host_embedding orelse try activatedTime(scratch, weights, t, null);
+    var times = StepTimes{ .host = undefined };
+    const count: usize = if (encoder_only) 10 else 22;
+    for (blocks[0..count], times.host[0..count]) |rw, *dst| dst.* = try projectTime(scratch.allocator(), embedding, rw);
+    return times;
+}
+
 const Prefix = struct {
     height: usize,
     width: usize,
@@ -805,13 +901,12 @@ const Prefix = struct {
     device: ?DevicePrefix,
     tokens: []f32,
     query: []f32,
-    down_time: [4][2][]f32,
-    mid_time: [2][]f32,
-    up_time: [4][3][]f32,
+    time: StepTimes,
 
     fn releaseDevice(p: *const Prefix) void {
         if (p.device) |device| device.release();
         if (p.input_skip) |skip| p.graph.?.ops.release(skip);
+        p.time.release(p.graph);
     }
 };
 
@@ -825,14 +920,14 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
     const w0 = if (input.shape) |shape| shape.w else side;
     if (h0 == 0 or w0 == 0 or latent_n % in_c != 0 or spatial / h0 != w0 or spatial % h0 != 0 or out.len != 4 * spatial) return error.InvalidLatentShape;
 
-    const time_emb = try scratch.allocator().alloc(f32, 1280);
-    try timestepEmbedding(scratch, weights, input.timestep, time_emb);
-    if (cap) |c| try c.record("time_emb", time_emb);
-    // Every residual block consumes the same activated embedding.
-    for (time_emb) |*value| value.* = math.silu(value.*);
-
     // --- conv_in: 4 or 9 -> 320 ---
     const graph = if (enable_skips and cap == null and h0 * w0 <= 4096) SkipGraph.available() else null;
+    // Without resident up blocks the second mid ResNet consumes a host vector.
+    const time_graph = if (graph != null and graph.?.gpu.up != null and graph.?.gpu.time_ops != null) graph else null;
+    const host_embedding = if (time_graph != null)
+        null
+    else
+        try activatedTime(scratch, weights, input.timestep, cap);
     const cur: []f32 = if (graph == null) try scratch.allocator().alloc(f32, 320 * h0 * w0) else &.{};
     var prefix: Prefix = undefined;
     prefix.graph = graph;
@@ -850,17 +945,8 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
     prefix.height = h0;
     prefix.width = w0;
     prefix.conv_in = cur;
-    for (&weights.down_resnets, &prefix.down_time) |*block, *times|
-        for (block, times) |*rw, *dst| {
-            dst.* = try projectTime(scratch.allocator(), time_emb, rw);
-        };
-    for (&weights.mid_resnets, &prefix.mid_time) |*rw, *dst| dst.* = try projectTime(scratch.allocator(), time_emb, rw);
-    if (hint == null) {
-        for (&weights.up_resnets, &prefix.up_time) |*block, *times|
-            for (block, times) |*rw, *dst| {
-                dst.* = try projectTime(scratch.allocator(), time_emb, rw);
-            };
-    }
+    prefix.time = try prepareTimes(scratch, weights, input.timestep, host_embedding, time_graph, hint != null);
+    errdefer prefix.time.release(graph);
     prefix.first_resnet = if (graph == null) try scratch.allocator().alloc(f32, cur.len) else &.{};
     var temporary = Scratch.init(scratch.arena.child_allocator);
     defer temporary.deinit();
@@ -873,13 +959,13 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
             w0,
             320,
             320,
-            prefix.down_time[0][0],
+            prefix.time.down(0, 0),
             &weights.down_resnets[0][0],
             &weights.down_attn[0][0],
             null,
         );
         break :device g.prefix(handle.?);
-    } else try prepareResnet(&temporary, cur, 320, 320, h0, w0, prefix.down_time[0][0], &weights.down_resnets[0][0], if (cap == null) &weights.down_attn[0][0] else null, prefix.first_resnet);
+    } else try prepareResnet(&temporary, cur, 320, 320, h0, w0, prefix.time.down(0, 0).host, &weights.down_resnets[0][0], if (cap == null) &weights.down_attn[0][0] else null, prefix.first_resnet);
     if (prefix.device != null) {
         prefix.tokens = &.{};
         prefix.query = &.{};
@@ -987,11 +1073,11 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             };
             const attn = if (has_attn) &weights.down_attn[block][rn] else null;
             const device = if (first) prefix.device else if (graph) |g| device: {
-                const result = (try g.resnet(saved[skip_i - 1].?, null, 0, cur_h, cur_w, in_c, c, prefix.down_time[block][rn], &rw, attn, null)).?;
+                const result = (try g.resnet(saved[skip_i - 1].?, null, 0, cur_h, cur_w, in_c, c, prefix.time.down(block, rn), &rw, attn, null)).?;
                 if (has_attn) break :device g.prefix(result);
                 saved[skip_i] = result;
                 break :device null;
-            } else try prepareResnet(&work, cur, in_c, c, cur_h, cur_w, prefix.down_time[block][rn], &rw, if (has_attn and cap == null) &weights.down_attn[block][rn] else null, r_out);
+            } else try prepareResnet(&work, cur, in_c, c, cur_h, cur_w, prefix.time.down(block, rn).host, &rw, if (has_attn and cap == null) &weights.down_attn[block][rn] else null, r_out);
             defer if (!first) {
                 if (device) |p| p.release();
             };
@@ -1041,20 +1127,20 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
     const ma: []f32 = if (up_ops == null) try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w) else &.{};
     {
         const device = if (graph) |g| device: {
-            const handle = try g.resnet(saved[skip_i - 1].?, null, 0, cur_h, cur_w, mid_c, mid_c, prefix.mid_time[0], &weights.mid_resnets[0], &weights.mid_attn, null);
+            const handle = try g.resnet(saved[skip_i - 1].?, null, 0, cur_h, cur_w, mid_c, mid_c, prefix.time.mid(0), &weights.mid_resnets[0], &weights.mid_attn, null);
             break :device g.prefix(handle.?);
-        } else try prepareResnet(&work, cur, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[0], &weights.mid_resnets[0], if (cap == null) &weights.mid_attn else null, m0);
+        } else try prepareResnet(&work, cur, mid_c, mid_c, cur_h, cur_w, prefix.time.mid(0).host, &weights.mid_resnets[0], if (cap == null) &weights.mid_attn else null, m0);
         defer if (device) |p| p.release();
         if (cap) |cp| try cp.record("mid.resnet.0", m0);
         try spatialTransformer(&work, alloc, m0, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, null, device, if (up_ops != null) &current_device else null, ma);
     }
     if (cap) |cp| try cp.record("mid.attn", ma);
     if (current_device) |mid_attention| {
-        current_device = try graph.?.resnet(mid_attention, null, 0, cur_h, cur_w, mid_c, mid_c, prefix.mid_time[1], &weights.mid_resnets[1], null, null);
+        current_device = try graph.?.resnet(mid_attention, null, 0, cur_h, cur_w, mid_c, mid_c, prefix.time.mid(1), &weights.mid_resnets[1], null, null);
         graph.?.ops.release(mid_attention);
     } else {
         const m1 = try scratch.allocator().alloc(f32, mid_c * cur_h * cur_w);
-        try resnetForward(&work, ma, mid_c, mid_c, cur_h, cur_w, prefix.mid_time[1], &weights.mid_resnets[1], m1);
+        try resnetForward(&work, ma, mid_c, mid_c, cur_h, cur_w, prefix.time.mid(1).host, &weights.mid_resnets[1], m1);
         if (cap) |cp| try cp.record("mid.resnet.1", m1);
         cur = m1;
     }
@@ -1133,7 +1219,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                     up_w,
                     concat_c,
                     out_c,
-                    prefix.up_time[ub][rn],
+                    prefix.time.up(ub, rn),
                     rw,
                     attn,
                     if (has_attn or up_ops != null) null else r_out.ptr,
@@ -1141,7 +1227,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                 if (has_attn) break :device g.prefix(handle.?);
                 current_device = handle;
                 break :device null;
-            } else try prepareResnet(&work, cur, concat_c, out_c, up_h, up_w, prefix.up_time[ub][rn], rw, if (cap == null) attn else null, r_out);
+            } else try prepareResnet(&work, cur, concat_c, out_c, up_h, up_w, prefix.time.up(ub, rn).host, rw, if (cap == null) attn else null, r_out);
             defer if (device) |p| p.release();
             if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.resnet.{d}", .{ ub, rn }), r_out);
             cur = r_out;

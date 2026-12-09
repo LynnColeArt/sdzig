@@ -113,6 +113,23 @@ pub const SkipOps = struct {
         };
     }
 };
+pub const TimeAffine = extern struct { weight: [*]const f32, bias: [*]const f32, channels: c_int };
+pub const TimeBuffers = extern struct {
+    // Keep intermediates alive until the queue has consumed all projections.
+    embedding: [3]*anyopaque,
+    blocks: [22]*anyopaque,
+};
+pub const TimeOps = struct {
+    prepare: *const fn (*anyopaque, *const [320]f32, *const [24]TimeAffine, *TimeBuffers) callconv(.c) c_int,
+    resnet: *const fn (*anyopaque, *anyopaque, ?[*]const f32, c_int, c_int, c_int, c_int, c_int, *anyopaque, *const ResidualWeights, ?*const PrefixWeights, f32, ?[*]f32, *?*anyopaque) callconv(.c) c_int,
+
+    fn load(lib: *std.DynLib) ?TimeOps {
+        return .{
+            .prepare = lib.lookup(@FieldType(TimeOps, "prepare"), "sdzig_gpu_prepare_times") orelse return null,
+            .resnet = lib.lookup(@FieldType(TimeOps, "resnet"), "sdzig_gpu_skip_resnet_device_time") orelse return null,
+        };
+    }
+};
 pub const UpOps = struct {
     concat: *const fn (*anyopaque, *anyopaque, *anyopaque, c_int, c_int, c_int, *?*anyopaque) callconv(.c) c_int,
     resize: *const fn (*anyopaque, *anyopaque, c_int, c_int, c_int, c_int, c_int, [*]const f32, [*]const f32, *?*anyopaque) callconv(.c) c_int,
@@ -178,6 +195,7 @@ pub const Backend = struct {
     decoder_up: ?DecoderUp = null,
     up: ?UpOps = null,
     skips: ?SkipOps = null,
+    time_ops: ?TimeOps = null,
     prompt_branch: ?PromptBranch = null,
     resident_transformer: ?ResidentTransformer = null,
     unet_residual: ?UnetResidual = null,
@@ -199,7 +217,7 @@ pub const Backend = struct {
             @embedFile("gpu/attention_d40.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl") ++ "\n" ++ @embedFile("gpu/clip_projection.cl");
         const handle = open(source) orelse return error.GpuUnavailable;
         if (lib.lookup(InitUnetNorm, "sdzig_gpu_init_unet_norm")) |init_norm|
-            init_norm(handle, @embedFile("gpu/unet_norm.cl") ++ "\n" ++ @embedFile("gpu/clip_encoder.cl"));
+            init_norm(handle, @embedFile("gpu/unet_norm.cl") ++ "\n" ++ @embedFile("gpu/clip_encoder.cl") ++ "\n" ++ @embedFile("gpu/time_projection.cl"));
         return .{
             .lib = lib,
             .handle = handle,
@@ -212,6 +230,7 @@ pub const Backend = struct {
             .transformer_output = lib.lookup(TransformerOutput, "sdzig_gpu_transformer_output"),
             .up = UpOps.load(&lib),
             .skips = SkipOps.load(&lib),
+            .time_ops = TimeOps.load(&lib),
             .prompt_branch = lib.lookup(PromptBranch, "sdzig_gpu_prompt_branch"),
             .resident_transformer = ResidentTransformer.load(&lib),
             .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),

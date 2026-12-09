@@ -483,6 +483,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     try std.testing.expectEqualSlices(u8, uploaded, cached);
                 }
             }
+            if (backend.time_ops) |ops| {
+                backend.time_ops = null;
+                defer backend.time_ops = ops;
+                var host_time_options = options;
+                host_time_options.negative_prompt = "cloudy";
+                host_time_options.progress_callback = null;
+                const host_time = try ctx.text2img("a red car", host_time_options);
+                defer allocator.free(host_time);
+                try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, host_time));
+            }
             if (backend.up) |ops| {
                 backend.up = null;
                 defer backend.up = ops;
