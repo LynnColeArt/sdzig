@@ -94,7 +94,7 @@ For `ctx.inpaint(prompt, source_rgb8, mask, opts)`, supply one mask byte per sou
 
 The UNet input weight shape selects the inpainting path automatically. With base four-channel SD 1.5, each selected pixel activates its 8×8 latent cell, and the sampler restores protected cells after each step. An all-white mask gives the same result as img2img.
 
-With the dedicated nine-channel SD 1.5 checkpoint, the UNet receives four noisy latent planes, the nearest-neighbor latent mask and four VAE planes from the masked source. Masked RGB values are zeroed after normalization. Strength one starts with pure noise. Lower strengths start from a noised encoding of the source. The same `ctx.inpaint` call and CLI command work on CPU and OpenCL.
+With the dedicated nine-channel SD 1.5 checkpoint, the UNet receives four noisy latent planes, the nearest-neighbor latent mask and four VAE planes from the masked source. Masked RGB values are zeroed after normalization. Strength one starts with pure noise. Lower strengths start from a noised encoding of the source. The same `ctx.inpaint` call and CLI command work on CPU and OpenCL. [512×512 masked parity and image times](benchmarks/inpaint-512.md)
 
 ## ControlNet
 
