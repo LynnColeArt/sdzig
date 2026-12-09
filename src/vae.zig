@@ -291,6 +291,28 @@ fn midForward(
     cap: ?*Capture,
     prefix: []const u8,
 ) !void {
+    if (cap == null and h * w <= 4096) {
+        if (@import("gpu.zig").active) |gpu| if (!gpu.failed) {
+            if (gpu.vae_mid) |dispatch| {
+                const weights = @import("gpu.zig").VaeMidWeights{
+                    .resnet = .{ vaeResidual(r0.*), vaeResidual(r1.*) },
+                    .norm_w = aw.gn_w.ptr,
+                    .norm_b = aw.gn_b.ptr,
+                    .qkv_w = .{ aw.q_w.ptr, aw.k_w.ptr, aw.v_w.ptr },
+                    .qkv_b = .{ aw.q_b.ptr, aw.k_b.ptr, aw.v_b.ptr },
+                    .out_w = aw.proj_w.ptr,
+                    .out_b = aw.proj_b.ptr,
+                };
+                const scale = 1.0 / @sqrt(@as(f32, 512));
+                const status = dispatch(gpu.handle, x.ptr, out.ptr, @intCast(h), @intCast(w), scale, &weights);
+                if (status == 0) {
+                    gpu.dispatches += 16;
+                    return;
+                }
+                if (status != 1) return error.GpuDispatchFailed;
+            }
+        };
+    }
     const m0 = try scratch.allocator().alloc(f32, 512 * h * w);
     try resnetForward(scratch, x, 512, 512, h, w, r0, m0);
     if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "{s}.resnet.0", .{prefix}), m0);

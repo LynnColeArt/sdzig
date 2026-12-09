@@ -373,6 +373,13 @@ fn checkImageGeneration(ctx: *sd.Context) !void {
     defer alloc.free(partial);
     try std.testing.expectEqualSlices(u8, source[0 .. 317 * 3], partial[0 .. 317 * 3]);
     try std.testing.expect(!std.mem.eql(u8, source[317 * 3 ..], partial[317 * 3 ..]));
+    if (ctx.gpu) |*backend| if (backend.vae_mid) |dispatch| {
+        backend.vae_mid = null;
+        defer backend.vae_mid = dispatch;
+        const previous = try ctx.inpaint("glass", source, mask, opts);
+        defer alloc.free(previous);
+        try std.testing.expectEqualSlices(u8, previous, partial);
+    };
     if (ctx.gpu) |*backend| if (backend.encoder_down) |dispatch| {
         backend.encoder_down = null;
         defer backend.encoder_down = dispatch;

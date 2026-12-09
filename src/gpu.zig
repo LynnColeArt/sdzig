@@ -143,6 +143,16 @@ pub const UpOps = struct {
         };
     }
 };
+pub const VaeMidWeights = extern struct {
+    resnet: [2]ResidualWeights,
+    norm_w: [*]const f32,
+    norm_b: [*]const f32,
+    qkv_w: [3][*]const f32,
+    qkv_b: [3][*]const f32,
+    out_w: [*]const f32,
+    out_b: [*]const f32,
+};
+const VaeMid = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, f32, *const VaeMidWeights) callconv(.c) c_int;
 pub const EncoderDownWeights = extern struct {
     input_w: [*]const f32,
     input_b: [*]const f32,
@@ -191,6 +201,7 @@ pub const Backend = struct {
     feed_forward: ?FeedForward = null,
     transformer_output: ?TransformerOutput = null,
     decoder_last: ?DecoderLast = null,
+    vae_mid: ?VaeMid = null,
     encoder_down: ?EncoderDown = null,
     decoder_up: ?DecoderUp = null,
     up: ?UpOps = null,
@@ -234,6 +245,7 @@ pub const Backend = struct {
             .prompt_branch = lib.lookup(PromptBranch, "sdzig_gpu_prompt_branch"),
             .resident_transformer = ResidentTransformer.load(&lib),
             .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),
+            .vae_mid = lib.lookup(VaeMid, "sdzig_gpu_vae_mid"),
             .encoder_down = lib.lookup(EncoderDown, "sdzig_gpu_encoder_down"),
             .decoder_up = lib.lookup(DecoderUp, "sdzig_gpu_decoder_up"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),

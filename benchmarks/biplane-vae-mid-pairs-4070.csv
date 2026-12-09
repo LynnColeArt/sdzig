@@ -1,0 +1,13 @@
+process,pair,first,original_image_ms,original_encode_ms,original_decode_ms,original_decoder_mid_ms,resident_image_ms,resident_encode_ms,resident_decode_ms,resident_decoder_mid_ms
+1,1,original,3789,503,611,310,3410,289,416,112
+1,2,resident,3772,491,618,311,3361,293,389,101
+1,3,original,3872,503,622,312,3459,302,421,112
+1,4,resident,3844,508,613,314,3409,303,414,110
+1,5,original,3881,520,619,311,3460,304,415,109
+1,6,resident,3910,516,612,311,3445,303,421,110
+2,1,original,3863,519,616,316,3403,288,402,106
+2,2,resident,3840,508,604,302,3459,298,409,107
+2,3,original,3882,519,644,331,3426,297,409,107
+2,4,resident,3852,514,609,307,3450,292,413,108
+2,5,original,3876,507,623,317,3447,301,420,110
+2,6,resident,3831,502,603,309,3412,289,405,107

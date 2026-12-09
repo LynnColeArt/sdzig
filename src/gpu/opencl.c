@@ -55,7 +55,7 @@ typedef struct {
     cl_kernel norm, add, geglu, tiled_geglu, time_add, unet_norm;
     cl_kernel resnorm_stats, resnorm_apply, spatial_stats, spatial_transpose;
     cl_mem resnorm_groups;
-    cl_kernel spatial_norm, layer_norm, output_norm, resize;
+    cl_kernel vae_norm_rows, spatial_norm, layer_norm, output_norm, resize;
     Weight *weights;
     PromptKV prompt_kv[PROMPT_KV_CAPACITY];
     uint64_t prompt_clock;
@@ -131,6 +131,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->resize) clReleaseKernel(g->resize);
     if (g->spatial_norm) clReleaseKernel(g->spatial_norm);
     if (g->layer_norm) clReleaseKernel(g->layer_norm);
+    if (g->vae_norm_rows) clReleaseKernel(g->vae_norm_rows);
     if (g->unet_norm) clReleaseKernel(g->unet_norm);
     if (g->time_add) clReleaseKernel(g->time_add);
     if (g->tiled_geglu) clReleaseKernel(g->tiled_geglu);
@@ -232,6 +233,7 @@ void sdzig_gpu_init_unet_norm(Backend *g, const char *source) {
         if (g->resnorm_stats && g->resnorm_apply)
             g->resnorm_groups = clCreateBuffer(g->context, CL_MEM_READ_WRITE, 32*sizeof(cl_float2), NULL, NULL);
         g->unet_norm = clCreateKernel(program, "unet_norm_silu", NULL);
+        g->vae_norm_rows = clCreateKernel(program, "vae_norm_rows", NULL);
         g->spatial_norm = clCreateKernel(program, "spatial_norm_rows", NULL);
         g->layer_norm = clCreateKernel(program, "token_layer_norm", NULL);
     }
@@ -722,8 +724,8 @@ static cl_int enqueue_group_norm(Backend *g, cl_mem *buffers, int spatial, int p
     return clEnqueueNDRangeKernel(g->queue, apply, 1, NULL, &global, &local, 0, NULL, NULL);
 }
 
-static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, const float *w,
-                            const float *b, int channels, int spatial, int groups) {
+static cl_int resident_norm_mode(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, const float *w,
+                            const float *b, int channels, int spatial, int groups, int use_split_stats) {
     int per_group = (int)((size_t)channels * spatial / groups);
     cl_int status = CL_SUCCESS;
     cl_mem buffers[] = {x, out, NULL, NULL};
@@ -732,7 +734,7 @@ static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, 
     buffers[3] = weight_buffer(g, b, channels, &status);
     if (status != CL_SUCCESS) return status;
     int transpose = kernel == g->spatial_norm && g->spatial_stats && g->spatial_transpose && spatial % 16 == 0 && channels % 32 == 0;
-    if ((kernel == g->unet_norm || transpose) && g->resnorm_groups && groups == 32 && spatial >= 256 && per_group % 256 == 0) {
+    if (use_split_stats && (kernel == g->unet_norm || transpose) && g->resnorm_groups && groups == 32 && spatial >= 256 && per_group % 256 == 0) {
         status = enqueue_group_norm(g, buffers, spatial, per_group, transpose);
         if (!resource_failure(status)) return status;
     }
@@ -744,6 +746,11 @@ static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, 
     if (status != CL_SUCCESS) return status;
     size_t local = 256, global = (size_t)groups * local;
     return clEnqueueNDRangeKernel(g->queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL);
+}
+
+static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, const float *w,
+                            const float *b, int channels, int spatial, int groups) {
+    return resident_norm_mode(g, kernel, x, out, w, b, channels, spatial, groups, 1);
 }
 
 typedef struct { const float *weight, *bias; } ClipAffine;
@@ -929,7 +936,7 @@ int sdzig_gpu_unet_residual(Backend *g, const float *input, float *output, int h
 // on success the caller owns the returned buffer. The in-order queue lets
 // both convolutions share a destination and the shortcut reuse norm scratch.
 static cl_int vae_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w,
-                         int in_c, int out_c, const ResidualWeights *blocks, int block_count) {
+                         int in_c, int out_c, const ResidualWeights *blocks, int block_count, cl_kernel norm_kernel) {
     int spatial = h*w;
     size_t n = (size_t)out_c*spatial, scratch_count = (size_t)in_c*spatial;
     cl_int status;
@@ -937,7 +944,7 @@ static cl_int vae_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w,
     cl_mem norm = clCreateBuffer(g->context, CL_MEM_READ_WRITE,
                                  (scratch_count > n ? scratch_count : n)*sizeof(float), NULL, &status);
     if (status != CL_SUCCESS) goto done;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 2 && i < block_count; ++i) {
         states[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE, n*sizeof(float), NULL, &status);
         if (status != CL_SUCCESS) goto done;
     }
@@ -946,11 +953,11 @@ static cl_int vae_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w,
         cl_mem y = states[i%2];
         const ResidualWeights *r = &blocks[i];
         int channels = i == 0 ? in_c : out_c;
-        status = resident_norm(g, g->norm, x, norm, r->norm1_w, r->norm1_b, channels, spatial, 32);
+        status = resident_norm_mode(g, norm_kernel, x, norm, r->norm1_w, r->norm1_b, channels, spatial, 32, 0);
         if (status != CL_SUCCESS) goto done;
         status = resident_conv(g, norm, y, r->conv1_w, r->conv1_b, channels, out_c, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;
-        status = resident_norm(g, g->norm, y, norm, r->norm2_w, r->norm2_b, out_c, spatial, 32);
+        status = resident_norm_mode(g, norm_kernel, y, norm, r->norm2_w, r->norm2_b, out_c, spatial, 32, 0);
         if (status != CL_SUCCESS) goto done;
         status = resident_conv(g, norm, y, r->conv2_w, r->conv2_b, out_c, out_c, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;
@@ -973,6 +980,53 @@ done:
     return status;
 }
 
+typedef struct {
+    ResidualWeights resnet[2];
+    const float *norm_w, *norm_b;
+    const float *qkv_w[3], *qkv_b[3], *out_w, *out_b;
+} VaeMidWeights;
+
+// The normalized attention input and attention result occupy the same rows
+// buffer. The output projection adds directly into the first ResNet's CHW result.
+int sdzig_gpu_vae_mid(Backend *g, const float *input, float *output, int h, int w,
+                      float scale, const VaeMidWeights *weights) {
+    if (!g->vae_norm_rows || !g->unet_norm || !g->attention || !g->add) return 1;
+    if (h <= 0 || w <= 0 || h > 4096 / w) return 1;
+    int tokens = h*w, dim = 512;
+    size_t bytes = (size_t)tokens*dim*sizeof(float);
+    cl_int status;
+    cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                              bytes, (void *)input, &status);
+    cl_mem state = NULL, result = NULL, qkv[3] = {0};
+    if (status != CL_SUCCESS) goto done;
+    status = vae_blocks(g, x, &state, h, w, dim, dim, weights->resnet, 1, g->unet_norm);
+    if (status != CL_SUCCESS) goto done;
+    // The first ResNet consumed x. Reuse it for token rows and the attention result.
+    cl_mem rows = x;
+    status = resident_norm(g, g->vae_norm_rows, state, rows, weights->norm_w, weights->norm_b, dim, tokens, 32);
+    if (status != CL_SUCCESS) goto done;
+    for (int i = 0; i < 3; ++i) {
+        qkv[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE, bytes, NULL, &status);
+        if (status != CL_SUCCESS) goto done;
+        status = resident_conv(g, rows, qkv[i], weights->qkv_w[i], weights->qkv_b[i], dim, dim, 1, 1, tokens, 1);
+        if (status != CL_SUCCESS) goto done;
+    }
+    cl_mem attention[] = {qkv[0], qkv[1], qkv[2], rows};
+    status = enqueue_attention(g, attention, tokens, tokens, 1, dim, scale);
+    if (status != CL_SUCCESS) goto done;
+    status = resident_conv(g, rows, state, weights->out_w, weights->out_b, dim, dim, 1, 1, tokens, ADD_CHW_RESIDUAL);
+    if (status != CL_SUCCESS) goto done;
+    status = vae_blocks(g, state, &result, h, w, dim, dim, weights->resnet+1, 1, g->unet_norm);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, bytes, output, 0, NULL, NULL);
+done:
+    if (result) clReleaseMemObject(result);
+    for (int i = 0; i < 3; ++i) if (qkv[i]) clReleaseMemObject(qkv[i]);
+    if (state) clReleaseMemObject(state);
+    if (x) clReleaseMemObject(x);
+    return resident_status(g, status);
+}
+
 int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
                            int w, const ResidualWeights *blocks) {
     if (!g->norm || !g->add) return CL_INVALID_KERNEL;
@@ -982,7 +1036,7 @@ int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
     cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                               256*plane, (void *)input, &status);
     cl_mem result = NULL;
-    if (status == CL_SUCCESS) status = vae_blocks(g, x, &result, h, w, 256, 128, blocks, 3);
+    if (status == CL_SUCCESS) status = vae_blocks(g, x, &result, h, w, 256, 128, blocks, 3, g->norm);
     if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, 128*plane, output, 0, NULL, NULL);
     if (result) clReleaseMemObject(result);
@@ -1217,7 +1271,7 @@ int sdzig_gpu_encoder_down(Backend *g, const float *rgb, float *out, int h, int 
     if (status != CL_SUCCESS) return resident_status(g, status);
     for (int b = 0; b < 4; ++b) {
         cl_mem next = NULL;
-        status = vae_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b], 2);
+        status = vae_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b], 2, g->norm);
         if (status != CL_SUCCESS) break;
         clReleaseMemObject(x);
         x = next;
@@ -1291,7 +1345,7 @@ int sdzig_gpu_decoder_up(Backend *g, const float *input, float *output, int h, i
     cl_mem norm = NULL, rgb = NULL;
     for (int b = 0; b < 4; ++b) {
         cl_mem next = NULL;
-        status = vae_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b], 3);
+        status = vae_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b], 3, g->norm);
         if (status != CL_SUCCESS) goto done;
         clReleaseMemObject(x);
         x = next;
