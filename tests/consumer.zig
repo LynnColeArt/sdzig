@@ -77,11 +77,10 @@ fn checkGpuProjection(ctx: *sd.Context) !void {
 
 // Check both the cross-attention tail and the tiled self-attention path
 // against the single-head CPU implementation.
-fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: usize) !void {
+fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: usize, comptime width: usize) !void {
     const gpu = ctx.gpu orelse return;
     const dispatch = gpu.attention orelse return;
     const heads = 2;
-    const width = 40;
     const allocator = std.heap.page_allocator;
     const q = try allocator.alloc([heads][width]f32, queries);
     defer allocator.free(q);
@@ -102,8 +101,8 @@ fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: u
         // isolates softmax rescaling from CPU/GPU dot-product rounding.
         for ([_]usize{ 0, queries - 1 }) |i| {
             for (&q[i]) |*head| @memset(head, 0);
-            q[i][0][0] = 48;
-            q[i][1][0] = -48;
+            q[i][0][0] = 64;
+            q[i][1][0] = -64;
         }
         for (k, 0..) |*row, i| {
             const last_tile = (keys - 1) / 32;
@@ -123,7 +122,7 @@ fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: u
             @memcpy(vh[i * width ..][0..width], &vr[head]);
         }
         // Include both sides of a query-tile boundary and the last row.
-        const sample_rows = if (queries < 17) [_]usize{ 0, 1, queries - 1 } else [_]usize{ 0, 15, 16, queries - 1 };
+        const sample_rows = if (queries < 33) [_]usize{ 0, 1, queries - 1 } else [_]usize{ 0, 15, 16, 31, 32, queries - 1 };
         for (sample_rows) |i| {
             sd.attention.attention(1, keys, width, &q[i][head], &kh, &vh, &expected, &scores);
             for (out[i][head], expected) |actual, ref| {
@@ -298,9 +297,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try ctx.enableGpu(std.mem.span(args[3]));
             try checkGpuConvolution(&ctx);
             try checkGpuProjection(&ctx);
-            try checkGpuAttention(&ctx, 3, 77);
-            try checkGpuAttention(&ctx, 2048, 2048);
-            try checkGpuAttention(&ctx, 2049, 2049);
+            try checkGpuAttention(&ctx, 3, 77, 40);
+            try checkGpuAttention(&ctx, 1024, 1024, 80);
+            try checkGpuAttention(&ctx, 2048, 2048, 40);
+            try checkGpuAttention(&ctx, 2049, 2049, 40);
         }
         if (args.len == 5) try checkControlNet(&ctx, std.mem.span(args[4]));
         try checkImageGeneration(&ctx);

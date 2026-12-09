@@ -68,3 +68,22 @@ The baseline includes the optimized decoder. The same strength-one fixture and t
 | Complete image | 125 → 104 | 1,378.98 → 178.98 |
 
 The counts come from separate runs using `tests/profile_opencl.c`. The traced output matched the timed output byte-for-byte. Across 78,857 masked pixels, RGB correlation with the fresh Diffusers render improved from 0.99999314 to **0.99999933**. RGB8 mean absolute error fell from 0.02813 to **0.00291**, the 99th percentile from 1 to **0**, and the maximum from 4 to **1**. All 183,287 protected pixels matched the source exactly. The Diffusers run used Transformers 5.9.0 and reproduced the earlier reference PNG byte-for-byte.
+
+## RTX 4070 UNet attention optimization
+
+On the same FP32 512×512 fixture, attention accounted for 1.356 s of the original UNet gap across eight denoising steps. The largest individual shape gap was 0.619 s at 1,024 spatial tokens and 80 features per head. At that shape sdzig previously assigned one query to each workgroup. The new kernel shares 32 keys and values across 32 queries, keeps the running softmax in FP32, and reuses each loaded value across eight query accumulators per lane. The 4,096-token kernel also uses this tile. Both fit within 25 KiB of workgroup memory by reusing the key storage for values.
+
+| Time for eight steps | sdzig before | sdzig after | Diffusers |
+| --- | ---: | ---: | ---: |
+| Self-attention, 1,024 tokens × 80 features/head | 0.657 s | 0.067 s | 0.038 s |
+| Self-attention, 4,096 tokens × 40 features/head | 0.891 s | 0.701 s | 0.354 s |
+| All self- and cross-attention, excluding projections | 1.773 s | 0.994 s | 0.417 s |
+| All 3×3 convolutions | 1.106 s | 1.114 s | 0.474 s |
+| **UNet** | **4.683 s** | **3.989 s** | **1.320 s** |
+| **Complete image** | **6.312 s** | **5.627 s** | **1.636 s** |
+
+The first four rows are diagnostic measurements from a warm image. They sum OpenCL kernel events or CUDA event spans around PyTorch operations. Diffusers batches the two guidance branches. At 1,024 tokens the totals cover 80 OpenCL launches or 40 batched CUDA attention calls. The final two rows are independently timed medians from three warm images. Warm sdzig UNet times were 4.628, 4.683, 4.745 s before and 3.989, 3.990, 3.979 s after. Full-image times were 6.272, 6.312, 6.431 s before and 5.604, 5.635, 5.627 s after.
+
+With matched noise, masked RGB correlation against Diffusers changed from 0.99999933 to 0.99999932 and RGB8 mean absolute error from 0.00291 to 0.00295. Of 236,571 masked channel values, 699 differed by one and the rest matched exactly. All 183,287 protected pixels matched the source. Repeated warm renders and the OpenCL trace produced identical output.
+
+To reproduce the CUDA breakdown, append `--backend 4070 --profile-stages --profile-unet` to the reproduction command. This writes `diffusers-unet-ops.json` from a separate diagnostic image after the timed images. For OpenCL, build `tests/profile_opencl.c` as a shared library, pass its absolute path to the same benchmark executable, and request two images. For the second image, sum the `[opencl]` kernel events between `[timing] unet weights` and `[timing] unet step 7`. Each `[opencl-attention]` line identifies the next attention kernel's query count, key count, head count and width.

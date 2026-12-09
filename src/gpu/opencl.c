@@ -6,6 +6,10 @@
 #define SDZIG_PROFILE_SHAPE(...) ((void)0)
 #endif
 
+#ifndef SDZIG_PROFILE_ATTENTION
+#define SDZIG_PROFILE_ATTENTION(...) ((void)0)
+#endif
+
 // Host weight slices belong to a single sdzig Context and stay immutable.
 typedef struct Weight {
     const float *host;
@@ -28,7 +32,7 @@ typedef struct {
     cl_command_queue queue;
     cl_program program;
     cl_kernel kernel, tiled_conv, tiled_projection;
-    cl_kernel attention, tiled_attention;
+    cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80;
     cl_kernel norm, add, geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
     Weight *weights;
@@ -65,6 +69,8 @@ void sdzig_gpu_close(Backend *g) {
     if (g->geglu) clReleaseKernel(g->geglu);
     if (g->norm) clReleaseKernel(g->norm);
     if (g->add) clReleaseKernel(g->add);
+    if (g->attention_32x32_d40) clReleaseKernel(g->attention_32x32_d40);
+    if (g->attention_32x32_d80) clReleaseKernel(g->attention_32x32_d80);
     if (g->tiled_attention) clReleaseKernel(g->tiled_attention);
     if (g->attention) clReleaseKernel(g->attention);
     if (g->tiled_projection) clReleaseKernel(g->tiled_projection);
@@ -96,6 +102,8 @@ Backend *sdzig_gpu_open(const char *source) {
             g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
+            g->attention_32x32_d40 = clCreateKernel(g->program, "attention_32x32_d40", NULL);
+            g->attention_32x32_d80 = clCreateKernel(g->program, "attention_32x32_d80", NULL);
             g->norm = clCreateKernel(g->program, "decoder_norm", NULL);
             g->add = clCreateKernel(g->program, "decoder_add", NULL);
             g->time_add = clCreateKernel(g->program, "unet_time_add", NULL);
@@ -221,16 +229,20 @@ done:
 
 static cl_int enqueue_attention(Backend *g, cl_mem *buffers, int queries, int keys,
                                 int heads, int width, float scale) {
-    // Long spatial sequences dominate the 4070 profile. Shorter ones retain
-    // the original reduction order, including the 256x256 parity fixture.
-    if (g->tiled_attention && width == 40 && queries == keys && keys >= 2048 && keys % 32 == 0) {
-        cl_kernel kernel = g->tiled_attention;
+    SDZIG_PROFILE_ATTENTION(queries, keys, heads, width);
+    cl_kernel kernel = NULL;
+    if (queries == keys && keys % 32 == 0) {
+        if (width == 40 && keys >= 2048) kernel = g->attention_32x32_d40 ? g->attention_32x32_d40 : g->tiled_attention;
+        if (width == 80 && keys >= 1024) kernel = g->attention_32x32_d80;
+    }
+    if (kernel) {
         cl_int status = bind_buffers(kernel, buffers, 4);
         if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(int), &keys);
         if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 5, sizeof(int), &heads);
         if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 6, sizeof(float), &scale);
         if (status != CL_SUCCESS) return status;
-        size_t local[] = {32, 4}, global[] = {(size_t)queries / 16 * 32, (size_t)heads * 4};
+        int tile_queries = kernel == g->tiled_attention ? 16 : 32;
+        size_t local[] = {32, 4}, global[] = {(size_t)queries / tile_queries * 32, (size_t)heads * 4};
         status = clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
         if (status != CL_OUT_OF_RESOURCES && status != CL_INVALID_WORK_GROUP_SIZE &&
             status != CL_INVALID_WORK_ITEM_SIZE) return status;

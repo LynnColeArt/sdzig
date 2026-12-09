@@ -120,6 +120,11 @@ pub const DecoderUpWeights = extern struct {
 const DecoderUp = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const DecoderUpWeights) callconv(.c) c_int;
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
 
+fn attentionTileSource(comptime name: []const u8, comptime width: usize, comptime rows_per_lane: usize) []const u8 {
+    return std.fmt.comptimePrint("\n#define KERNEL_NAME {s}\n#define HEAD_WIDTH {d}\n#define ROWS {d}\n", .{ name, width, rows_per_lane }) ++
+        @embedFile("gpu/attention_tile.cl") ++ "\n#undef KERNEL_NAME\n#undef HEAD_WIDTH\n#undef ROWS\n";
+}
+
 pub const Backend = struct {
     lib: std.DynLib,
     handle: *anyopaque,
@@ -148,7 +153,10 @@ pub const Backend = struct {
         const open = lib.lookup(Open, "sdzig_gpu_open") orelse return error.InvalidGpuBackend;
         const close = lib.lookup(Close, "sdzig_gpu_close") orelse return error.InvalidGpuBackend;
         const convolve = lib.lookup(Convolve, "sdzig_gpu_conv") orelse return error.InvalidGpuBackend;
-        const source = @embedFile("gpu/convolution.cl") ++ "\n" ++ @embedFile("gpu/attention.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");
+        const source = comptime @embedFile("gpu/convolution.cl") ++ "\n" ++ @embedFile("gpu/attention.cl") ++
+            attentionTileSource("attention_tile40", 40, 4) ++ // Launch geometry used by older plugins.
+            attentionTileSource("attention_32x32_d40", 40, 8) ++ attentionTileSource("attention_32x32_d80", 80, 8) ++
+            @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");
         const handle = open(source) orelse return error.GpuUnavailable;
         if (lib.lookup(InitUnetNorm, "sdzig_gpu_init_unet_norm")) |init_norm|
             init_norm(handle, @embedFile("gpu/unet_norm.cl"));

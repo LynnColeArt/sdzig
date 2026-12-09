@@ -1,4 +1,5 @@
 """Run from the repository root. See --help for prerequisites and arguments."""
+from collections import defaultdict
 from contextlib import ExitStack
 import argparse
 import json
@@ -35,22 +36,57 @@ def native(args, backend):
                         str(args.steps), str(args.strength), str(1+args.repeats)], stderr=output, check=True)
 
 
-def profile_cuda_stages(pipe, stack, events):
+def timed_cuda_call(fn, spans, label):
     import torch
 
-    def measure(name, method):
-        def timed(*args, **kwargs):
-            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-            start.record()
-            result = method(*args, **kwargs)
-            end.record()
-            events[name].append((start, end))
-            return result
-        return timed
+    def run(*args, **kwargs):
+        key = label(*args, **kwargs) if callable(label) else label
+        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        start.record()
+        result = fn(*args, **kwargs)
+        end.record()
+        spans[key].append((start, end))
+        return result
+    return run
 
+
+def profile_cuda_stages(pipe, stack, events):
     for name, obj, attr in (("encode", pipe, "_encode_vae_image"),
                             ("unet", pipe.unet, "forward"), ("decode", pipe.vae, "decode")):
-        stack.enter_context(patch.object(obj, attr, measure(name, getattr(obj, attr))))
+        stack.enter_context(patch.object(obj, attr, timed_cuda_call(getattr(obj, attr), events, name)))
+
+
+def profile_unet(pipe, options):
+    """Separate diagnostic pass. Accumulate CUDA event spans over both guidance branches."""
+    import torch
+    import torch.nn.functional as F
+
+    spans = defaultdict(list)
+
+    def attention_shape(query, key, value, *args, **kwargs):
+        return f"attention q={query.shape[-2]} k={key.shape[-2]} width={query.shape[-1]}"
+
+    unet = pipe.unet.forward
+    sdpa = timed_cuda_call(F.scaled_dot_product_attention, spans, attention_shape)
+
+    def forward(*args, **kwargs):
+        with patch.object(F, "scaled_dot_product_attention", sdpa):
+            return unet(*args, **kwargs)
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(pipe.unet, "forward", forward))
+        for name, module in pipe.unet.named_modules():
+            if isinstance(module, torch.nn.Conv2d):
+                label = f"conv{module.kernel_size[0]}"
+            elif isinstance(module, torch.nn.Linear):
+                label = "geglu_projection" if name.endswith("ff.net.0.proj") else "linear"
+            else:
+                continue
+            stack.enter_context(patch.object(module, "forward", timed_cuda_call(module.forward, spans, label)))
+        pipe(**options, generator=torch.Generator(device="cuda").manual_seed(73))
+    torch.cuda.synchronize()
+    return {k: dict(calls=len(v), seconds=sum(a.elapsed_time(b) for a, b in v)/1000)
+            for k, v in spans.items()}
 
 
 def reference(args, backend, image, mask):
@@ -111,6 +147,8 @@ def reference(args, backend, image, mask):
                         spans.clear()
         if stage_runs:
             (args.dest/"diffusers-4070-stages.json").write_text(json.dumps(stage_runs, indent=2))
+        if args.profile_unet and device == "cuda":
+            (args.dest/"diffusers-unet-ops.json").write_text(json.dumps(profile_unet(pipe, options), indent=2))
     (args.dest/f"diffusers-{backend}.json").write_text(json.dumps(seconds))
 
 
@@ -166,6 +204,7 @@ if __name__ == "__main__":
     parser.add_argument("--strength", type=float, default=1.0)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--profile-stages", action="store_true", help="Compare 4070 encode, UNet and decode times using native logs and Diffusers CUDA events.")
+    parser.add_argument("--profile-unet", action="store_true", help="Record Diffusers UNet operation times by shape in a separate CUDA run.")
     args = parser.parse_args()
     args.dest.mkdir(parents=True, exist_ok=True)
     image, mask = fixtures(args.dest, args.size)

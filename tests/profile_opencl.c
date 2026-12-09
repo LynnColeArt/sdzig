@@ -60,6 +60,8 @@ static cl_int profile_read(cl_command_queue queue, cl_mem buffer, cl_bool blocki
 
 #define SDZIG_PROFILE_SHAPE(op, h, w, in_c, out_c, k, stride, pad, layout) \
     fprintf(stderr, "[opencl-shape] %s %d %d %d %d %d %d %d %d\n", op, h, w, in_c, out_c, k, stride, pad, layout)
+#define SDZIG_PROFILE_ATTENTION(q, k, h, d) \
+    fprintf(stderr, "[opencl-attention] queries=%d keys=%d heads=%d width=%d\n", q, k, h, d)
 #define clEnqueueCopyBuffer profile_copy
 #define clCreateBuffer profile_buffer
 #define clEnqueueReadBuffer profile_read
