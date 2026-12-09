@@ -5,6 +5,31 @@ const InitUnetNorm = *const fn (*anyopaque, [*:0]const u8) callconv(.c) void;
 const Close = *const fn (*anyopaque) callconv(.c) void;
 const Convolve = *const fn (*anyopaque, [*]const f32, [*]const f32, ?[*]const f32, [*]f32, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) c_int;
 
+// The SD 1.5 CLIP encoder has width 768 and MLP width 3072. Fixed slice
+// lengths keep the same weight layout usable by the host and the C plugin.
+fn ClipAffine(comptime inputs: usize, comptime outputs: usize) type {
+    return extern struct {
+        weight: *const [inputs * outputs]f32,
+        bias: *const [outputs]f32,
+
+        pub fn init(weight: []const f32, bias: []const f32) !@This() {
+            if (weight.len != inputs * outputs or bias.len != outputs) return error.InvalidClipWeights;
+            return .{ .weight = weight[0 .. inputs * outputs], .bias = bias[0..outputs] };
+        }
+    };
+}
+
+pub const ClipLayerWeights = extern struct {
+    ln1: ClipAffine(1, 768),
+    q: ClipAffine(768, 768),
+    k: ClipAffine(768, 768),
+    v: ClipAffine(768, 768),
+    proj: ClipAffine(768, 768),
+    ln2: ClipAffine(1, 768),
+    fc1: ClipAffine(768, 3072),
+    fc2: ClipAffine(3072, 768),
+};
+const ClipEncode = *const fn (*anyopaque, [*]const f32, [*]f32, *const [12]ClipLayerWeights, [*]const f32, [*]const f32) callconv(.c) c_int;
 const ClipProjection = *const fn (*anyopaque, [*]const f32, [*]const f32, [*]const f32, [*]f32, c_int, c_int, c_int) callconv(.c) c_int;
 const Attention = *const fn (*anyopaque, [*]const f32, [*]const f32, [*]const f32, [*]f32, c_int, c_int, c_int, c_int, f32) callconv(.c) c_int;
 
@@ -142,6 +167,7 @@ pub const Backend = struct {
     handle: *anyopaque,
     close: Close,
     convolve: Convolve,
+    clip_encode: ?ClipEncode = null,
     clip_projection: ?ClipProjection = null,
     attention: ?Attention = null,
     self_attention: ?SelfAttention = null,
@@ -173,12 +199,13 @@ pub const Backend = struct {
             @embedFile("gpu/attention_d40.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl") ++ "\n" ++ @embedFile("gpu/clip_projection.cl");
         const handle = open(source) orelse return error.GpuUnavailable;
         if (lib.lookup(InitUnetNorm, "sdzig_gpu_init_unet_norm")) |init_norm|
-            init_norm(handle, @embedFile("gpu/unet_norm.cl"));
+            init_norm(handle, @embedFile("gpu/unet_norm.cl") ++ "\n" ++ @embedFile("gpu/clip_encoder.cl"));
         return .{
             .lib = lib,
             .handle = handle,
             .close = close,
             .convolve = convolve,
+            .clip_encode = lib.lookup(ClipEncode, "sdzig_gpu_clip_encode"),
             .clip_projection = lib.lookup(ClipProjection, "sdzig_gpu_clip_projection"),
             .self_attention = lib.lookup(SelfAttention, "sdzig_gpu_self_attention"),
             .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),

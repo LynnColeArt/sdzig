@@ -39,3 +39,29 @@ Two processes each warmed both paths in one loaded context and then ran six pair
 The optimized path won all 12 image pairs, with savings between 265 and 389 ms. Both paths reproduced the previous native RGB bytes in every pair. Against saved Diffusers B, the editable region retained RGB correlation 0.99999604 and mean absolute channel error 0.02825 on the 0–255 scale. The 99th-percentile error was 1 level and the maximum was 8. All 146,880 protected pixels matched the source exactly. [Individual paired timings and RGB hashes](workload-pairs-4070.csv)
 
 The production build also reproduced the prior native biplane when run with the old plugin and when every eleventh CLIP projection was forced to return a resource failure. A 384×256 lighthouse at seed 7121 retained its previous RGB bytes. All 52 unit tests and the real-weight GPU consumer with ControlNet passed. The consumer checks all 77 embedding rows for two different prompts against CPU projections.
+
+## Keeping CLIP activations on the device
+
+In the baseline (`bb72705`), both prompts have 12 layers and each layer performs six projections. Each projection ends in a blocking read so the host can run the next operation. The resident encoder uploads the token-plus-position embeddings once per prompt, runs all 12 layers on one in-order queue, then reads the final normalized 77 × 768 FP32 embedding. Both prompts are encoded for every image.
+
+The projection kernel and its weights are shared with the baseline. Ordered layer normalization, bias-first projections, causal attention, residual additions and QuickGELU run on the device. The causal attention kernel visits channels and visible keys in host order and uses the same exponential approximation as the host. The six activation buffers occupy 2.03 MiB while encoding a prompt. On a recoverable resource failure the library can restart from the original host embeddings using the per-projection path.
+
+| Per warm biplane | Per-projection reads | Resident encoder |
+| --- | ---: | ---: |
+| Blocking reads in CLIP | 144 | 2 |
+| Blocking reads in the whole image | 192 | 50 |
+| CLIP readback volume | 48.73 MiB | 0.45 MiB |
+
+A separate plugin counted successful blocking OpenCL buffer reads and the requested bytes. All three warm traces of each path gave the same counts. CLIP removed 142 reads and 48.28 MiB of requested readback per image. One read remains for each prompt embedding consumed by the UNet. [Per-trace counts and bytes](biplane-clip-resident-reads-4070.csv)
+
+Two loaded processes each warmed both paths once, then ran six pairs with the starting mode alternating. The switch enabled only the resident CLIP encoder. Both paths used the same prompt, negative prompt, model, replayed noise, seed, sampler, mask and feathering as the preceding experiment. Image time includes feathering and excludes disk output. The previously reported 4.284 s path measured 4.297 s in this comparison.
+
+| Warm median | Per-projection reads | Resident encoder | Median saving within pairs |
+| --- | ---: | ---: | ---: |
+| Whole image | 4.297 s | 4.139 s | 163.5 ms (3.8%) |
+| Positive text encoder | 87 ms | 10 ms | 76.5 ms |
+| UNet, sum of 12 step timers | 2.948 s | 2.942 s | 7 ms |
+
+The resident path won all 12 image pairs, saving 105–236 ms. Both modes reproduced the previous native RGB bytes in every render. Against saved Diffusers B, masked-region RGB correlation remained 0.99999604 and mean absolute channel error was 0.02825 on the 0–255 scale. The 99th-percentile and maximum channel errors were 1 and 8. All 146,880 protected pixels matched the source. [Individual image, encoder and UNet timings](biplane-clip-resident-pairs-4070.csv)
+
+The real-weight consumer compared all 77 embedding rows for two prompts across CPU, per-projection OpenCL and resident OpenCL. All values matched exactly. The 384×256 lighthouse at seed 7121 reproduced its previous RGB bytes. The biplane also reproduced its baseline with the old plugin and with a resource failure injected after the seventh layer's Q/K/V projections. All 52 unit tests and the GPU consumer with ControlNet passed.

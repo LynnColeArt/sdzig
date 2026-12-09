@@ -45,7 +45,7 @@ typedef struct {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
-    cl_kernel clip_projection;
+    cl_kernel clip_projection, clip_attention, clip_gelu;
     cl_kernel kernel, tiled_conv, tiled_projection, pointwise64, projection64;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials, winograd_workspace;
@@ -155,6 +155,8 @@ void sdzig_gpu_close(Backend *g) {
     if (g->conv_partial) clReleaseKernel(g->conv_partial);
     if (g->conv_reduce) clReleaseKernel(g->conv_reduce);
     if (g->tiled_conv) clReleaseKernel(g->tiled_conv);
+    if (g->clip_attention) clReleaseKernel(g->clip_attention);
+    if (g->clip_gelu) clReleaseKernel(g->clip_gelu);
     if (g->clip_projection) clReleaseKernel(g->clip_projection);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
@@ -217,6 +219,8 @@ void sdzig_gpu_init_unet_norm(Backend *g, const char *source) {
     cl_program program = clCreateProgramWithSource(g->context, 1, &source, NULL, NULL);
     if (!program) return;
     if (clBuildProgram(program, 1, &device, "-cl-fp32-correctly-rounded-divide-sqrt", NULL, NULL) == CL_SUCCESS) {
+        g->clip_attention = clCreateKernel(program, "clip_causal_attention", NULL);
+        g->clip_gelu = clCreateKernel(program, "clip_quick_gelu", NULL);
         g->output_norm = clCreateKernel(program, "output_norm_silu", NULL);
         g->resnorm_stats = clCreateKernel(program, "resnorm_stats", NULL);
         g->resnorm_apply = clCreateKernel(program, "resnorm_apply_silu", NULL);
@@ -266,6 +270,24 @@ static int resource_failure(cl_int status) {
            status == CL_INVALID_WORK_ITEM_SIZE;
 }
 
+static cl_int enqueue_clip_projection(Backend *g, cl_mem x, cl_mem output,
+                                      const float *weights, const float *bias, int tokens, int depth, int channels) {
+    cl_int status = CL_SUCCESS;
+    cl_mem w = weight_buffer(g, weights, (size_t)channels * depth, &status);
+    if (!w) return status;
+    cl_mem b = weight_buffer(g, bias, channels, &status);
+    if (!b) return status;
+    cl_mem buffers[] = {x, w, b, output};
+    cl_kernel kernel = g->clip_projection;
+    status = bind_buffers(kernel, buffers, 4);
+    int dims[] = {tokens, depth, channels};
+    for (int i = 0; i < 3 && status == CL_SUCCESS; ++i)
+        status = clSetKernelArg(kernel, 4+i, sizeof(int), &dims[i]);
+    if (status != CL_SUCCESS) return status;
+    size_t local[] = {16, 8}, global[] = {(size_t)channels/64*16, ((size_t)tokens+15)/16*8};
+    return clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
+}
+
 // Only the owning Context dispatches its immutable CLIP weights here.
 int sdzig_gpu_clip_projection(Backend *g, const float *input, const float *weights, const float *bias,
                               float *out, int tokens, int depth, int channels) {
@@ -277,21 +299,9 @@ int sdzig_gpu_clip_projection(Backend *g, const float *input, const float *weigh
     cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                               (size_t)tokens * depth * sizeof(float), (void *)input, &status);
     if (!x) goto done;
-    cl_mem w = weight_buffer(g, weights, (size_t)channels * depth, &status);
-    if (!w) goto done;
-    cl_mem b = weight_buffer(g, bias, channels, &status);
-    if (!b) goto done;
     output = clCreateBuffer(g->context, CL_MEM_WRITE_ONLY, out_bytes, NULL, &status);
     if (!output) goto done;
-    cl_mem buffers[] = {x, w, b, output};
-    cl_kernel kernel = g->clip_projection;
-    status = bind_buffers(kernel, buffers, 4);
-    int dims[] = {tokens, depth, channels};
-    for (int i = 0; i < 3 && status == CL_SUCCESS; ++i)
-        status = clSetKernelArg(kernel, 4+i, sizeof(int), &dims[i]);
-    if (status != CL_SUCCESS) goto done;
-    size_t local[] = {16, 8}, global[] = {(size_t)channels/64*16, ((size_t)tokens+15)/16*8};
-    status = clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
+    status = enqueue_clip_projection(g, x, output, weights, bias, tokens, depth, channels);
     if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, output, CL_TRUE, 0, out_bytes, out, 0, NULL, NULL);
 done:
@@ -732,6 +742,73 @@ static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, 
     if (status != CL_SUCCESS) return status;
     size_t local = 256, global = (size_t)groups * local;
     return clEnqueueNDRangeKernel(g->queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL);
+}
+
+typedef struct { const float *weight, *bias; } ClipAffine;
+typedef struct { ClipAffine ln1, q, k, v, proj, ln2, fc1, fc2; } ClipLayerWeights;
+
+static cl_int clip_residual_add(Backend *g, cl_mem state, cl_mem update, size_t n) {
+    cl_mem args[] = {state, update};
+    cl_int status = bind_buffers(g->add, args, 2);
+    if (status != CL_SUCCESS) return status;
+    return clEnqueueNDRangeKernel(g->queue, g->add, 1, NULL, &n, NULL, 0, NULL, NULL);
+}
+
+// The caller owns the initial token embeddings until return, including on
+// failure. Only the final normalized embedding crosses back to the host.
+int sdzig_gpu_clip_encode(Backend *g, const float *input, float *out, const ClipLayerWeights layers[12],
+                          const float *final_weight, const float *final_bias) {
+    if (!g->clip_projection || !g->layer_norm || !g->clip_attention || !g->clip_gelu || !g->add) return 1;
+    const int tokens = 77, dim = 768;
+    size_t n = (size_t)tokens*dim, bytes = n*sizeof(float), expanded = 4*n;
+    size_t local = 64, global = (size_t)tokens*12*local;
+    cl_int status;
+    cl_mem state = clCreateBuffer(g->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, bytes, (void *)input, &status);
+    if (!state) return resident_status(g, status);
+    cl_mem rows = NULL, q = NULL, k = NULL, v = NULL, hidden = NULL;
+    cl_mem *work[] = {&rows, &q, &k, &v, &hidden};
+    for (size_t i = 0; i < 5; ++i) {
+        *work[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE, i == 4 ? 4*bytes : bytes, NULL, &status);
+        if (status != CL_SUCCESS) goto done;
+    }
+    for (int l = 0; l < 12; ++l) {
+        const ClipLayerWeights *w = &layers[l];
+        status = resident_norm(g, g->layer_norm, state, rows, w->ln1.weight, w->ln1.bias, dim, tokens, tokens);
+        if (status != CL_SUCCESS) goto done;
+        cl_mem attention[] = {q, k, v, rows};
+        const ClipAffine *qkv[] = {&w->q, &w->k, &w->v};
+        for (size_t i = 0; i < 3; ++i) {
+            status = enqueue_clip_projection(g, rows, attention[i], qkv[i]->weight, qkv[i]->bias, tokens, dim, dim);
+            if (status != CL_SUCCESS) goto done;
+        }
+        status = bind_buffers(g->clip_attention, attention, 4);
+        if (status != CL_SUCCESS) goto done;
+        status = clEnqueueNDRangeKernel(g->queue, g->clip_attention, 1, NULL, &global, &local, 0, NULL, NULL);
+        if (status != CL_SUCCESS) goto done;
+        status = enqueue_clip_projection(g, rows, q, w->proj.weight, w->proj.bias, tokens, dim, dim);
+        if (status != CL_SUCCESS) goto done;
+        status = clip_residual_add(g, state, q, n);
+        if (status != CL_SUCCESS) goto done;
+        status = resident_norm(g, g->layer_norm, state, rows, w->ln2.weight, w->ln2.bias, dim, tokens, tokens);
+        if (status != CL_SUCCESS) goto done;
+        status = enqueue_clip_projection(g, rows, hidden, w->fc1.weight, w->fc1.bias, tokens, dim, 4*dim);
+        if (status != CL_SUCCESS) goto done;
+        status = clSetKernelArg(g->clip_gelu, 0, sizeof(hidden), &hidden);
+        if (status != CL_SUCCESS) goto done;
+        status = clEnqueueNDRangeKernel(g->queue, g->clip_gelu, 1, NULL, &expanded, NULL, 0, NULL, NULL);
+        if (status != CL_SUCCESS) goto done;
+        status = enqueue_clip_projection(g, hidden, q, w->fc2.weight, w->fc2.bias, tokens, 4*dim, dim);
+        if (status != CL_SUCCESS) goto done;
+        status = clip_residual_add(g, state, q, n);
+        if (status != CL_SUCCESS) goto done;
+    }
+    status = resident_norm(g, g->layer_norm, state, rows, final_weight, final_bias, dim, tokens, tokens);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, rows, CL_TRUE, 0, bytes, out, 0, NULL, NULL);
+done:
+    for (size_t i = 0; i < 5; ++i) if (*work[i]) clReleaseMemObject(*work[i]);
+    clReleaseMemObject(state);
+    return resident_status(g, status);
 }
 
 // The in-order queue lets both convolutions share their destination and both

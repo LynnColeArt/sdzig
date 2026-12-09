@@ -1,0 +1,7 @@
+variant,warm_run,total_blocking_reads,clip_blocking_reads,total_read_bytes,clip_read_bytes
+projection,1,192,144,223911936,51093504
+projection,2,192,144,223911936,51093504
+projection,3,192,144,223911936,51093504
+resident,1,50,2,173291520,473088
+resident,2,50,2,173291520,473088
+resident,3,50,2,173291520,473088

@@ -856,6 +856,7 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
     const pos_w = try ws.get("text_model.embeddings.position_embedding.weight"); // [77, 768]
     const ln_final_w = try ws.get("text_model.final_layer_norm.weight");
     const ln_final_b = try ws.get("text_model.final_layer_norm.bias");
+    if (ln_final_w.len != dim or ln_final_b.len != dim) return error.InvalidClipWeights;
 
     var x = try scratch.allocator().alloc(f32, seq * dim);
     for (0..seq) |s| {
@@ -870,8 +871,8 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
     }
     if (cap) |c| try c.record("embeddings", x);
 
-    // transformer layers
-    for (0..layers) |l| {
+    var layer_weights: [layers]@import("gpu.zig").ClipLayerWeights = undefined;
+    for (&layer_weights, 0..) |*layer, l| {
         const prefix = try std.fmt.allocPrint(scratch.allocator(), "text_model.encoder.layers.{d}", .{l});
         const ln1_w = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.layer_norm1.weight", .{prefix}));
         const ln1_b = try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.layer_norm1.bias", .{prefix}));
@@ -897,17 +898,43 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         const fc2_b = try ws.getOptional(try std.fmt.allocPrint(scratch.allocator(), "{s}.mlp.fc2.bias", .{prefix})) orelse
             try ws.get(try std.fmt.allocPrint(scratch.allocator(), "{s}.mlp.dense_4h_to_h.bias", .{prefix}));
 
+        layer.* = .{
+            .ln1 = try .init(ln1_w, ln1_b),
+            .q = try .init(q_w, q_b),
+            .k = try .init(k_w, k_b),
+            .v = try .init(v_w, v_b),
+            .proj = try .init(proj_w, proj_b),
+            .ln2 = try .init(ln2_w, ln2_b),
+            .fc1 = try .init(fc1_w, fc1_b),
+            .fc2 = try .init(fc2_w, fc2_b),
+        };
+    }
+
+    const result = try alloc.alloc(f32, seq * dim);
+    if (cap == null and seq == 77) {
+        if (gpu) |g| if (g.clip_encode) |encode| {
+            switch (encode(g.handle, x.ptr, result.ptr, &layer_weights, ln_final_w.ptr, ln_final_b.ptr)) {
+                0 => {
+                    g.dispatches += 1;
+                    return result;
+                },
+                1 => {}, // Recompute from the untouched host token embeddings.
+                else => return error.GpuDispatchFailed,
+            }
+        };
+    }
+    for (&layer_weights, 0..) |*layer, l| {
         // layernorm1
         const xn = try scratch.allocator().alloc(f32, seq * dim);
-        layerNorm(x, xn, seq, dim, ln1_w, ln1_b);
+        layerNorm(x, xn, seq, dim, layer.ln1.weight, layer.ln1.bias);
         if (cap) |c| if (l == 0) try c.record("L0.ln1", xn);
         // separate q/k/v projections (diffusers CLIPTextModel)
         const q_out = try scratch.allocator().alloc(f32, seq * dim);
         const k_out = try scratch.allocator().alloc(f32, seq * dim);
         const v_out = try scratch.allocator().alloc(f32, seq * dim);
-        try clipProjection(gpu, q_out, xn, seq, dim, dim, q_w, q_b);
-        try clipProjection(gpu, k_out, xn, seq, dim, dim, k_w, k_b);
-        try clipProjection(gpu, v_out, xn, seq, dim, dim, v_w, v_b);
+        try clipProjection(gpu, q_out, xn, seq, dim, dim, layer.q.weight, layer.q.bias);
+        try clipProjection(gpu, k_out, xn, seq, dim, dim, layer.k.weight, layer.k.bias);
+        try clipProjection(gpu, v_out, xn, seq, dim, dim, layer.v.weight, layer.v.bias);
         if (cap) |c| {
             if (l == 0) {
                 try c.record("L0.q", q_out);
@@ -943,21 +970,21 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
         if (cap) |c| if (l == 0) try c.record("L0.att", attn_out);
         // proj + residual
         const proj = try scratch.allocator().alloc(f32, seq * dim);
-        try clipProjection(gpu, proj, attn_out, seq, dim, dim, proj_w, proj_b);
+        try clipProjection(gpu, proj, attn_out, seq, dim, dim, layer.proj.weight, layer.proj.bias);
         for (proj, x) |*value, residual| value.* += residual;
         if (cap) |c| {
             if (l == 0) try c.record("L0.proj_res", proj);
         }
         // layernorm2 + MLP
         const xn2 = try scratch.allocator().alloc(f32, seq * dim);
-        layerNorm(proj, xn2, seq, dim, ln2_w, ln2_b);
+        layerNorm(proj, xn2, seq, dim, layer.ln2.weight, layer.ln2.bias);
         if (cap) |c| if (l == 0) try c.record("L0.ln2", xn2);
         const hidden = try scratch.allocator().alloc(f32, seq * 4 * dim);
-        try clipProjection(gpu, hidden, xn2, seq, dim, 4 * dim, fc1_w, fc1_b);
+        try clipProjection(gpu, hidden, xn2, seq, dim, 4 * dim, layer.fc1.weight, layer.fc1.bias);
         for (hidden) |*value| value.* /= 1.0 + @exp(-1.702 * value.*);
         if (cap) |c| if (l == 0) try c.record("L0.mlp1", hidden);
         const out = try scratch.allocator().alloc(f32, seq * dim);
-        try clipProjection(gpu, out, hidden, seq, 4 * dim, dim, fc2_w, fc2_b);
+        try clipProjection(gpu, out, hidden, seq, 4 * dim, dim, layer.fc2.weight, layer.fc2.bias);
         for (out, proj) |*value, residual| value.* += residual;
         if (cap) |c| if (l == 0) try c.record("L0.mlp2_res", out);
         x = out;
@@ -965,7 +992,6 @@ fn textEncoderForwardCap(scratch: *unet_mod.Scratch, ws: *weights_mod.WeightSet,
     }
 
     // final layer norm
-    const result = try scratch.allocator().alloc(f32, seq * dim);
     layerNorm(x, result, seq, dim, ln_final_w, ln_final_b);
     if (cap) |c| try c.record("final_ln", result);
     return result;

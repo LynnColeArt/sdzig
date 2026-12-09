@@ -143,14 +143,22 @@ fn checkClipEmbeddings(ctx: *sd.Context) !void {
     const gpu = &ctx.gpu.?;
     const dispatch = gpu.clip_projection orelse return;
     defer gpu.clip_projection = dispatch;
+    const encode = gpu.clip_encode;
+    defer gpu.clip_encode = encode;
     for ([_][]const u8{ "a red biplane", "a lighthouse in fog" }) |prompt| {
         var scratch = sd.unet.Scratch.init(ctx.allocator);
         defer scratch.deinit();
+        gpu.clip_encode = null;
         gpu.clip_projection = null;
         const host = try ctx.embedPrompt(&scratch, prompt);
         gpu.clip_projection = dispatch;
         const device = try ctx.embedPrompt(&scratch, prompt);
         try std.testing.expectEqualSlices(f32, host, device);
+        if (encode != null) {
+            gpu.clip_encode = encode;
+            const resident = try ctx.embedPrompt(&scratch, prompt);
+            try std.testing.expectEqualSlices(f32, host, resident);
+        }
     }
 }
 
