@@ -1,0 +1,11 @@
+generation,warmup,sampler,steps,image_ms,rgb_wyhash
+0,1,dpmpp,12,10949,88e8c7310b63e596
+1,1,ddim_trailing,16,7780,2c1c14ed16af9d79
+2,0,ddim_trailing,16,7600,2c1c14ed16af9d79
+3,0,dpmpp,12,6309,88e8c7310b63e596
+4,0,dpmpp,12,6295,88e8c7310b63e596
+5,0,ddim_trailing,16,7744,2c1c14ed16af9d79
+6,0,ddim_trailing,16,7742,2c1c14ed16af9d79
+7,0,dpmpp,12,6236,88e8c7310b63e596
+8,0,dpmpp,12,6250,88e8c7310b63e596
+9,0,ddim_trailing,16,7758,2c1c14ed16af9d79

@@ -3,6 +3,7 @@ const sd = @import("sd");
 
 const Mode = enum { text2img, img2img, upscale, inpaint, controlnet };
 const usage =
+    \\Optional before any command: --sampler ddim|ddim_trailing|dpmpp
     \\sdzig controlnet <weights> <tokenizer> <prompt> <hint.ppm> <control-model-dir> <out.ppm> <scale> [steps] [seed] [cfg] [negative_prompt]
     \\sdzig <weights> <tokenizer> <prompt> [out.ppm] [steps] [width] [height] [seed] [cfg] [negative_prompt]
     \\sdzig img2img <weights> <tokenizer> <prompt> <source.ppm> <out.ppm> <strength> [steps] [seed] [cfg] [negative_prompt]
@@ -12,7 +13,13 @@ const usage =
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const alloc = std.heap.page_allocator;
-    const argv = init.args.vector;
+    var argv = init.args.vector;
+    var sampler: sd.sampler.Sampler = .ddim;
+    if (argv.len > 1 and std.mem.eql(u8, std.mem.span(argv[1]), "--sampler")) {
+        if (argv.len < 3) return error.MissingSampler;
+        sampler = std.meta.stringToEnum(sd.sampler.Sampler, std.mem.span(argv[2])) orelse return error.InvalidSampler;
+        argv = argv[2..];
+    }
     const mode = if (argv.len > 1) std.meta.stringToEnum(Mode, std.mem.span(argv[1])) orelse Mode.text2img else Mode.text2img;
     const image_mode = mode != .text2img;
     const offset: usize = @intFromBool(image_mode);
@@ -56,6 +63,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (std.process.Environ.getPosix(init.environ, "SDZIG_LOAD_INIT_LATENT")) |env_val| {
         sd.pipeline.debug_init_latent_load_path = env_val;
     }
+    sd.pipeline.debug_masked_noise_load_path = std.process.Environ.getPosix(init.environ, "SDZIG_LOAD_MASKED_NOISE");
     // Optional: SDZIG_DBG_STEPS=<prefix> dumps per-step latent as <prefix>.<i>.bin.
     if (std.process.Environ.getPosix(init.environ, "SDZIG_DBG_STEPS")) |env_val| {
         sd.pipeline.debug_steps_path = env_val;
@@ -82,7 +90,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (std.process.Environ.getPosix(init.environ, "SDZIG_GPU_PLUGIN")) |path| try ctx.enableGpu(path);
 
     std.debug.print("generating: {s} ({d}x{d}, {d} steps, seed {d}, cfg {d})\n", .{ prompt, width, height, steps, seed, guidance_scale });
-    const opts = sd.Text2ImgOptions{ .steps = steps, .seed = seed, .width = width, .height = height, .guidance_scale = guidance_scale, .negative_prompt = negative_prompt };
+    const opts = sd.Text2ImgOptions{ .steps = steps, .sampler = sampler, .seed = seed, .width = width, .height = height, .guidance_scale = guidance_scale, .negative_prompt = negative_prompt };
     const image_opts = sd.Img2ImgOptions{ .generation = opts, .strength = if (image_mode and mode != .controlnet) try std.fmt.parseFloat(f64, std.mem.span(argv[steps_idx - 1])) else 1 };
     const img = switch (mode) {
         .text2img => try ctx.text2img(prompt, opts),

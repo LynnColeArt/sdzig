@@ -9,7 +9,7 @@ The Zig API and CLI expose the following workflows on CPU and OpenCL.
 | Workflow | Support | What the runtime provides |
 | --- | --- | --- |
 | Text-to-image | Supported | `Context.text2img` generates RGB8 pixels from a prompt and initial noise. |
-| Image-to-image | Supported | `Context.img2img` encodes RGB8 input, samples its VAE posterior and runs the strength-selected suffix of the DDIM schedule. |
+| Image-to-image | Supported | `Context.img2img` encodes RGB8 input, samples its VAE posterior and runs the strength-selected suffix of the selected schedule. |
 | Image upscaling | Supported | `Context.upscale` enlarges RGB8 input with pixel-centered bilinear interpolation, then refines it at the output resolution with SD 1.5 img2img. |
 | Inpainting | Supported | `Context.inpaint` accepts the base four-channel or dedicated nine-channel SD 1.5 checkpoint, a source image and a binary edit mask. Protected output pixels retain their exact source RGB values. |
 | SD 1.5 ControlNet | Supported | `Context.control2img` conditions generation with a prepared RGB hint and a single RGB SD 1.5 ControlNet. The Canny v1.1 checkpoint is covered by the oracle test. |
@@ -23,6 +23,13 @@ zig build -Dopencl=true
     "a mountain lake" lake.ppm 25 512 512 42 7.5 "blurry"
 ```
 
+The default sampler is leading-grid DDIM. To use deterministic DPM-Solver++(2M) with midpoint updates, trailing timestep spacing and a final sigma of zero, set `.sampler = .dpmpp, .steps = 12` in the Zig generation options. The CLI accepts `--sampler` before the command. Use `ddim_trailing` for DDIM on the same spacing convention.
+
+```sh
+sdzig --sampler dpmpp inpaint /models/inpaint /models/inpaint/tokenizer/vocab.json \
+    "a red biplane" source.ppm mask.pgm result.ppm 1.0 12 4069 7.5
+```
+
 A CPU build uses plain `zig build`. Building the GPU plugin requires the OpenCL development headers and loader. Running it requires a GPU with an OpenCL driver. Select the built plugin for the CLI with the following environment variable.
 
 ```sh
@@ -31,7 +38,7 @@ export SDZIG_GPU_PLUGIN="$PWD/zig-out/lib/libsdzig-opencl.so"
 
 Use a trusted plugin from the same build as the application. An explicit request for a GPU reports an error if the loader, GPU or kernel is unavailable. The CLI reports completed GPU dispatches when generation succeeds.
 
-Supply an SD 1.5 Diffusers directory containing `text_encoder/model.safetensors`, `unet/diffusion_pytorch_model.safetensors` and `vae/diffusion_pytorch_model.safetensors`. Each component also accepts its `.fp16.safetensors` filename. The original flat directory of component weights works too. Tokenizer inputs can be a combined `tokenizer.json`, `vocab.json` with its sibling `merges.txt`, or the legacy combined text file. This implementation uses SD 1.5's causal CLIP, QuickGELU and scaled-linear DDIM scheduler. A checkpoint with different architecture or scheduler settings needs separate validation.
+Supply an SD 1.5 Diffusers directory containing `text_encoder/model.safetensors`, `unet/diffusion_pytorch_model.safetensors` and `vae/diffusion_pytorch_model.safetensors`. Each component also accepts its `.fp16.safetensors` filename. The original flat directory of component weights works too. Tokenizer inputs can be a combined `tokenizer.json`, `vocab.json` with its sibling `merges.txt`, or the legacy combined text file. This implementation uses SD 1.5's causal CLIP, QuickGELU and scaled-linear beta schedule. A checkpoint with different architecture or scheduler settings needs separate validation.
 
 ## Use sdzig in a Zig application
 
@@ -62,7 +69,7 @@ defer allocator.free(image);
 - Serialize calls on a context, including switching backends and teardown. Use an independent context per concurrent worker and budget host and device memory for each. Weights are converted lazily. GPU buffers for immutable weights live until GPU shutdown. Call `ctx.disableGpu()` between jobs to release them and continue on CPU.
 - Width and height are positive multiples of eight, up to 4096. Available RAM and VRAM constrain practical sizes. Steps range from 1 to 999. Guidance above 1 enables the second UNet pass and negative conditioning.
 - `progress_callback(step, total, user_data)` runs synchronously on the worker after each step. Return false to receive `error.Cancelled`. Dispatch UI updates onto the host UI thread. Cancellation takes effect at a step boundary. The context remains reusable.
-- Set the process-wide debugging hooks or CPU thread override before starting workers. These settings are shared. The CLI exposes `SDZIG_THREADS`, `SDZIG_DBG_LATENT`, `SDZIG_DBG_EMB`, `SDZIG_DBG_INIT_LATENT`, `SDZIG_LOAD_INIT_LATENT` and `SDZIG_DBG_STEPS`.
+- Set the process-wide debugging hooks or CPU thread override before starting workers. These settings are shared. The CLI exposes `SDZIG_THREADS`, `SDZIG_DBG_LATENT`, `SDZIG_DBG_EMB`, `SDZIG_DBG_INIT_LATENT`, `SDZIG_LOAD_INIT_LATENT`, `SDZIG_LOAD_MASKED_NOISE` and `SDZIG_DBG_STEPS`.
 
 ## Image-to-image
 
@@ -79,7 +86,7 @@ const edited = try ctx.img2img(prompt, source_rgb8, .{
 defer allocator.free(edited);
 ```
 
-The CLI reads binary P6 PPM with 8-bit channels and takes the dimensions from the file. The API borrows tightly packed RGB8 input and returns an owned RGB8 buffer. Strength is in [0, 1]. Generation runs `floor(steps * strength)` steps at the original DDIM spacing. When that count is zero, sdzig returns an exact copy of the input and skips inference. At strength one, denoising starts from the source latent with noise added at the highest selected timestep. Progress reports the number of active steps.
+The CLI reads binary P6 PPM with 8-bit channels and takes the dimensions from the file. The API borrows tightly packed RGB8 input and returns an owned RGB8 buffer. Strength is in [0, 1]. Generation runs `floor(steps * strength)` steps on the selected sampler’s original timestep grid. When that count is zero, sdzig returns an exact copy of the input and skips inference. At strength one, denoising starts from the source latent with noise added at the highest selected timestep. Progress reports the number of active steps.
 
 ## Upscaling and inpainting
 

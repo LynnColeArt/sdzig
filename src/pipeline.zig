@@ -1,9 +1,9 @@
-//! SD 1.5 text- and image-conditioned DDIM pipelines.
+//! SD 1.5 text- and image-conditioned diffusion pipelines.
 //!
 //! Context holds loaded weights + tokenizer + schedule. text2img():
 //!   1. tokenize prompt (CLIP BPE, 77 tokens)
 //!   2. text encoder forward -> [77, 768] embeddings
-//!   3. DDIM loop: UNet noise prediction at each timestep
+//!   3. Denoising loop: UNet noise prediction at each timestep
 //!   4. VAE decode latent -> RGB
 //!   5. scale/clamp -> u8
 //!
@@ -18,7 +18,7 @@ const sampler_mod = @import("sampler.zig");
 const controlnet = @import("controlnet.zig");
 const math = @import("math.zig");
 
-/// Progress callback signature. Called after each DDIM step with:
+/// Progress callback signature. Called after each denoising step with:
 ///   - current_step: 0-indexed step number (0 to steps-1)
 ///   - total_steps: total number of steps
 ///   - user_data: opaque pointer passed through from options
@@ -33,6 +33,7 @@ pub const Text2ImgOptions = struct {
     width: usize = 512,
     height: usize = 512,
     steps: usize = 25,
+    sampler: sampler_mod.Sampler = .ddim,
     seed: u64 = 42,
     /// Classifier-free guidance scale. 1.0 = single UNet pass (no guidance);
     /// >1.0 runs the UNet twice per step (conditional + unconditional) and
@@ -42,7 +43,7 @@ pub const Text2ImgOptions = struct {
     /// unconditional pass uses the empty prompt (diffusers default). Set a
     /// non-empty string to steer away from specific content.
     negative_prompt: ?[]const u8 = null,
-    /// Optional progress callback. Called after each DDIM step. Return false
+    /// Optional progress callback. Called after each denoising step. Return false
     /// from the callback to cancel generation early.
     progress_callback: ?ProgressCallback = null,
     /// Opaque user data passed to progress_callback.
@@ -59,7 +60,7 @@ fn denoisingSteps(steps: usize, strength: f64) !usize {
     return @intFromFloat(@as(f64, @floatFromInt(steps)) * strength);
 }
 
-/// Optional path (set via SDZIG_DBG_LATENT) to dump the post-DDIM latent.
+/// Optional path (set via SDZIG_DBG_LATENT) to dump the final denoised latent.
 pub var debug_latent_path: ?[]const u8 = null;
 /// Optional path (set via SDZIG_DBG_EMB) to dump the text embedding.
 pub var debug_emb_path: ?[]const u8 = null;
@@ -68,8 +69,19 @@ pub var debug_init_latent_path: ?[]const u8 = null;
 /// Optional path (set via SDZIG_LOAD_INIT_LATENT) to load an external init
 /// latent (f32, length = latent_n) instead of generating from the seed.
 pub var debug_init_latent_load_path: ?[]const u8 = null;
+/// Optional validation draw for the dedicated masked-image VAE posterior.
+pub var debug_masked_noise_load_path: ?[]const u8 = null;
+
+fn loadNoise(io: std.Io, allocator: std.mem.Allocator, path: []const u8, dst: []f32) !void {
+    const bytes = std.mem.sliceAsBytes(dst);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(bytes.len + 1));
+    defer allocator.free(raw);
+    if (raw.len != bytes.len) return error.InvalidLatent;
+    @memcpy(bytes, raw);
+}
+
 /// Optional path prefix (set via SDZIG_DBG_STEPS) to dump per-step latent as
-/// <prefix>.<i>.bin for each DDIM step i.
+/// <prefix>.<i>.bin for each denoising step i.
 pub var debug_steps_path: ?[]const u8 = null;
 
 const ControlModel = struct {
@@ -242,9 +254,12 @@ pub const Context = struct {
         const quant = try enc.allocator().alloc(f32, moments.len);
         try vae_mod.encode(&enc, vw, pixels, height, width, moments);
         try vae_mod.quantConv(&enc, vw, moments, height / 8, width / 8, quant);
+        if (mask != null and debug_masked_noise_load_path != null) {
+            try loadNoise(self.io, self.allocator, debug_masked_noise_load_path.?, latent);
+        } else sampler_mod.fillNoise(rng, latent);
         for (latent, quant[0..latent.len], quant[latent.len..]) |*x, mean, logvar| {
             const stddev = @exp(0.5 * std.math.clamp(logvar, -30, 20));
-            x.* = (mean + rng.nextNormal() * stddev) * vae_mod.scaling_factor;
+            x.* = (mean + x.* * stddev) * vae_mod.scaling_factor;
         }
         std.debug.print("[timing] vae encode: {d}ms\n", .{start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
     }
@@ -306,11 +321,11 @@ pub const Context = struct {
         // only at the encode/decode boundary (see step 5 below).
         const scaling_factor: f32 = vae_mod.scaling_factor;
         var rng = sampler_mod.Rng.init(opts.seed);
-        // The first four planes are also the DDIM state. The other five
+        // The first four planes are also the sampler state. The other five
         // planes of a dedicated inpainting input are constant across steps.
         const model_input = try alloc.alloc(f32, input_channels * latent_h * latent_w);
         const x = model_input[0..latent_n];
-        const step_ratio = sampler_mod.num_train_timesteps / opts.steps;
+        const first_index = opts.steps - active_steps;
         const clean = if (source != null and !(dedicated and strength == 1)) init: {
             const z = try alloc.alloc(f32, latent_n);
             try self.encodeImage(source.?, null, opts.width, opts.height, &rng, z);
@@ -323,10 +338,7 @@ pub const Context = struct {
             // Validation hook: load an externally-provided init latent (raw f32,
             // length latent_n) instead of generating from the seed. Used to
             // compare against an oracle with identical starting noise.
-            const raw = try std.Io.Dir.cwd().readFileAlloc(self.io, load_path, self.allocator, .limited(latent_n * @sizeOf(f32) + 1024));
-            defer self.allocator.free(raw);
-            if (raw.len != latent_n * @sizeOf(f32)) return error.InvalidLatent;
-            @memcpy(std.mem.sliceAsBytes(x), raw[0 .. latent_n * @sizeOf(f32)]);
+            try loadNoise(self.io, self.allocator, load_path, x);
         }
         if (dedicated) {
             const plane = latent_h * latent_w;
@@ -347,7 +359,7 @@ pub const Context = struct {
             break :build cells;
         } else null;
         if (clean) |z| {
-            const alpha = self.schedule.alphas_cumprod[(active_steps - 1) * step_ratio + 1];
+            const alpha = self.schedule.alphas_cumprod[opts.sampler.timestep(opts.steps, first_index)];
             for (x, z) |*v, orig| v.* = @sqrt(alpha) * orig + @sqrt(1 - alpha) * v.*;
         }
         if (debug_init_latent_path) |dbg_path| {
@@ -362,7 +374,7 @@ pub const Context = struct {
         std.debug.print("[timing] unet weights: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         const t2 = std.Io.Timestamp.now(self.io, .real);
 
-        // 4. DDIM loop. A fresh scratch per step keeps peak memory at one
+        // 4. Denoising loop. A fresh scratch per step keeps peak memory at one
         // step's intermediates and avoids arena growth across steps; the
         // reset cost is negligible next to a forward pass.
         //
@@ -378,11 +390,10 @@ pub const Context = struct {
             const neg = opts.negative_prompt orelse "";
             uncond_emb = try self.retainEmbedding(neg, alloc);
         }
-        // diffusers DDIMScheduler "leading" spacing with steps_offset=1:
-        //   step_ratio = 1000 // num_steps
-        //   timesteps[i] = (num_steps - 1 - i) * step_ratio + 1   (i = 0..num_steps-1)
-        // In step(): prev_timestep = timestep - step_ratio; if < 0, use
-        // final_alpha_cumprod (= alphas_cumprod[0]).
+        var dpmpp: ?sampler_mod.DpmppHistory = if (opts.sampler == .dpmpp)
+            .{ .previous_x0 = try alloc.alloc(f32, latent_n) }
+        else
+            null;
         const hint = if (control_input != null and control_input.?.scale != 0)
             try self.control.?.heads.encode(self.allocator, control_input.?.rgb, opts.height, opts.width)
         else
@@ -392,8 +403,9 @@ pub const Context = struct {
         const eps_uncond = try alloc.alloc(f32, latent_n);
         var i: usize = 0;
         while (i < active_steps) : (i += 1) {
-            const t_idx: usize = (active_steps - 1 - i) * step_ratio + 1;
-            const prev_t_idx: usize = if (t_idx >= step_ratio) t_idx - step_ratio else sampler_mod.num_train_timesteps; // >= n triggers final_alpha_cumprod
+            const index = first_index + i;
+            const t_idx = opts.sampler.timestep(opts.steps, index);
+            const next_t = if (index + 1 < opts.steps) opts.sampler.timestep(opts.steps, index + 1) else null;
             const ts = std.Io.Timestamp.now(self.io, .real);
             var input = unet_mod.UnetInput{
                 .latent = model_input,
@@ -423,9 +435,17 @@ pub const Context = struct {
             };
             std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
             if (self.gpu) |gpu| if (gpu.failed) return error.GpuDispatchFailed;
-            sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t_idx, x);
+            if (dpmpp) |*history| {
+                history.step(&self.schedule, x, out_buf, t_idx, next_t);
+            } else {
+                // Diffusers DDIM advances by the floored stride even on a
+                // trailing grid, where consecutive timesteps can differ by one more.
+                const stride = sampler_mod.num_train_timesteps / opts.steps;
+                const prev_t = if (t_idx >= stride) t_idx - stride else sampler_mod.num_train_timesteps;
+                sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t, x);
+            }
             if (latent_mask) |cells| {
-                const alpha = if (i + 1 == active_steps) 1 else self.schedule.alphas_cumprod[prev_t_idx];
+                const alpha = if (next_t) |t| self.schedule.alphas_cumprod[t] else 1;
                 for (x, clean.?, original_noise.?, 0..) |*v, orig, noise, j| {
                     if (!cells[j % cells.len]) v.* = @sqrt(alpha) * orig + @sqrt(1 - alpha) * noise;
                 }
@@ -449,7 +469,7 @@ pub const Context = struct {
                 }
             }
         }
-        std.debug.print("[timing] ddimer total: {d}ms\n", .{t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+        std.debug.print("[timing] {s} total: {d}ms\n", .{ if (dpmpp != null) "dpmpp" else "ddimer", t2.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
         if (debug_latent_path) |dbg_path| {
             const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
             defer df.close(self.io);

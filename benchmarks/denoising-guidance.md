@@ -83,3 +83,16 @@ Both candidates used the replacement fixture above, including its original negat
 Each median covers six warm, synchronized Diffusers CUDA inpaints on the RTX 4070, including RGB compositing. Each timing block contained all three methods, and all six possible orders were measured. Four blocks ran in the first process and the remaining two in a separately warmed process. Repeated outputs matched exactly per method, including across processes, and all protected pixels matched the source. The blind comparison scores whether the upper and lower wings are distinct and whether the whole aircraft is acceptable. [Per-render timings](biplane-12-step-4070.csv)
 
 The reviewer preferred C (16-step DDIM) overall and also found B (12-step DPM-Solver++) acceptable. A was the 12-step coarse guidance forecast. On this biplane fixture, B was the fastest accepted render at 2.311 s, saving 0.709 s per image (23.5% less time) versus C at 3.020 s.
+
+### Native DPM-Solver++ on the selected biplane
+
+Using the same 512×512 nine-channel fixture, sdzig on the RTX 4070 produced the accepted B composition with both stacked wings visible. Its 12-step DPM-Solver++(2M) run took **6.273 s** per warm image, saving **1.471 s (19.0%)** against its own 16-step trailing DDIM run. The earlier Diffusers CUDA B median was 2.311 s on this card.
+
+| Native sampler | Warm median | Warm range | Reference | Masked RGB correlation | Masked RGB8 MAE |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 12-step DPM-Solver++ | 6.273 s | 6.236–6.309 s | Diffusers B | 0.99999589 | 0.02877 |
+| 16-step DDIM | 7.743 s | 7.600–7.758 s | Diffusers C | 0.99998212 | 0.06643 |
+
+One ReleaseFast context used the OpenCL plugin and 12 CPU threads. Each sampler ran one warmup, followed by four measured pairs in CB, BC, CB, BC order. The timer included prompt encoding, VAE encoding, guided denoising, VAE decoding, return of RGB8 and feathered compositing. Model loading and image file output were outside the timer. All five outputs of each method had identical RGB bytes within that method. [Individual timings](native-biplane-4070.csv)
+
+The Diffusers rerun reproduced the saved B bytes exactly. It supplied two standard-normal draws from its seed-4069 CUDA generator to sdzig via `SDZIG_LOAD_INIT_LATENT` and `SDZIG_LOAD_MASKED_NOISE`. Both native timing paths included loading the two buffers and computed all model outputs independently. sdzig’s ordinary seeded generator uses a different random stream. Across the 115,264 editable pixels, the 99th-percentile absolute channel difference was one RGB8 level for both comparisons. Maximum channel differences were eight levels for B and 26 for C. Every protected pixel in both native images matched the source.
