@@ -177,11 +177,9 @@ fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: u
     }
 }
 
-fn checkGpuFeedForward(ctx: *sd.Context) !void {
+fn checkGpuFeedForward(ctx: *sd.Context, comptime tokens: usize, comptime dim: usize) !void {
     const gpu = ctx.gpu orelse return;
     const dispatch = gpu.feed_forward orelse return;
-    const tokens = 19;
-    const dim = 11;
     const inner = 4 * dim;
     var input: [tokens * dim]f32 = undefined;
     var w1: [2 * inner * dim]f32 = undefined;
@@ -490,7 +488,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 defer allocator.free(original);
                 for (resident, original) |a, b| try std.testing.expect(@abs(@as(i16, a) - b) <= 1);
             }
-            try checkGpuFeedForward(&ctx);
+            try checkGpuFeedForward(&ctx, 19, 11);
+            try checkGpuFeedForward(&ctx, 64, 32);
             try checkGpuSplitConvolution(&ctx);
         } else try checkGuidedPair(&ctx);
     }

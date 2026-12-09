@@ -35,7 +35,7 @@ typedef struct {
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials;
     cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80, attention_block_d40;
-    cl_kernel norm, add, geglu, time_add, unet_norm;
+    cl_kernel norm, add, geglu, tiled_geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
     Weight *weights;
     PromptKV prompt_kv[PROMPT_KV_CAPACITY];
@@ -68,6 +68,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->layer_norm) clReleaseKernel(g->layer_norm);
     if (g->unet_norm) clReleaseKernel(g->unet_norm);
     if (g->time_add) clReleaseKernel(g->time_add);
+    if (g->tiled_geglu) clReleaseKernel(g->tiled_geglu);
     if (g->geglu) clReleaseKernel(g->geglu);
     if (g->norm) clReleaseKernel(g->norm);
     if (g->add) clReleaseKernel(g->add);
@@ -121,6 +122,7 @@ Backend *sdzig_gpu_open(const char *source) {
             g->add = clCreateKernel(g->program, "decoder_add", NULL);
             g->time_add = clCreateKernel(g->program, "unet_time_add", NULL);
             g->geglu = clCreateKernel(g->program, "geglu", NULL);
+            g->tiled_geglu = clCreateKernel(g->program, "geglu_64x64", NULL);
             return g;
         }
         sdzig_gpu_close(g);
@@ -423,16 +425,23 @@ static cl_int enqueue_geglu(Backend *g, cl_mem rows, cl_mem gated, int tokens, i
     if (status != CL_SUCCESS) return status;
     args[2] = weight_buffer(g, b1, 2*inner, &status);
     if (status != CL_SUCCESS) return status;
-    status = bind_buffers(g->geglu, args, 4);
-    if (status != CL_SUCCESS) return status;
     int shape[] = {tokens, dim, inner};
-    for (int i = 0; i < 3; ++i) {
-        status = clSetKernelArg(g->geglu, i+4, sizeof(int), &shape[i]);
+    int tiled = g->tiled_geglu && tokens % 64 == 0 && dim % 32 == 0;
+    for (;;) {
+        cl_kernel kernel = tiled ? g->tiled_geglu : g->geglu;
+        status = bind_buffers(kernel, args, 4);
+        for (int i = 0; i < 3 && status == CL_SUCCESS; ++i)
+            status = clSetKernelArg(kernel, i+4, sizeof(int), &shape[i]);
         if (status != CL_SUCCESS) return status;
+        size_t global[] = {
+            tiled ? (size_t)inner/4 : ((size_t)tokens+15)/16*16,
+            tiled ? (size_t)tokens/8 : ((size_t)inner+15)/16*16
+        };
+        size_t local[] = {16, tiled ? 8 : 16};
+        status = clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
+        if (!tiled || !resource_failure(status)) return status;
+        tiled = 0;
     }
-    size_t global[] = {((size_t)tokens+15)/16*16, ((size_t)inner+15)/16*16};
-    size_t local[] = {16, 16};
-    return clEnqueueNDRangeKernel(g->queue, g->geglu, 2, NULL, global, local, 0, NULL, NULL);
 }
 
 // Keep the expanded activation on the device between the two projections.

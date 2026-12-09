@@ -96,3 +96,23 @@ Using the same 512×512 nine-channel fixture, sdzig on the RTX 4070 produced the
 One ReleaseFast context used the OpenCL plugin and 12 CPU threads. Each sampler ran one warmup, followed by four measured pairs in CB, BC, CB, BC order. The timer included prompt encoding, VAE encoding, guided denoising, VAE decoding, return of RGB8 and feathered compositing. Model loading and image file output were outside the timer. All five outputs of each method had identical RGB bytes within that method. [Individual timings](native-biplane-4070.csv)
 
 The Diffusers rerun reproduced the saved B bytes exactly. It supplied two standard-normal draws from its seed-4069 CUDA generator to sdzig via `SDZIG_LOAD_INIT_LATENT` and `SDZIG_LOAD_MASKED_NOISE`. Both native timing paths included loading the two buffers and computed all model outputs independently. sdzig’s ordinary seeded generator uses a different random stream. Across the 115,264 editable pixels, the 99th-percentile absolute channel difference was one RGB8 level for both comparisons. Maximum channel differences were eight levels for B and 26 for C. Every protected pixel in both native images matched the source.
+
+### RTX 4070 GEGLU profile on the 12-step biplane
+
+On the exact B fixture above, the largest stage gap was UNet denoising. Within the UNet, the fused feed-forward input projection and GEGLU activation took 654 ms in sdzig and 220 ms in Diffusers. Its 434 ms gap exceeded the 355 ms gap for all 3×3 convolutions (1,140 vs. 785 ms) and the 36 ms attention gap (747 vs. 711 ms). The three largest GEGLU shapes each contributed about 214 ms of native kernel time.
+
+| 512×512, twelve DPM-Solver++ steps | sdzig before | sdzig after | Diffusers FP32 |
+| --- | ---: | ---: | ---: |
+| UNet GEGLU, device events | 0.654 s | 0.163 s | 0.220 s |
+| UNet denoising | 4.609 s | 4.079 s | 2.166 s |
+| VAE encode | 0.519 s | 0.508 s | 0.091 s |
+| VAE decode | 0.618 s | 0.621 s | 0.156 s |
+| **Warm complete image** | **6.271 s** | **5.723 s** | **2.349 s** |
+
+The new FP32 OpenCL kernel computes 64 tokens by 64 gated output channels per workgroup. Each lane computes eight token rows by four output channels and accumulates both projections in their original feature order. The old kernel serves partial tiles or devices that reject the larger launch. On the warm trace the new kernel handled all 384 GEGLU calls. Their combined time fell by 491 ms (75%). The saved source, mask, prompts, feathering and seed-4069 CUDA noise draws were identical across runs.
+
+Whole-image times are profiler-free medians of three warm renders per standalone build and include text conditioning and final RGB compositing. Native UNet time sums the twelve step timers and excludes text encoding. Diffusers stage values come from CUDA event spans in a separate render. The GEGLU row uses another diagnostic render per runtime, comparing OpenCL kernel events with CUDA spans around the entire Diffusers GEGLU module. The current Diffusers rerun reproduced saved B exactly.
+
+The production build saved **548 ms per warm image (8.7%)**. The optimized native output matched the previous native render byte for byte. Against Diffusers B the masked RGB correlation remained **0.99999589**, the RGB8 mean absolute error was **0.02877**, and the 99th percentile and maximum channel errors were one and eight. All 146,880 protected pixels retained their exact source RGB.
+
+A second comparison kept the model loaded and toggled only the GEGLU kernel. After warming both paths, five pairs alternated which kernel ran first. The tiled kernel was faster in every pair. Median paired image savings were **566 ms** (range 533–698 ms). All paired renders matched the standalone output. [Individual timings](native-biplane-geglu-4070.csv)
