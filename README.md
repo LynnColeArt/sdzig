@@ -36,7 +36,7 @@ A CPU build uses plain `zig build`. Building the GPU plugin requires the OpenCL 
 export SDZIG_GPU_PLUGIN="$PWD/zig-out/lib/libsdzig-opencl.so"
 ```
 
-Use a trusted plugin from the same build as the application. An explicit request for a GPU reports an error if the loader, GPU or kernel is unavailable. The CLI reports completed GPU dispatches when generation succeeds.
+Use a trusted plugin from the same build as the application. An explicit request for a GPU reports an error if the loader, GPU or kernel is unavailable. The CLI reports an approximate count of logical GPU operations. One operation can launch several OpenCL kernels.
 
 Supply an SD 1.5 Diffusers directory containing `text_encoder/model.safetensors`, `unet/diffusion_pytorch_model.safetensors` and `vae/diffusion_pytorch_model.safetensors`. Each component also accepts its `.fp16.safetensors` filename. The original flat directory of component weights works too. Tokenizer inputs can be a combined `tokenizer.json`, `vocab.json` with its sibling `merges.txt`, or the legacy combined text file. This implementation uses SD 1.5's causal CLIP, QuickGELU and scaled-linear beta schedule. A checkpoint with different architecture or scheduler settings needs separate validation.
 

@@ -111,7 +111,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     };
     defer alloc.free(img);
 
-    if (ctx.gpu) |gpu| std.debug.print("OpenCL dispatches: {d}\n", .{gpu.dispatches});
+    if (ctx.gpu) |gpu| std.debug.print("OpenCL logical operations (approximate): {d}\n", .{gpu.dispatches});
     try sd.pipeline.writePpm(io, alloc, out_path, img, width, height);
     std.debug.print("wrote {s}\n", .{out_path});
 }
