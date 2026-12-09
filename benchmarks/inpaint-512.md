@@ -105,3 +105,17 @@ Enabling only the largest-gap shape gave **3.711 s** for the UNet and **5.319 s*
 The baseline and shipped times are medians of ten warm images per version. Four processes ran in before/after/after/before order, with one warm-up and five measured images each. Diffusers times are medians of three warm renders. Kernel totals come from separate diagnostic images and include both the partial-sum kernel and the reduction. At the top shape, sdzig ran 176 convolutions and Diffusers ran 88 with both guidance branches batched. The `--profile-unet` report records CUDA convolution timings by input dimensions, channels, stride and padding. The OpenCL trace identifies the corresponding events with `[opencl-shape] conv`.
 
 On the matched-noise fixture, masked RGB correlation changed from 0.99999932 to **0.99999930** and RGB8 mean absolute error from 0.00295 to **0.00303**. Of 236,571 masked channel values, 716 differed from Diffusers by one level and the rest matched exactly. The 99th percentile was zero, and all 183,287 protected pixels matched the source. The traced and timed sdzig outputs were byte-identical.
+
+## RTX 4070 16×16 channel splitting
+
+For the stride-one 16×16 UNet 3×3 convolution with 1,280 input and output channels, the new path divides the input into eight groups of 160 channels. Each workgroup computes an 8×8 spatial tile for 64 output channels. The reduction sums the eight partial results and adds the bias. Both kernels use FP32 and reuse the 10 MiB scratch buffer allocated for the 8×8 convolutions.
+
+| 512×512 inpaint, eight DDIM steps | sdzig before (`737f30e`) | sdzig after | Diffusers FP32 |
+| --- | ---: | ---: | ---: |
+| Target convolution, summed GPU time | 149.3 ms | **69.2 ms** | 80.7 ms |
+| UNet denoising, warm median | 3.651 s | **3.589 s** | 1.368 s |
+| Complete inpaint, warm median | 5.289 s | **5.237 s** | 1.731 s |
+
+Separate warm traces counted 112 sdzig convolutions or 56 Diffusers calls with both guidance branches batched. The new kernels spent 67.9 ms computing partial sums and 1.3 ms reducing them. For whole-image timing, we ran four processes in before/after/after/before order, each with one warm-up and five measured images. Diffusers times are medians of five warm renders. A separate single-process check kept the model loaded and alternated which path ran first in eight warm pairs. The split path was faster in all eight pairs, with median paired savings of 84.5 ms in the UNet and 105 ms per complete inpaint.
+
+On the same dedicated SD 1.5 inpainting checkpoint and matched-noise fixture (seed 73, strength 1), masked RGB correlation with Diffusers changed from 0.999999303 to **0.999999299**. RGB8 mean absolute error changed from 0.003027 to **0.003043**. Of 236,571 masked channel values, 720 differed by one level (previously 716) and the rest matched exactly. All 183,287 protected pixels matched the source exactly.

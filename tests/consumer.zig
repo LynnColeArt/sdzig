@@ -44,18 +44,20 @@ fn checkGpuConvolution(ctx: *sd.Context) !void {
     }
 }
 
-// One tap in each input-channel partition gives an exact integer oracle for
-// the split convolution, including borders, bias and reuse of the partials.
+// Taps spaced across the input channels give an exact integer oracle for
+// both split counts, including borders, bias and reuse of the partials.
 fn checkGpuSplitConvolution(ctx: *sd.Context) !void {
     const gpu = ctx.gpu orelse return;
     const alloc = ctx.allocator;
     const out_c = 1280;
     var bias: [out_c]f32 = undefined;
     for (&bias, 0..) |*v, oc| v.* = @floatFromInt(oc % 13);
-    const out = try alloc.alloc(f32, out_c * 64);
-    defer alloc.free(out);
-    for ([_]usize{ 1280, 2560 }) |in_c| {
-        const input = try alloc.alloc(f32, in_c * 64);
+    for ([_][2]usize{ .{ 8, 1280 }, .{ 16, 1280 }, .{ 8, 2560 } }) |shape| {
+        const side, const in_c = shape;
+        const pixels = side * side;
+        const out = try alloc.alloc(f32, out_c * pixels);
+        defer alloc.free(out);
+        const input = try alloc.alloc(f32, in_c * pixels);
         defer alloc.free(input);
         const weights = try alloc.alloc(f32, out_c * in_c * 9);
         defer alloc.free(weights);
@@ -68,17 +70,17 @@ fn checkGpuSplitConvolution(ctx: *sd.Context) !void {
                 weights[(oc * in_c + ic) * 9 + oc % 9] = 1;
             }
         }
-        const rc = gpu.convolve(gpu.handle, input.ptr, weights.ptr, &bias, out.ptr, 8, 8, @intCast(in_c), out_c, 3, 1, 1, 0);
+        const rc = gpu.convolve(gpu.handle, input.ptr, weights.ptr, &bias, out.ptr, @intCast(side), @intCast(side), @intCast(in_c), out_c, 3, 1, 1, 0);
         try std.testing.expectEqual(@as(c_int, 0), rc);
         for (0..out_c) |oc| {
-            for (0..64) |pixel| {
-                const y = pixel / 8 + (oc % 9) / 3;
-                const x = pixel % 8 + oc % 3;
+            for (0..pixels) |pixel| {
+                const y = pixel / side + (oc % 9) / 3;
+                const x = pixel % side + oc % 3;
                 var expected = bias[oc];
-                if (y > 0 and y <= 8 and x > 0 and x <= 8) {
-                    for (0..32) |split| expected += input[(split * chunk + oc % chunk) * 64 + (y - 1) * 8 + x - 1];
+                if (y > 0 and y <= side and x > 0 and x <= side) {
+                    for (0..32) |split| expected += input[(split * chunk + oc % chunk) * pixels + (y - 1) * side + x - 1];
                 }
-                try std.testing.expectEqual(expected, out[oc * 64 + pixel]);
+                try std.testing.expectEqual(expected, out[oc * pixels + pixel]);
             }
         }
     }
