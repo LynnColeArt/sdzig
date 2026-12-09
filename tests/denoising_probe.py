@@ -27,9 +27,11 @@ SKIPS = (4, 6)  # Zero-based, with a full evaluation between skips.
 
 
 @torch.inference_mode()
-def render(pipe, cfg, image, mask, prompt, seed, method, skips=SKIPS, local_errors=None):
-    steps = {"reference": 40, "ddim7": 7, "dpmpp7": 7}.get(method, 8)
-    if method == "dpmpp7":
+def render(pipe, cfg, image, mask, prompt, seed, method, skips=SKIPS, local_errors=None, *, steps=None):
+    """Use explicit steps for solver sweeps; skip indices are zero-based on that grid."""
+    if steps is None:
+        steps = {"reference": 40, "ddim7": 7, "dpmpp7": 7}.get(method, 8)
+    if method in ("dpmpp", "dpmpp7"):
         scheduler = DPMSolverMultistepScheduler.from_config(
             cfg, timestep_spacing="trailing", algorithm_type="dpmsolver++", solver_order=2,
         )

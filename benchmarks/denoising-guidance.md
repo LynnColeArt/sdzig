@@ -45,3 +45,21 @@ Run from the repository root with the Diffusers environment used by the inpainti
 python tests/denoising_probe.py /models/sd15-inpainting /tmp/sdzig-guidance
 python tests/denoising_probe.py /models/sd15-inpainting /tmp/sdzig-guidance --map-skips
 ```
+
+## Balloon and biplane solver timings
+
+Two previously accepted 512×512, 28-step DDIM edits served as controls. Both used the mountain valley source. The balloon used seed 7121 and the original ellipse (52, 91, 246, 302). The biplane used seed 4069 and the ellipse (307, 86, 546, 317) dilated by 80 pixels. Both rerendered controls matched the accepted RGB8 images byte-for-byte.
+
+The 12- and 16-step options used plain DDIM, second-order DPM-Solver++, or DDIM with the coarse guidance secant described above. The forecast skipped the negative branch on alternating evaluations in the second half, indices 6, 8 and 10 at 12 steps, and 8, 10, 12 and 14 at 16. All methods used the same seed per fixture, strength 1.0, CFG 7.5, trailing timestep spacing and FP32.
+
+| Method | Steps | Branch evaluations | Warm image time |
+| --- | ---: | ---: | ---: |
+| DDIM | 28 | 56 | 5.209 s |
+| DDIM | 12 | 24 | 2.383 s |
+| DPM-Solver++ | 12 | 24 | 2.372 s |
+| DDIM with coarse guidance forecast | 12 | 21 | 2.174 s |
+| DDIM | 16 | 32 | 3.080 s |
+| DPM-Solver++ | 16 | 32 | 3.054 s |
+| DDIM with coarse guidance forecast | 16 | 28 | 2.810 s |
+
+Image time is the median of six synchronized Diffusers CUDA renders on the RTX 4070, three per fixture, with shuffled execution order within each timing block. It includes prompt and VAE processing, denoising, PIL conversion and source compositing. File I/O is outside the timer. Each method returned identical pixels on repeated renders, and protected pixels matched the source. The blind ballot asks which candidates satisfy prompt match and scene fit separately, with the 28-step control concealed among the candidates. [Per-render timings](inpaint-qualified-solvers-4070.csv)
