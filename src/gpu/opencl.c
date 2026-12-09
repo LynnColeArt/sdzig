@@ -148,11 +148,15 @@ static cl_int bind_buffers(cl_kernel kernel, cl_mem *buffers, int count) {
     return CL_SUCCESS;
 }
 
+static int conv_extent(int size, int kernel, int stride, int pad, int end_pad) {
+    return (size + pad + end_pad - kernel) / stride + 1;
+}
+
 static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int in_c,
-                                  int channels, int k, int stride, int pad, int use_bias, int layout) {
+                                  int channels, int k, int stride, int pad, int end_pad, int use_bias, int layout) {
     SDZIG_PROFILE_SHAPE("conv", h, w, in_c, channels, k, stride, pad, layout);
-    int ow = (w + 2*pad - k) / stride + 1;
-    int pixels = ow * ((h + 2*pad - k) / stride + 1);
+    int ow = conv_extent(w, k, stride, pad, end_pad);
+    int pixels = ow * conv_extent(h, k, stride, pad, end_pad);
     cl_kernel tile = NULL;
     size_t tile_global[2];
     int tile_args[] = {h, w, in_c, use_bias, layout};
@@ -194,8 +198,8 @@ static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int
 
 int sdzig_gpu_conv(Backend *g, const float *input, const float *weights, const float *bias,
                    float *out, int h, int w, int in_c, int channels, int k, int stride, int pad, int dense) {
-    int ow = (w + 2 * pad - k) / stride + 1;
-    int pixels = ow * ((h + 2 * pad - k) / stride + 1);
+    int ow = conv_extent(w, k, stride, pad, pad);
+    int pixels = ow * conv_extent(h, k, stride, pad, pad);
     int depth = in_c * k * k, use_bias = bias != NULL;
     float zero = 0;
     size_t sizes[] = {(size_t)h*w*in_c, (size_t)depth*channels, bias ? (size_t)channels : 1, (size_t)pixels*channels};
@@ -207,7 +211,7 @@ int sdzig_gpu_conv(Backend *g, const float *input, const float *weights, const f
         buffers[i] = i == 1 ? weight_buffer(g, weights, sizes[1], &status) : clCreateBuffer(g->context, flags, sizes[i]*sizeof(float), (void *)data[i], &status);
         if (status != CL_SUCCESS) goto done;
     }
-    status = enqueue_convolution(g, buffers, h, w, in_c, channels, k, stride, pad, use_bias, dense != 0);
+    status = enqueue_convolution(g, buffers, h, w, in_c, channels, k, stride, pad, pad, use_bias, dense != 0);
     if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, buffers[3], CL_TRUE, 0, sizes[3]*sizeof(float), out, 0, NULL, NULL);
 done:
@@ -278,7 +282,7 @@ typedef struct {
 enum { ADD_TOKEN_RESIDUAL = 2, ADD_CHW_RESIDUAL = 3 };
 
 static cl_int resident_conv_stride(Backend *g, cl_mem x, cl_mem out, const float *w,
-                            const float *b, int in_c, int channels, int k, int h, int width, int layout, int stride) {
+                            const float *b, int in_c, int channels, int k, int h, int width, int layout, int stride, int pad) {
     int depth = in_c*k*k;
     cl_int status = CL_SUCCESS;
     cl_mem buffers[] = {x, NULL, NULL, out};
@@ -287,12 +291,12 @@ static cl_int resident_conv_stride(Backend *g, cl_mem x, cl_mem out, const float
     // The convolution kernel ignores the bias buffer when use_bias is zero.
     buffers[2] = b ? weight_buffer(g, b, channels, &status) : buffers[1];
     if (status != CL_SUCCESS) return status;
-    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, stride, k/2, b != NULL, layout);
+    return enqueue_convolution(g, buffers, h, width, in_c, channels, k, stride, pad, k/2, b != NULL, layout);
 }
 
 static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
                             const float *b, int in_c, int channels, int k, int h, int width, int layout) {
-    return resident_conv_stride(g, x, out, w, b, in_c, channels, k, h, width, layout, 1);
+    return resident_conv_stride(g, x, out, w, b, in_c, channels, k, h, width, layout, 1, k/2);
 }
 
 // After a resource failure, drain any submitted work before retrying through
@@ -513,11 +517,11 @@ int sdzig_gpu_unet_residual(Backend *g, const float *input, float *output, int h
     return unet_residual(g, input, NULL, output, h, w, in_c, out_c, time, r, NULL);
 }
 
-// Three VAE ResNet blocks at one spatial resolution. The input is borrowed;
+// Sequential VAE ResNet blocks at one spatial resolution. The input is borrowed;
 // on success the caller owns the returned buffer. The in-order queue lets
 // both convolutions share a destination and the shortcut reuse norm scratch.
-static cl_int decoder_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w,
-                             int in_c, int out_c, const ResidualWeights *blocks) {
+static cl_int vae_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w,
+                         int in_c, int out_c, const ResidualWeights *blocks, int block_count) {
     int spatial = h*w;
     size_t n = (size_t)out_c*spatial, scratch_count = (size_t)in_c*spatial;
     cl_int status;
@@ -530,7 +534,7 @@ static cl_int decoder_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w
         if (status != CL_SUCCESS) goto done;
     }
     cl_mem x = input;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < block_count; ++i) {
         cl_mem y = states[i%2];
         const ResidualWeights *r = &blocks[i];
         int channels = i == 0 ? in_c : out_c;
@@ -553,8 +557,8 @@ static cl_int decoder_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w
         if (status != CL_SUCCESS) goto done;
         x = y;
     }
-    *out = states[0];
-    states[0] = NULL;
+    *out = x;
+    states[(block_count-1)%2] = NULL;
 done:
     if (norm) clReleaseMemObject(norm);
     for (int i = 0; i < 2; ++i) if (states[i]) clReleaseMemObject(states[i]);
@@ -570,7 +574,7 @@ int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
     cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                               256*plane, (void *)input, &status);
     cl_mem result = NULL;
-    if (status == CL_SUCCESS) status = decoder_blocks(g, x, &result, h, w, 256, 128, blocks);
+    if (status == CL_SUCCESS) status = vae_blocks(g, x, &result, h, w, 256, 128, blocks, 3);
     if (status == CL_SUCCESS)
         status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, 128*plane, output, 0, NULL, NULL);
     if (result) clReleaseMemObject(result);
@@ -755,9 +759,10 @@ void sdzig_gpu_skip_release(cl_mem skip) {
     clReleaseMemObject(skip);
 }
 
-// conv_in borrows the host latent. Downsampling borrows the preceding device skip.
-int sdzig_gpu_skip_conv(Backend *g, const float *host, cl_mem input, int h, int w, int in_c,
-                        int out_c, int stride, const float *weights, const float *bias, cl_mem *out) {
+// The 3x3 kernel always pads the trailing edges by one. The VAE downsamples
+// with zero leading padding; out-of-bounds reads supply the trailing zeroes.
+static cl_int conv3_to_device(Backend *g, const float *host, cl_mem input, int h, int w, int in_c,
+                              int out_c, int stride, int pad, const float *weights, const float *bias, cl_mem *out) {
     cl_int status;
     cl_mem x = input, result = NULL;
     if (!x) {
@@ -765,10 +770,10 @@ int sdzig_gpu_skip_conv(Backend *g, const float *host, cl_mem input, int h, int 
                            (size_t)in_c*h*w*sizeof(float), (void *)host, &status);
         if (status != CL_SUCCESS) goto done;
     }
-    size_t count = (size_t)out_c * ((h-1)/stride+1) * ((w-1)/stride+1);
+    size_t count = (size_t)out_c * conv_extent(h, 3, stride, pad, 1) * conv_extent(w, 3, stride, pad, 1);
     result = clCreateBuffer(g->context, CL_MEM_READ_WRITE, count*sizeof(float), NULL, &status);
     if (status != CL_SUCCESS) goto done;
-    status = resident_conv_stride(g, x, result, weights, bias, in_c, out_c, 3, h, w, 0, stride);
+    status = resident_conv_stride(g, x, result, weights, bias, in_c, out_c, 3, h, w, 0, stride, pad);
     if (status == CL_SUCCESS) {
         *out = result;
         result = NULL;
@@ -776,6 +781,48 @@ int sdzig_gpu_skip_conv(Backend *g, const float *host, cl_mem input, int h, int 
 done:
     if (result) clReleaseMemObject(result);
     if (!input && x) clReleaseMemObject(x);
+    return status;
+}
+
+// conv_in borrows the host latent. Downsampling borrows the preceding device skip.
+int sdzig_gpu_skip_conv(Backend *g, const float *host, cl_mem input, int h, int w, int in_c,
+                        int out_c, int stride, const float *weights, const float *bias, cl_mem *out) {
+    return resident_status(g, conv3_to_device(g, host, input, h, w, in_c, out_c, stride, 1, weights, bias, out));
+}
+
+typedef struct {
+    const float *input_w, *input_b;
+    ResidualWeights blocks[4][2];
+    const float *down_w[3], *down_b[3];
+} EncoderDownWeights;
+
+int sdzig_gpu_encoder_down(Backend *g, const float *rgb, float *out, int h, int w,
+                           const EncoderDownWeights *weights) {
+    if (!g->norm || !g->add) return 1;
+    const int channels[] = {128, 256, 512, 512};
+    int in_c = 128;
+    cl_mem x = NULL;
+    cl_int status = conv3_to_device(g, rgb, NULL, h, w, 3, in_c, 1, 1, weights->input_w, weights->input_b, &x);
+    if (status != CL_SUCCESS) return resident_status(g, status);
+    for (int b = 0; b < 4; ++b) {
+        cl_mem next = NULL;
+        status = vae_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b], 2);
+        if (status != CL_SUCCESS) break;
+        clReleaseMemObject(x);
+        x = next;
+        in_c = channels[b];
+        if (b < 3) {
+            status = conv3_to_device(g, NULL, x, h, w, in_c, in_c, 2, 0, weights->down_w[b], weights->down_b[b], &next);
+            if (status != CL_SUCCESS) break;
+            clReleaseMemObject(x);
+            x = next;
+            h /= 2;
+            w /= 2;
+        }
+    }
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, x, CL_TRUE, 0, (size_t)in_c*h*w*sizeof(float), out, 0, NULL, NULL);
+    clReleaseMemObject(x);
     return resident_status(g, status);
 }
 
@@ -833,7 +880,7 @@ int sdzig_gpu_decoder_up(Backend *g, const float *input, float *output, int h, i
     cl_mem norm = NULL, rgb = NULL;
     for (int b = 0; b < 4; ++b) {
         cl_mem next = NULL;
-        status = decoder_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b]);
+        status = vae_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b], 3);
         if (status != CL_SUCCESS) goto done;
         clReleaseMemObject(x);
         x = next;

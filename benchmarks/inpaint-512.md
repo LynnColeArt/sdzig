@@ -49,3 +49,22 @@ Decode was 8.34× faster. Warm full-image latency fell 4.664 s (31.2%), from 14.
 Across the 78,857 edited pixels, masked RGB correlation with Diffusers went from 0.99999040 to 0.99999314 and RGB8 MAE went from 0.0409 to 0.0281. The 99th-percentile and maximum channel errors remained 1 and 4. Before and after sdzig differed by at most one level. All 183,287 protected pixels matched the input exactly.
 
 To repeat the stage comparison, append `--backend 4070 --profile-stages` to the command above.
+
+## RTX 4070 encoder optimization
+
+The OpenCL path keeps the RGB input convolution, the four encoder down blocks and all three stride-two convolutions on the device. The downsamplers use the unpadded input directly and supply zeroes at the right and bottom edges. The first read returns the 512×64×64 feature map for the encoder middle block.
+
+| Warm median, 512×512 | sdzig before | sdzig after | Diffusers |
+| --- | ---: | ---: | ---: |
+| Masked-image VAE encode | 4.343 s | 0.520 s | 0.084 s |
+| Complete eight-step inpaint | 10.403 s | 6.379 s | 1.682 s |
+
+The baseline includes the optimized decoder. The same strength-one fixture and timing protocol gave an **8.35× faster encode** and a **38.7% reduction in image time**. The three warm image times were 10.384, 10.403 and 10.472 s before, 6.316, 6.379 and 6.512 s after, and 1.713, 1.649 and 1.682 s in Diffusers. The optimized UNet took 4.690 s for eight forwards and VAE decode took 0.626 s.
+
+| OpenCL blocking read scope, one traced image | Reads before → after | Requested MiB before → after |
+| --- | ---: | ---: |
+| Input convolution through final down block | 22 → 1 | 1,208 → 8 |
+| Full VAE encode, including quant convolution | 33 → 12 | 1,280.25 → 80.25 |
+| Complete image | 125 → 104 | 1,378.98 → 178.98 |
+
+The counts come from separate runs using `tests/profile_opencl.c`. The traced output matched the timed output byte-for-byte. Across 78,857 masked pixels, RGB correlation with the fresh Diffusers render improved from 0.99999314 to **0.99999933**. RGB8 mean absolute error fell from 0.02813 to **0.00291**, the 99th percentile from 1 to **0**, and the maximum from 4 to **1**. All 183,287 protected pixels matched the source exactly. The Diffusers run used Transformers 5.9.0 and reproduced the earlier reference PNG byte-for-byte.

@@ -250,6 +250,13 @@ fn checkImageGeneration(ctx: *sd.Context) !void {
     defer alloc.free(partial);
     try std.testing.expectEqualSlices(u8, source[0 .. 317 * 3], partial[0 .. 317 * 3]);
     try std.testing.expect(!std.mem.eql(u8, source[317 * 3 ..], partial[317 * 3 ..]));
+    if (ctx.gpu) |*backend| if (backend.encoder_down) |dispatch| {
+        backend.encoder_down = null;
+        defer backend.encoder_down = dispatch;
+        const previous = try ctx.inpaint("glass", source, mask, opts);
+        defer alloc.free(previous);
+        for (partial, previous) |a, b| try std.testing.expect(@abs(@as(i16, a) - b) <= 1);
+    };
     opts.strength = 0;
     const larger = try ctx.upscale("glass", .{ .width = 36, .height = 44, .pixels = source[0 .. 36 * 44 * 3] }, opts);
     defer alloc.free(larger);
