@@ -33,7 +33,7 @@ typedef struct {
 
 // Only idle, device-only UNet buffers enter this pool. All commands using
 // them share one in-order queue, so a later borrower can enqueue immediately.
-enum { TEMP_SLOTS = 32, TEMP_BYTE_LIMIT = 64 * 1024 * 1024 };
+enum { TEMP_SLOTS = 32, TEMP_BYTE_LIMIT = 96 * 1024 * 1024 };
 typedef struct {
     cl_mem mem;
     size_t bytes;
