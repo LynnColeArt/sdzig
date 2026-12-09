@@ -250,24 +250,39 @@ pub fn attnMultiHeadPublic(
     }
 }
 
-/// BasicTransformerBlock: x += attn1(LN1(x)); x += attn2(LN2(x), ctx); x += FF(LN3(x)).
-/// x is [seq, dim] row-major; ctx is [text_seq, 768].
+// The embedding stays immutable during a conditioned UNet pass. All cross-attention
+// modules can look up their own projections using the same content fingerprint.
+const Conditioning = struct {
+    embedding: []const f32,
+    tokens: usize,
+    hash: u64,
+
+    fn init(input: UnetInput) !Conditioning {
+        if (input.text_seq > input.text_emb.len / cross_dim) return error.InvalidEmbeddingShape;
+        const active_rows = input.text_emb[0 .. input.text_seq * cross_dim];
+        return .{
+            .embedding = active_rows,
+            .tokens = input.text_seq,
+            .hash = fnv1aBytes(std.mem.sliceAsBytes(active_rows)),
+        };
+    }
+};
+
 /// Return (and on first call, compute) the cached cross-attention K/V
 /// projections for the given text embedding and output dim. `alloc` is the
 /// long-lived weights allocator (the cache must outlive the per-step scratch).
 fn getCrossKV(
     aw: *AttnW,
     alloc: std.mem.Allocator,
-    ctx: []const f32,
-    text_seq: usize,
+    text: Conditioning,
     dim: usize,
 ) !*const CrossKVCache {
-    const hash = fnv1aBytes(std.mem.sliceAsBytes(ctx[0 .. text_seq * cross_dim]));
+    const text_seq = text.tokens;
     if (aw.cross_kv) |*cached| {
-        if (cached.dim == dim and cached.text_seq == text_seq and cached.content_hash == hash) return cached;
+        if (cached.dim == dim and cached.text_seq == text_seq and cached.content_hash == text.hash) return cached;
     }
     if (aw.previous_kv) |*previous| {
-        if (previous.dim == dim and previous.text_seq == text_seq and previous.content_hash == hash) return previous;
+        if (previous.dim == dim and previous.text_seq == text_seq and previous.content_hash == text.hash) return previous;
     }
     const count = text_seq * dim;
     const reuse = if (aw.previous_kv) |previous| previous.k.len == count else false;
@@ -280,9 +295,9 @@ fn getCrossKV(
     };
     const revision = if (aw.cross_kv) |last| last.revision + 1 else 1;
     aw.previous_kv = aw.cross_kv;
-    linearRows(k, ctx, text_seq, cross_dim, dim, aw.a2_k, null);
-    linearRows(v, ctx, text_seq, cross_dim, dim, aw.a2_v, null);
-    aw.cross_kv = .{ .dim = dim, .text_seq = text_seq, .content_hash = hash, .revision = revision, .k = k, .v = v };
+    linearRows(k, text.embedding, text_seq, cross_dim, dim, aw.a2_k, null);
+    linearRows(v, text.embedding, text_seq, cross_dim, dim, aw.a2_v, null);
+    aw.cross_kv = .{ .dim = dim, .text_seq = text_seq, .content_hash = text.hash, .revision = revision, .k = k, .v = v };
     return &aw.cross_kv.?;
 }
 
@@ -335,15 +350,12 @@ fn crossQuery(scratch: *Scratch, tokens: []const f32, seq: usize, dim: usize, aw
     return query;
 }
 
-fn addCrossAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32, seq: usize, dim: usize, ctx: []const f32, text_seq: usize, aw: *AttnW, q2: []const f32) !void {
-    // K/V projections depend only on ctx and the (dim, text_seq) shape, both
-    // constant across DDIM steps: cache them in the Weights struct instead of
-    // recomputing per step (2 x text_seq x 768 x dim MACs saved per block).
-    const kv = try getCrossKV(aw, alloc, ctx, text_seq, dim);
+fn addCrossAttention(scratch: *Scratch, alloc: std.mem.Allocator, out: []f32, seq: usize, dim: usize, text: Conditioning, aw: *AttnW, q2: []const f32) !void {
+    const kv = try getCrossKV(aw, alloc, text, dim);
     const k2 = kv.k;
     const v2 = kv.v;
     const a2 = try scratch.allocator().alloc(f32, seq * dim);
-    try attnMultiHeadPublic(scratch, seq, text_seq, dim, q2, k2, v2, a2);
+    try attnMultiHeadPublic(scratch, seq, text.tokens, dim, q2, k2, v2, a2);
     const a2o = try scratch.allocator().alloc(f32, seq * dim);
     linearRows(a2o, a2, seq, dim, dim, aw.a2_out_w, aw.a2_out_b);
     for (out, a2o) |*o, av| o.* += av;
@@ -526,8 +538,7 @@ fn spatialTransformer(
     c: usize,
     h: usize,
     w: usize,
-    ctx: []const f32,
-    text_seq: usize,
+    text: Conditioning,
     aw: *AttnW,
     shared: ?*const Prefix,
     device: ?DevicePrefix,
@@ -536,7 +547,7 @@ fn spatialTransformer(
 ) !void {
     const seq = h * w;
     if (device) |p| {
-        const kv = try getCrossKV(aw, alloc, ctx, text_seq, c);
+        const kv = try getCrossKV(aw, alloc, text, c);
         const weights = @import("gpu.zig").BranchWeights{
             .cross_w = aw.a2_out_w.ptr,
             .cross_b = aw.a2_out_b.ptr,
@@ -547,11 +558,11 @@ fn spatialTransformer(
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c / num_heads)));
         const cached_branch = if (kv.revision != 0) p.gpu.prompt_branch else null;
         const rc = if (cached_branch) |branch|
-            branch(p.gpu.handle, p.handle, aw, kv.revision, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, if (retained == null) out.ptr else null, retained)
+            branch(p.gpu.handle, p.handle, aw, kv.revision, kv.k.ptr, kv.v.ptr, @intCast(text.tokens), scale, &weights, if (retained == null) out.ptr else null, retained)
         else if (retained) |slot|
-            p.gpu.skips.?.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, slot)
+            p.gpu.skips.?.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text.tokens), scale, &weights, slot)
         else
-            p.ops.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text_seq), scale, &weights, out.ptr);
+            p.ops.branch(p.gpu.handle, p.handle, kv.k.ptr, kv.v.ptr, @intCast(text.tokens), scale, &weights, out.ptr);
         if (retained != null) try SkipGraph.check(rc);
         if (rc == 0) {
             p.gpu.dispatches += 6;
@@ -562,7 +573,7 @@ fn spatialTransformer(
     const host_prefix = if (device == null) shared else null;
     const tok_out = if (host_prefix) |prefix| try scratch.allocator().dupe(f32, prefix.tokens) else try spatialPrefix(scratch, x, c, seq, aw);
     const query = if (host_prefix) |prefix| prefix.query else try crossQuery(scratch, tok_out, seq, c, aw);
-    try addCrossAttention(scratch, alloc, tok_out, seq, c, ctx, text_seq, aw, query);
+    try addCrossAttention(scratch, alloc, tok_out, seq, c, text, aw, query);
     const ln3 = try tokenLayerNorm(scratch, tok_out, seq, c, aw.ln3_w, aw.ln3_b);
 
     resident: {
@@ -1014,6 +1025,7 @@ fn guidedAttempt(allocator: std.mem.Allocator, weights: *Weights, weight_alloc: 
 }
 
 fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture, prefix: *const Prefix, pass: ControlPass) !void {
+    const text = try Conditioning.init(input);
     // Host block outputs live in the branch arena. Recycle temporary storage
     // independently of the skip tensors, which live until their up-block pop.
     var work = Scratch.init(scratch.arena.child_allocator);
@@ -1086,7 +1098,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             cur_c = c;
             if (has_attn) {
                 const a_out: []f32 = if (graph == null) try scratch.allocator().alloc(f32, c * cur_h * cur_w) else &.{};
-                try spatialTransformer(&work, alloc, cur, c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.down_attn[block][rn], if (first) prefix else null, device, if (graph != null) &saved[skip_i] else null, a_out);
+                try spatialTransformer(&work, alloc, cur, c, cur_h, cur_w, text, &weights.down_attn[block][rn], if (first) prefix else null, device, if (graph != null) &saved[skip_i] else null, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "down.{d}.attn.{d}", .{ block, rn }), a_out);
                 cur = a_out;
                 // v0.6.0 stores hidden_states AFTER resnet+attention as the skip.
@@ -1132,7 +1144,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
         } else try prepareResnet(&work, cur, mid_c, mid_c, cur_h, cur_w, prefix.time.mid(0).host, &weights.mid_resnets[0], if (cap == null) &weights.mid_attn else null, m0);
         defer if (device) |p| p.release();
         if (cap) |cp| try cp.record("mid.resnet.0", m0);
-        try spatialTransformer(&work, alloc, m0, mid_c, cur_h, cur_w, input.text_emb, input.text_seq, &weights.mid_attn, null, device, if (up_ops != null) &current_device else null, ma);
+        try spatialTransformer(&work, alloc, m0, mid_c, cur_h, cur_w, text, &weights.mid_attn, null, device, if (up_ops != null) &current_device else null, ma);
     }
     if (cap) |cp| try cp.record("mid.attn", ma);
     if (current_device) |mid_attention| {
@@ -1234,7 +1246,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             up_c = out_c;
             if (has_attn) {
                 const a_out: []f32 = if (up_ops == null) try scratch.allocator().alloc(f32, out_c * up_h * up_w) else &.{};
-                try spatialTransformer(&work, alloc, cur, out_c, up_h, up_w, input.text_emb, input.text_seq, &weights.up_attn[ub - 1][rn], null, device, if (up_ops != null) &current_device else null, a_out);
+                try spatialTransformer(&work, alloc, cur, out_c, up_h, up_w, text, &weights.up_attn[ub - 1][rn], null, device, if (up_ops != null) &current_device else null, a_out);
                 if (cap) |cp| try cp.record(try std.fmt.allocPrint(scratch.allocator(), "up.{d}.attn.{d}", .{ ub, rn }), a_out);
                 cur = a_out;
             }
@@ -1277,6 +1289,19 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
 }
 
 // ---------- tests ----------
+
+test "conditioning fingerprints active rows when an embedding buffer is reused" {
+    var rows = [_]f32{0} ** (2 * cross_dim);
+    var input = UnetInput{ .latent = &.{}, .timestep = 0, .text_emb = &rows, .text_seq = 1 };
+    const original = try Conditioning.init(input);
+    try std.testing.expectEqual(cross_dim, original.embedding.len);
+    rows[cross_dim] = 1;
+    try std.testing.expectEqual(original.hash, (try Conditioning.init(input)).hash);
+    rows[0] = 1;
+    try std.testing.expect(original.hash != (try Conditioning.init(input)).hash);
+    input.text_seq = 3;
+    try std.testing.expectError(error.InvalidEmbeddingShape, Conditioning.init(input));
+}
 
 test "timestep embedding finite and shape" {
     var scratch = Scratch.init(std.testing.allocator);
