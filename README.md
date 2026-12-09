@@ -10,7 +10,8 @@ The Zig API and CLI expose the following workflows on CPU and OpenCL.
 | --- | --- | --- |
 | Text-to-image | Supported | `Context.text2img` generates RGB8 pixels from a prompt and initial noise. |
 | Image-to-image | Supported | `Context.img2img` encodes RGB8 input, samples its VAE posterior and runs the strength-selected suffix of the DDIM schedule. |
-| Image upscaling | Unsupported | Width and height set the size of a new render. The UNet and VAE upsample internal feature maps. Enlarging a supplied image requires a separate workflow. |
+| Image upscaling | Supported | `Context.upscale` enlarges RGB8 input with pixel-centered bilinear interpolation, then refines it at the output resolution with SD 1.5 img2img. |
+| Inpainting | Supported | `Context.inpaint` uses the base four-channel SD 1.5 model, a source image and a binary edit mask. Protected output pixels retain their exact source RGB values. |
 | SD 1.5 ControlNet | Unsupported | The UNet accepts a latent, timestep and text embeddings. ControlNet requires a conditioning image, ControlNet weights and a way to inject down-block and mid-block residuals. |
 
 ## Build and generate
@@ -79,6 +80,17 @@ defer allocator.free(edited);
 ```
 
 The CLI reads binary P6 PPM with 8-bit channels and takes the dimensions from the file. The API borrows tightly packed RGB8 input and returns an owned RGB8 buffer. Strength is in [0, 1]. Generation runs `floor(steps * strength)` steps at the original DDIM spacing. When that count is zero, sdzig returns an exact copy of the input and skips inference. At strength one, denoising starts from the source latent with noise added at the highest selected timestep. Progress reports the number of active steps.
+
+## Upscaling and inpainting
+
+```sh
+sdzig upscale /models/sd15 tokenizer.json "more detail" source.ppm large.ppm 768 512 0.35 20
+sdzig inpaint /models/sd15 tokenizer.json "red roses" source.ppm mask.pgm edit.ppm 0.75 20
+```
+
+Both methods accept the same options as img2img. For `ctx.upscale(prompt, source, opts)`, pass an `sd.RgbImage` with the original dimensions and set the target dimensions in `opts.generation`. Strength zero returns the bilinear enlargement. Positive strength allows the model to add or change detail. This workflow uses the base SD 1.5 weights.
+
+For `ctx.inpaint(prompt, source_rgb8, mask, opts)`, supply one mask byte per source pixel (binary P5 PGM in the CLI). Values 128–255 select the edit region. Each selected pixel activates its 8×8 latent cell. After each denoising step, protected cells are restored to the source latent at the corresponding noise level. After decoding, protected RGB pixels are copied from the source. An all-white mask gives the same result as img2img.
 
 ## Verification
 

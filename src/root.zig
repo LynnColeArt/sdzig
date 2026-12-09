@@ -15,6 +15,7 @@ pub const sampler = @import("sampler.zig");
 pub const pipeline = @import("pipeline.zig");
 
 pub const Img2ImgOptions = pipeline.Img2ImgOptions;
+pub const RgbImage = @import("image.zig").RgbImage;
 pub const Context = pipeline.Context;
 pub const Text2ImgOptions = pipeline.Text2ImgOptions;
 

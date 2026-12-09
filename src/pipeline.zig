@@ -179,12 +179,24 @@ pub const Context = struct {
 
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
-        return self.generate(prompt, opts, null, 1.0);
+        return self.generate(prompt, opts, null, 1.0, null);
     }
 
     /// Source and result are tightly packed RGB8 at the generation dimensions.
     pub fn img2img(self: *Context, prompt: []const u8, rgb: []const u8, opts: Img2ImgOptions) ![]u8 {
-        return self.generate(prompt, opts.generation, rgb, opts.strength);
+        return self.generate(prompt, opts.generation, rgb, opts.strength, null);
+    }
+
+    /// Enlarge the source with bilinear interpolation and refine at the target dimensions.
+    pub fn upscale(self: *Context, prompt: []const u8, source: @import("image.zig").RgbImage, opts: Img2ImgOptions) ![]u8 {
+        const resized = try @import("image.zig").resize(self.allocator, source, opts.generation.width, opts.generation.height);
+        defer self.allocator.free(resized);
+        return self.img2img(prompt, resized, opts);
+    }
+
+    /// Four-channel SD 1.5 inpainting. Mask values >= 128 select pixels to edit.
+    pub fn inpaint(self: *Context, prompt: []const u8, rgb: []const u8, mask: []const u8, opts: Img2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts.generation, rgb, opts.strength, mask);
     }
 
     fn encodeImage(self: *Context, rgb: []const u8, width: usize, height: usize, rng: *sampler_mod.Rng, latent: []f32) !void {
@@ -206,7 +218,7 @@ pub const Context = struct {
         }
     }
 
-    fn generate(self: *Context, prompt: []const u8, opts: Text2ImgOptions, source: ?[]const u8, strength: f64) ![]u8 {
+    fn generate(self: *Context, prompt: []const u8, opts: Text2ImgOptions, source: ?[]const u8, strength: f64, mask: ?[]const u8) ![]u8 {
         if (opts.steps == 0 or opts.steps >= sampler_mod.num_train_timesteps) return error.InvalidSteps;
         // The VAE downsamples by 8; width/height must be multiples of 8.
         if (opts.width == 0 or opts.width % 8 != 0) return error.InvalidResolution;
@@ -216,6 +228,10 @@ pub const Context = struct {
         const active_steps = try denoisingSteps(opts.steps, strength);
         if (source) |rgb| {
             if (rgb.len != opts.width * opts.height * 3) return error.InvalidImageLength;
+            if (mask) |m| {
+                if (m.len != rgb.len / 3) return error.InvalidMaskLength;
+                if (std.mem.max(u8, m) < 128) return self.allocator.dupe(u8, rgb);
+            }
             if (active_steps == 0) return self.allocator.dupe(u8, rgb);
         }
         const backend = @import("gpu.zig");
@@ -270,6 +286,17 @@ pub const Context = struct {
         } else {
             sampler_mod.fillNoise(&rng, x);
         }
+        const original_noise = if (mask != null) try alloc.dupe(f32, x) else null;
+        // Any selected pixel activates its 8x8 latent cell. Restore protected
+        // RGB pixels after decoding, including cells that cross the mask edge.
+        const latent_mask = if (mask) |m| build: {
+            const cells = try alloc.alloc(bool, latent_w * latent_h);
+            @memset(cells, false);
+            for (m, 0..) |v, p| if (v >= 128) {
+                cells[(p / opts.width / 8) * latent_w + (p % opts.width / 8)] = true;
+            };
+            break :build cells;
+        } else null;
         if (clean) |z| {
             const alpha = self.schedule.alphas_cumprod[(active_steps - 1) * step_ratio + 1];
             for (x, z) |*v, orig| v.* = @sqrt(alpha) * orig + @sqrt(1 - alpha) * v.*;
@@ -340,6 +367,12 @@ pub const Context = struct {
             std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
             if (self.gpu) |gpu| if (gpu.failed) return error.GpuDispatchFailed;
             sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t_idx, x);
+            if (latent_mask) |cells| {
+                const alpha = if (i + 1 == active_steps) 1 else self.schedule.alphas_cumprod[prev_t_idx];
+                for (x, clean.?, original_noise.?, 0..) |*v, orig, noise, j| {
+                    if (!cells[j % cells.len]) v.* = @sqrt(alpha) * orig + @sqrt(1 - alpha) * noise;
+                }
+            }
             if (debug_steps_path) |dbg_path| {
                 const sp = try std.fmt.allocPrint(self.allocator, "{s}.{d}.bin", .{ dbg_path, i });
                 defer self.allocator.free(sp);
@@ -393,6 +426,9 @@ pub const Context = struct {
                 out[p * 3 + c] = @intFromFloat(@round((clamped + 1.0) * 127.5));
             }
         }
+        if (mask) |m| for (m, 0..) |v, p| {
+            if (v < 128) @memcpy(out[p * 3 ..][0..3], source.?[p * 3 ..][0..3]);
+        };
         return out;
     }
 

@@ -234,6 +234,26 @@ fn checkImageGeneration(ctx: *sd.Context) !void {
     defer alloc.free(edited);
     try std.testing.expect(progress.valid and progress.calls == 2);
     try std.testing.expect(!std.mem.eql(u8, source, edited));
+    const mask = try alloc.alloc(u8, 72 * 88);
+    defer alloc.free(mask);
+    @memset(mask, 0);
+    opts.generation.progress_callback = null;
+    const unchanged = try ctx.inpaint("glass", source, mask, opts);
+    defer alloc.free(unchanged);
+    try std.testing.expectEqualSlices(u8, source, unchanged);
+    @memset(mask, 255);
+    const all = try ctx.inpaint("glass", source, mask, opts);
+    defer alloc.free(all);
+    try std.testing.expectEqualSlices(u8, edited, all);
+    @memset(mask[0..317], 0);
+    const partial = try ctx.inpaint("glass", source, mask, opts);
+    defer alloc.free(partial);
+    try std.testing.expectEqualSlices(u8, source[0 .. 317 * 3], partial[0 .. 317 * 3]);
+    try std.testing.expect(!std.mem.eql(u8, source[317 * 3 ..], partial[317 * 3 ..]));
+    opts.strength = 0;
+    const larger = try ctx.upscale("glass", .{ .width = 36, .height = 44, .pixels = source[0 .. 36 * 44 * 3] }, opts);
+    defer alloc.free(larger);
+    try std.testing.expectEqual(source.len, larger.len);
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
