@@ -69,3 +69,15 @@ Image time is the median of six synchronized Diffusers CUDA renders on the RTX 4
 The reviewer preferred a fully framed side view with visible upper and lower wings. The uploaded reference matched the saved 28-step RGB8 output exactly (SHA-256 of RGB bytes `d0d7251a93a750789916e2ab2f32971df408ba1749896accafbde1d0d268f626`). This is a new fixture. The prompt was “Color photograph of one small red Stearman biplane flying above a mountain valley at sunset, seen from the front at a three-quarter angle. Full airplane in frame, two stacked broad wings connected by struts, spinning nose propeller, landing wheels.” with negative prompt “cropped, cut off, close up, wingless, broken wings, monoplane, bird, letters, text”. On the original 512×512 mountain-valley source, the new mask is the union of ellipses (31, 84, 493, 364) and (300, 80, 593, 331). The UNet receives the binary mask. For RGB compositing, multiply the mask by its 9×9 minimum filter blurred with Gaussian radius 3. The run used the dedicated nine-channel model, trailing DDIM, seed 4069, full strength, CFG 7.5 and plain text conditioning.
 
 With the same mask, seed and prompts, warm Diffusers CUDA image times were 5.256 s at 28 steps, 3.113 s at 16, and 2.407 s at 12 on the RTX 4070 (median of three per schedule, one prior warmup). The 16-step candidate preserved the side view and separated wings on inspection. The 12-step candidate turned toward the camera and distorted the wing structure. In the labeled comparison (28, 16, 12 steps from left to right), the reviewer preferred image 2. The 16-step render is the preferred output for this biplane fixture (SHA-256 of RGB bytes `841288d5a46eab1190407a36b2ba905f2933e02719f2100de113b972dfab0000`).
+
+### Twelve-step alternatives on the selected biplane
+
+Both candidates used the replacement fixture above, including its original negative prompt, binary mask and feathered compositing. The 16-step DDIM control reproduced the reviewer’s selected RGB bytes. The second-order DPM-Solver++ run used trailing timestep spacing. The coarse guidance forecast used DDIM and skipped the negative branch on evaluations 7, 9 and 11 of 12.
+
+| Method | Branch evaluations | Median image time | Saving vs. selected DDIM |
+| --- | ---: | ---: | ---: |
+| 16-step DDIM | 32 | 3.020 s | 0.000 s (0.0%) |
+| 12-step DPM-Solver++ | 24 | 2.311 s | 0.709 s (23.5%) |
+| 12-step coarse guidance forecast | 21 | 2.108 s | 0.912 s (30.2%) |
+
+Each median covers six warm, synchronized Diffusers CUDA inpaints on the RTX 4070, including RGB compositing. Each timing block contained all three methods, and all six possible orders were measured. Four blocks ran in the first process and the remaining two in a separately warmed process. Repeated outputs matched exactly per method, including across processes, and all protected pixels matched the source. The blind comparison scores whether the upper and lower wings are distinct and whether the whole aircraft is acceptable. [Per-render timings](biplane-12-step-4070.csv)

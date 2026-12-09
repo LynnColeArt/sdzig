@@ -27,7 +27,7 @@ SKIPS = (4, 6)  # Zero-based, with a full evaluation between skips.
 
 
 @torch.inference_mode()
-def render(pipe, cfg, image, mask, prompt, seed, method, skips=SKIPS, local_errors=None, *, steps=None):
+def render(pipe, cfg, image, mask, prompt, seed, method, skips=SKIPS, local_errors=None, *, steps=None, negative_prompt="blurry"):
     """Use explicit steps for solver sweeps; skip indices are zero-based on that grid."""
     if steps is None:
         steps = {"reference": 40, "ddim7": 7, "dpmpp7": 7}.get(method, 8)
@@ -96,7 +96,7 @@ def render(pipe, cfg, image, mask, prompt, seed, method, skips=SKIPS, local_erro
     with patch.object(pipe.unet, "forward", evaluate):
         torch.cuda.synchronize()
         start = time.perf_counter()
-        output = pipe(prompt=prompt, negative_prompt="blurry", image=image, mask_image=mask,
+        output = pipe(prompt=prompt, negative_prompt=negative_prompt, image=image, mask_image=mask,
                       height=512, width=512, strength=1.0, guidance_scale=GUIDANCE_SCALE,
                       num_inference_steps=steps, generator=generator).images[0]
         torch.cuda.synchronize()
