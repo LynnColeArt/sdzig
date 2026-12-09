@@ -209,6 +209,33 @@ const Progress = struct {
     }
 };
 
+fn checkImageGeneration(ctx: *sd.Context) !void {
+    const alloc = ctx.allocator;
+    const source = try alloc.alloc(u8, 72 * 88 * 3);
+    defer alloc.free(source);
+    for (source, 0..) |*v, i| v.* = @truncate(i);
+    var progress = Progress{};
+    var opts = sd.Img2ImgOptions{
+        .generation = .{ .width = 72, .height = 88, .steps = 4, .progress_callback = Progress.update, .progress_user_data = &progress },
+        .strength = 0.1,
+    };
+    const copy = try ctx.img2img("glass", source, opts);
+    defer alloc.free(copy);
+    try std.testing.expectEqualSlices(u8, source, copy);
+    try std.testing.expect(source.ptr != copy.ptr);
+    try std.testing.expectEqual(0, progress.calls);
+    try std.testing.expectError(error.InvalidImageLength, ctx.img2img("glass", source[1..], opts));
+    opts.strength = 0.5;
+    progress.cancel = true;
+    try std.testing.expectError(error.Cancelled, ctx.img2img("glass", source, opts));
+    try std.testing.expect(progress.valid and progress.calls == 1);
+    progress = .{};
+    const edited = try ctx.img2img("glass", source, opts);
+    defer alloc.free(edited);
+    try std.testing.expect(progress.valid and progress.calls == 2);
+    try std.testing.expect(!std.mem.eql(u8, source, edited));
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const args = init.args.vector;
     if (args.len < 3 or args.len > 4) return error.ExpectedWeightsTokenizerAndOptionalGpuPlugin;
@@ -227,6 +254,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try checkGpuAttention(&ctx, 2048, 2048);
             try checkGpuAttention(&ctx, 2049, 2049);
         }
+        try checkImageGeneration(&ctx);
         var progress = Progress{};
         var options = sd.Text2ImgOptions{
             .width = 72,

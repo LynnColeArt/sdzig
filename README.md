@@ -1,15 +1,15 @@
 # sdzig
 
-A native Zig 0.16 library for Stable Diffusion 1.5 text-to-image inference. The CPU path runs on Linux x86_64. The optional OpenCL backend runs convolutions, UNet matrix projections, and UNet and VAE attention on a GPU. Attention with more than 4096 keys uses the CPU path. Text encoding and sampling run on the CPU.
+A native Zig 0.16 library for Stable Diffusion 1.5 inference. The CPU path runs on Linux x86_64. The optional OpenCL backend runs convolutions, UNet matrix projections, and UNet and VAE attention on a GPU. Attention with more than 4096 keys uses the CPU path. Text encoding and sampling run on the CPU.
 
 ## Image workflows
 
-The Zig API and CLI expose the same generation workflow on CPU and OpenCL.
+The Zig API and CLI expose the following workflows on CPU and OpenCL.
 
 | Workflow | Support | What the runtime provides |
 | --- | --- | --- |
 | Text-to-image | Supported | `Context.text2img` generates RGB8 pixels from a prompt and initial noise. |
-| Image-to-image | Unsupported | The low-level VAE encoder produces posterior moments. The generation API still needs a source image, denoising strength and a strength-dependent DDIM start step. |
+| Image-to-image | Supported | `Context.img2img` encodes RGB8 input, samples its VAE posterior and runs the strength-selected suffix of the DDIM schedule. |
 | Image upscaling | Unsupported | Width and height set the size of a new render. The UNet and VAE upsample internal feature maps. Enlarging a supplied image requires a separate workflow. |
 | SD 1.5 ControlNet | Unsupported | The UNet accepts a latent, timestep and text embeddings. ControlNet requires a conditioning image, ControlNet weights and a way to inject down-block and mid-block residuals. |
 
@@ -62,6 +62,23 @@ defer allocator.free(image);
 - Width and height are positive multiples of eight, up to 4096. Available RAM and VRAM constrain practical sizes. Steps range from 1 to 999. Guidance above 1 enables the second UNet pass and negative conditioning.
 - `progress_callback(step, total, user_data)` runs synchronously on the worker after each step. Return false to receive `error.Cancelled`. Dispatch UI updates onto the host UI thread. Cancellation takes effect at a step boundary. The context remains reusable.
 - Set the process-wide debugging hooks or CPU thread override before starting workers. These settings are shared. The CLI exposes `SDZIG_THREADS`, `SDZIG_DBG_LATENT`, `SDZIG_DBG_EMB`, `SDZIG_DBG_INIT_LATENT`, `SDZIG_LOAD_INIT_LATENT` and `SDZIG_DBG_STEPS`.
+
+## Image-to-image
+
+```sh
+sdzig img2img /models/sd15 /models/sd15/tokenizer/tokenizer.json \
+    "a stained glass sunset" source.ppm edited.ppm 0.5 20 42 7.5 "blurry"
+```
+
+```zig
+const edited = try ctx.img2img(prompt, source_rgb8, .{
+    .generation = .{ .width = width, .height = height, .steps = 20, .seed = 42 },
+    .strength = 0.5,
+});
+defer allocator.free(edited);
+```
+
+The CLI reads binary P6 PPM with 8-bit channels and takes the dimensions from the file. The API borrows tightly packed RGB8 input and returns an owned RGB8 buffer. Strength is in [0, 1]. Generation runs `floor(steps * strength)` steps at the original DDIM spacing. When that count is zero, sdzig returns an exact copy of the input and skips inference. At strength one, denoising starts from the source latent with noise added at the highest selected timestep. Progress reports the number of active steps.
 
 ## Verification
 

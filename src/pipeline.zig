@@ -48,6 +48,16 @@ pub const Text2ImgOptions = struct {
     progress_user_data: ?*anyopaque = null,
 };
 
+pub const Img2ImgOptions = struct {
+    generation: Text2ImgOptions = .{},
+    strength: f64 = 0.75,
+};
+
+fn denoisingSteps(steps: usize, strength: f64) !usize {
+    if (!std.math.isFinite(strength) or strength < 0 or strength > 1) return error.InvalidStrength;
+    return @intFromFloat(@as(f64, @floatFromInt(steps)) * strength);
+}
+
 /// Optional path (set via SDZIG_DBG_LATENT) to dump the post-DDIM latent.
 pub var debug_latent_path: ?[]const u8 = null;
 /// Optional path (set via SDZIG_DBG_EMB) to dump the text embedding.
@@ -169,12 +179,45 @@ pub const Context = struct {
 
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts, null, 1.0);
+    }
+
+    /// Source and result are tightly packed RGB8 at the generation dimensions.
+    pub fn img2img(self: *Context, prompt: []const u8, rgb: []const u8, opts: Img2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts.generation, rgb, opts.strength);
+    }
+
+    fn encodeImage(self: *Context, rgb: []const u8, width: usize, height: usize, rng: *sampler_mod.Rng, latent: []f32) !void {
+        var enc = vae_mod.Scratch.init(self.allocator);
+        defer enc.deinit();
+        const pixels = try enc.allocator().alloc(f32, rgb.len);
+        const plane = width * height;
+        for (0..plane) |i| for (0..3) |c| {
+            pixels[c * plane + i] = @as(f32, @floatFromInt(rgb[i * 3 + c])) / 127.5 - 1;
+        };
+        const vw = try self.getVaeWeights();
+        const moments = try enc.allocator().alloc(f32, 2 * latent.len);
+        const quant = try enc.allocator().alloc(f32, moments.len);
+        try vae_mod.encode(&enc, vw, pixels, height, width, moments);
+        try vae_mod.quantConv(&enc, vw, moments, height / 8, width / 8, quant);
+        for (latent, quant[0..latent.len], quant[latent.len..]) |*x, mean, logvar| {
+            const stddev = @exp(0.5 * std.math.clamp(logvar, -30, 20));
+            x.* = (mean + rng.nextNormal() * stddev) * vae_mod.scaling_factor;
+        }
+    }
+
+    fn generate(self: *Context, prompt: []const u8, opts: Text2ImgOptions, source: ?[]const u8, strength: f64) ![]u8 {
         if (opts.steps == 0 or opts.steps >= sampler_mod.num_train_timesteps) return error.InvalidSteps;
         // The VAE downsamples by 8; width/height must be multiples of 8.
         if (opts.width == 0 or opts.width % 8 != 0) return error.InvalidResolution;
         if (opts.height == 0 or opts.height % 8 != 0) return error.InvalidResolution;
         if (opts.width > 4096 or opts.height > 4096) return error.InvalidResolution;
         if (!std.math.isFinite(opts.guidance_scale)) return error.InvalidGuidance;
+        const active_steps = try denoisingSteps(opts.steps, strength);
+        if (source) |rgb| {
+            if (rgb.len != opts.width * opts.height * 3) return error.InvalidImageLength;
+            if (active_steps == 0) return self.allocator.dupe(u8, rgb);
+        }
         const backend = @import("gpu.zig");
         const previous = backend.active;
         backend.active = if (self.gpu) |*gpu| gpu else null;
@@ -210,6 +253,12 @@ pub const Context = struct {
         const scaling_factor: f32 = vae_mod.scaling_factor;
         var rng = sampler_mod.Rng.init(opts.seed);
         const x = try alloc.alloc(f32, latent_n);
+        const step_ratio = sampler_mod.num_train_timesteps / opts.steps;
+        const clean = if (source) |rgb| init: {
+            const z = try alloc.alloc(f32, latent_n);
+            try self.encodeImage(rgb, opts.width, opts.height, &rng, z);
+            break :init z;
+        } else null;
         if (debug_init_latent_load_path) |load_path| {
             // Validation hook: load an externally-provided init latent (raw f32,
             // length latent_n) instead of generating from the seed. Used to
@@ -220,6 +269,10 @@ pub const Context = struct {
             @memcpy(std.mem.sliceAsBytes(x), raw[0 .. latent_n * @sizeOf(f32)]);
         } else {
             sampler_mod.fillNoise(&rng, x);
+        }
+        if (clean) |z| {
+            const alpha = self.schedule.alphas_cumprod[(active_steps - 1) * step_ratio + 1];
+            for (x, z) |*v, orig| v.* = @sqrt(alpha) * orig + @sqrt(1 - alpha) * v.*;
         }
         if (debug_init_latent_path) |dbg_path| {
             const df = try std.Io.Dir.cwd().createFile(self.io, dbg_path, .{});
@@ -253,12 +306,11 @@ pub const Context = struct {
         //   timesteps[i] = (num_steps - 1 - i) * step_ratio + 1   (i = 0..num_steps-1)
         // In step(): prev_timestep = timestep - step_ratio; if < 0, use
         // final_alpha_cumprod (= alphas_cumprod[0]).
-        const step_ratio = sampler_mod.num_train_timesteps / opts.steps;
         const out_buf = try alloc.alloc(f32, latent_n);
         const eps_uncond = try alloc.alloc(f32, latent_n);
         var i: usize = 0;
-        while (i < opts.steps) : (i += 1) {
-            const t_idx: usize = (opts.steps - 1 - i) * step_ratio + 1;
+        while (i < active_steps) : (i += 1) {
+            const t_idx: usize = (active_steps - 1 - i) * step_ratio + 1;
             const prev_t_idx: usize = if (t_idx >= step_ratio) t_idx - step_ratio else sampler_mod.num_train_timesteps; // >= n triggers final_alpha_cumprod
             const ts = std.Io.Timestamp.now(self.io, .real);
             if (use_cfg) {
@@ -300,9 +352,9 @@ pub const Context = struct {
                 const current = backend.active;
                 backend.active = null;
                 defer backend.active = current;
-                const should_continue = cb(i, opts.steps, opts.progress_user_data);
+                const should_continue = cb(i, active_steps, opts.progress_user_data);
                 if (!should_continue) {
-                    std.debug.print("[info] generation cancelled at step {d}/{d}\n", .{ i + 1, opts.steps });
+                    std.debug.print("[info] generation cancelled at step {d}/{d}\n", .{ i + 1, active_steps });
                     return error.Cancelled;
                 }
             }
@@ -804,4 +856,12 @@ test "reject invalid sampling options before loading model weights" {
         try std.testing.expectError(error.InvalidResolution, ctx.text2img("test", .{ .height = dimension }));
     }
     try std.testing.expectError(error.InvalidGuidance, ctx.text2img("test", .{ .guidance_scale = std.math.nan(f32) }));
+}
+
+test "image strength selects a suffix of the full schedule" {
+    try std.testing.expectEqual(0, try denoisingSteps(4, 0.24));
+    try std.testing.expectEqual(1, try denoisingSteps(4, 0.25));
+    try std.testing.expectEqual(4, try denoisingSteps(4, 1));
+    for ([_]f64{ -0.1, 1.1, std.math.nan(f64), std.math.inf(f64) }) |s|
+        try std.testing.expectError(error.InvalidStrength, denoisingSteps(4, s));
 }
