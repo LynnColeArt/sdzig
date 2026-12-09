@@ -102,10 +102,10 @@ __kernel void token_layer_norm(__global const float *x, __global float *out,
 
 // Residual blocks have 32 independent channel groups. Compute their centered
 // variances before spreading the affine transform and SiLU over the entire map.
-__kernel void resnorm_stats(__global const float *x, __global float2 *stats, int per_group) {
+inline void group_stats(__global const float *x, __global float2 *stats, int per_group, float eps,
+                        __local float *partial) {
     int group = get_group_id(0), lane = get_local_id(0);
     __global const float *values = x + (size_t)group * per_group;
-    __local float partial[256];
     float mean = 0.f;
     for (int pass = 0; pass < 2; ++pass) {
         float sum = 0.f;
@@ -122,9 +122,33 @@ __kernel void resnorm_stats(__global const float *x, __global float2 *stats, int
         }
         if (pass == 0) mean = partial[0] / (float)per_group;
         else if (lane == 0)
-            stats[group] = (float2)(mean, 1.f / sqrt(partial[0] / (float)per_group + 1e-6f));
+            stats[group] = (float2)(mean, 1.f / sqrt(partial[0] / (float)per_group + eps));
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+}
+
+__kernel void resnorm_stats(__global const float *x, __global float2 *stats, int per_group) {
+    __local float partial[256];
+    group_stats(x, stats, per_group, 1e-6f, partial);
+}
+
+__kernel void spatial_norm_stats(__global const float *x, __global float2 *stats, int per_group) {
+    __local float partial[256];
+    group_stats(x, stats, per_group, 1e-5f, partial);
+}
+
+// Read neighboring CHW pixels, then write neighboring channels in token order.
+__kernel void spatial_norm_transpose(__global const float *x, __global float *out,
+                                     __global const float *weight, __global const float *bias,
+                                     __global const float2 *stats, int spatial, int per_group) {
+    int px = get_local_id(0), ch = get_local_id(1);
+    int base_p = get_group_id(0)*16, base_c = get_group_id(1)*16;
+    int c = base_c + ch, group_width = per_group / spatial;
+    float2 s = stats[c / group_width];
+    __local float tile[16][17];
+    tile[ch][px] = (x[(size_t)c*spatial + base_p + px] - s.x) * s.y * weight[c] + bias[c];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    out[(size_t)(base_p + ch)*(32*group_width) + base_c + px] = tile[px][ch];
 }
 
 __kernel void resnorm_apply_silu(__global const float *x, __global float *out,
