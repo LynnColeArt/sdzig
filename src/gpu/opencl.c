@@ -31,7 +31,17 @@ typedef struct {
     cl_kernel weights, input, product, output;
 } WinogradKernels;
 
+// Only idle, device-only UNet buffers enter this pool. All commands using
+// them share one in-order queue, so a later borrower can enqueue immediately.
+enum { TEMP_SLOTS = 32, TEMP_BYTE_LIMIT = 64 * 1024 * 1024 };
 typedef struct {
+    cl_mem mem;
+    size_t bytes;
+} TempBuffer;
+
+typedef struct {
+    TempBuffer idle[TEMP_SLOTS];
+    size_t idle_count, idle_bytes;
     cl_context context;
     cl_command_queue queue;
     cl_program program;
@@ -49,6 +59,33 @@ typedef struct {
     PromptKV prompt_kv[PROMPT_KV_CAPACITY];
     uint64_t prompt_clock;
 } Backend;
+
+static void clear_temporaries(Backend *g) {
+    while (g->idle_count) clReleaseMemObject(g->idle[--g->idle_count].mem);
+    g->idle_bytes = 0;
+}
+
+static cl_mem take_temporary(Backend *g, size_t bytes, cl_int *status) {
+    for (size_t i = g->idle_count; i > 0; --i) {
+        TempBuffer entry = g->idle[i - 1];
+        if (entry.bytes != bytes) continue;
+        g->idle[i - 1] = g->idle[--g->idle_count];
+        g->idle_bytes -= bytes;
+        *status = CL_SUCCESS;
+        return entry.mem;
+    }
+    return clCreateBuffer(g->context, CL_MEM_READ_WRITE, bytes, NULL, status);
+}
+
+static void return_temporary(Backend *g, cl_mem mem, size_t bytes) {
+    if (!mem) return;
+    if (g->idle_count < TEMP_SLOTS && bytes <= TEMP_BYTE_LIMIT - g->idle_bytes) {
+        g->idle[g->idle_count++] = (TempBuffer){mem, bytes};
+        g->idle_bytes += bytes;
+    } else {
+        clReleaseMemObject(mem);
+    }
+}
 
 static void release_prompt(PromptKV *pair) {
     if (pair->key) clReleaseMemObject(pair->key);
@@ -76,6 +113,7 @@ static void release_winograd(WinogradKernels kernels) {
 
 void sdzig_gpu_close(Backend *g) {
     if (!g) return;
+    clear_temporaries(g);
     clear_prompts(g);
     while (g->weights) {
         Weight *entry = g->weights;
@@ -477,6 +515,7 @@ static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
 // the operation-by-operation path with a smaller live set.
 static cl_int resident_status(Backend *g, cl_int status) {
     if (resource_failure(status)) {
+        clear_temporaries(g);
         clear_prompts(g);
         if (clFinish(g->queue) == CL_SUCCESS) return 1;
     }
@@ -667,16 +706,16 @@ static cl_int unet_residual(Backend *g, const float *input, cl_mem device_input,
     int spatial = h * w;
     size_t in_count = (size_t)in_c * spatial, out_count = (size_t)out_c * spatial;
     cl_int status;
+    size_t scratch_bytes = (in_count > out_count ? in_count : out_count) * sizeof(float);
     cl_mem x = device_input, scratch = NULL, result = NULL, timestep = NULL;
     if (!x) {
         x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                            in_count * sizeof(float), (void *)input, &status);
         if (status != CL_SUCCESS) goto done;
     }
-    scratch = clCreateBuffer(g->context, CL_MEM_READ_WRITE,
-                             (in_count > out_count ? in_count : out_count) * sizeof(float), NULL, &status);
+    scratch = take_temporary(g, scratch_bytes, &status);
     if (status != CL_SUCCESS) goto done;
-    result = clCreateBuffer(g->context, CL_MEM_READ_WRITE, out_count * sizeof(float), NULL, &status);
+    result = take_temporary(g, out_count * sizeof(float), &status);
     if (status != CL_SUCCESS) goto done;
     // Timestep projections change between steps even when their host address is reused.
     timestep = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
@@ -713,8 +752,8 @@ static cl_int unet_residual(Backend *g, const float *input, cl_mem device_input,
         status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, out_count * sizeof(float), output, 0, NULL, NULL);
 done:
     if (timestep) clReleaseMemObject(timestep);
-    if (result) clReleaseMemObject(result);
-    if (scratch) clReleaseMemObject(scratch);
+    return_temporary(g, result, out_count * sizeof(float));
+    return_temporary(g, scratch, scratch_bytes);
     if (x && !device_input) clReleaseMemObject(x);
     return resident_status(g, status);
 }
@@ -792,6 +831,7 @@ int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
 // Immutable across conditioning branches. Scratch and output buffers are private
 // to a dispatch. The owner releases the prefix after its last branch or on error.
 typedef struct {
+    Backend *backend;
     cl_mem spatial, token, query;
     int tokens, dim;
 } TransformerPrefix;
@@ -807,9 +847,10 @@ typedef struct {
 } BranchWeights;
 
 void sdzig_gpu_prefix_release(TransformerPrefix *p) {
-    if (p->query) clReleaseMemObject(p->query);
-    if (p->token) clReleaseMemObject(p->token);
-    if (p->spatial) clReleaseMemObject(p->spatial);
+    size_t bytes = (size_t)p->tokens * p->dim * sizeof(float);
+    return_temporary(p->backend, p->query, bytes);
+    return_temporary(p->backend, p->token, bytes);
+    return_temporary(p->backend, p->spatial, bytes);
     free(p);
 }
 
@@ -825,15 +866,16 @@ static int transformer_prefix(Backend *g, const float *input, cl_mem device_inpu
     if (tokens > 4096 || !g->spatial_norm || !g->layer_norm || !g->attention || !g->geglu) return 1;
     TransformerPrefix *p = calloc(1, sizeof(*p));
     if (!p) return 1;
+    p->backend = g;
     p->tokens = tokens;
     p->dim = dim;
+    size_t bytes = (size_t)tokens*dim*sizeof(float);
     cl_mem rows = NULL, k = NULL, v = NULL;
     cl_int status = unet_residual(g, input, device_input, NULL, h, w, in_c, dim, time, r, &p->spatial);
     if (status != CL_SUCCESS) goto done;
-    size_t bytes = (size_t)tokens*dim*sizeof(float);
     cl_mem *buffers[] = {&p->token, &p->query, &rows, &k, &v};
     for (size_t i = 0; i < 5; ++i) {
-        *buffers[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE, bytes, NULL, &status);
+        *buffers[i] = take_temporary(g, bytes, &status);
         if (status != CL_SUCCESS) goto done;
     }
     status = resident_norm(g, g->spatial_norm, p->spatial, rows, aw->norm_w, aw->norm_b, dim, tokens, 32);
@@ -856,9 +898,9 @@ static int transformer_prefix(Backend *g, const float *input, cl_mem device_inpu
     if (status != CL_SUCCESS) goto done;
     status = resident_conv(g, rows, p->query, aw->cross_q, NULL, dim, dim, 1, 1, tokens, 1);
 done:
-    if (rows) clReleaseMemObject(rows);
-    if (k) clReleaseMemObject(k);
-    if (v) clReleaseMemObject(v);
+    return_temporary(g, rows, bytes);
+    return_temporary(g, k, bytes);
+    return_temporary(g, v, bytes);
     if (status == CL_SUCCESS) *out = p;
     else sdzig_gpu_prefix_release(p);
     return resident_status(g, status);
@@ -911,7 +953,7 @@ static int transformer_branch(Backend *g, const TransformerPrefix *p, const floa
     if (module) pair->last_use = ++g->prompt_clock;
     cl_mem *buffers[] = {&rows, &token, &spatial, &gated};
     for (size_t i = 0; i < 4; ++i) {
-        *buffers[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE, i == 3 ? 4*bytes : bytes, NULL, &status);
+        *buffers[i] = take_temporary(g, i == 3 ? 4*bytes : bytes, &status);
         if (status != CL_SUCCESS) goto done;
     }
     status = clEnqueueCopyBuffer(g->queue, p->token, token, 0, 0, bytes, 0, NULL, NULL);
@@ -937,10 +979,10 @@ static int transformer_branch(Backend *g, const TransformerPrefix *p, const floa
         status = clEnqueueReadBuffer(g->queue, spatial, CL_TRUE, 0, bytes, output, 0, NULL, NULL);
 done:
     release_prompt(&transient);
-    if (rows) clReleaseMemObject(rows);
-    if (token) clReleaseMemObject(token);
-    if (spatial) clReleaseMemObject(spatial);
-    if (gated) clReleaseMemObject(gated);
+    return_temporary(g, rows, bytes);
+    return_temporary(g, token, bytes);
+    return_temporary(g, spatial, bytes);
+    return_temporary(g, gated, 4*bytes);
     return resident_status(g, status);
 }
 

@@ -53,3 +53,29 @@ The native values are medians of three traces. Diffusers has one activity trace 
 A separate CPU-time sampler took 14,424 instruction-pointer samples on the calling thread over three warm images. Of those samples, 50.5% were inside `clReleaseMemObject`, 17.3% were inside kernel enqueue, and 6.3% were inside buffer reads. A further 23.9% were outside the six instrumented OpenCL calls, including host UNet preparation, the text encoder and VAE work. Worker-thread CPU is excluded from these percentages.
 
 Direct timing confirmed that **5,626 buffer releases took 2.413 s of host wall time per image**. Kernel enqueue calls took 0.921 s and the 48 blocking reads took 0.304 s in this follow-up. The frame itself took 4.928 s. Those API calls can wait for work already running on the GPU. Buffer lifetime and reuse are the next experiment. A paired comparison can establish whether retaining temporary buffers across their last use reduces both the gaps between commands and end-to-end image time.
+
+## Reusing UNet temporary buffers
+
+On the RTX 4070, the seed-4069 biplane saved **441 ms per image** across 12 warm pairs. The baseline was `086e158`. Both modes used the same 512×512 nine-channel inpainting setup, feathering and 12-step DPM-Solver++ schedule described above. Each of two processes warmed both modes, then alternated baseline-first and reuse-first for six pairs. The timing plugin switched only buffer acquisition and return. The release plugin reproduced the saved native RGB bytes.
+
+| Warm timing | Allocate and release | Reuse | Median saving within pairs |
+| --- | ---: | ---: | ---: |
+| Whole image | 4.946 s | 4.518 s | 441 ms (8.8%) |
+| UNet, sum of 12 step timers | 3.307 s | 2.901 s | 412 ms (12.5%) |
+
+Reuse won every pair for both metrics. Image savings ranged from 299 to 507 ms. Every result matched the previous native image byte for byte. Against saved Diffusers B the edited region had RGB correlation 0.99999604, mean absolute channel error 0.02825, 99th-percentile error 1 and maximum error 8 on the 0–255 scale. All 146,880 protected pixels matched the source exactly. [Individual timings and hashes](workload-pairs-4070.csv)
+
+The largest UNet release sites in the baseline were transformer prefix and branch cleanup. The OpenCL backend now retains idle read/write buffers from those paths and the residual blocks. A request takes one buffer of the exact size out of the pool. Its owner can return it after queuing its last use because subsequent uses follow on the same in-order queue. A prefix keeps its buffers until its final branch finishes submitting work. An output passed to a skip owner stays live until that owner releases it.
+
+| Median of three separate warm traces | Allocate and release | Reuse |
+| --- | ---: | ---: |
+| Buffer releases per image | 5,626 | 2,602 |
+| Calling-thread wall time in buffer release | 2.451 s | 2.097 s |
+| Gaps between recorded GPU commands | 1.745 s | 1.301 s |
+| Portion of those gaps before the next command was queued | 1.580 s | 1.143 s |
+| Recorded GPU kernel execution | 2.885 s | 2.906 s |
+| Recorded commands / blocking reads | 13,866 / 48 | 13,866 / 48 |
+
+The trace puts the gain in earlier command submission. Device kernel execution changed by 21 ms, while the pre-queue portion of the gaps shrank by 436 ms. Host API wall times overlap device execution. Each warm image reused 3,024 buffers and made 1,404 fresh allocations at the instrumented UNet allocation sites. Peak idle buffer capacity was 63.75 MiB, with a peak count of 17. The per-backend pool caps idle capacity at 64 MiB and 32 buffers and empties on resident resource failure and backend shutdown. [Individual queue traces](biplane-queue-4070.csv)
+
+As a second geometry check, two 384×256 lighthouse text-to-image renders at seed 7121 reproduced the prior native RGB bytes. The OpenCL release build, 52 unit tests and the real-weight GPU consumer with ControlNet passed. A separate device check exercised both pool limits, verified exclusive loans and queued write/read ordering, and forced the resource-failure handler while a borrowed buffer remained live.
