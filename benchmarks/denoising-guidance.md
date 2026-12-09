@@ -81,3 +81,5 @@ Both candidates used the replacement fixture above, including its original negat
 | 12-step coarse guidance forecast | 21 | 2.108 s | 0.912 s (30.2%) |
 
 Each median covers six warm, synchronized Diffusers CUDA inpaints on the RTX 4070, including RGB compositing. Each timing block contained all three methods, and all six possible orders were measured. Four blocks ran in the first process and the remaining two in a separately warmed process. Repeated outputs matched exactly per method, including across processes, and all protected pixels matched the source. The blind comparison scores whether the upper and lower wings are distinct and whether the whole aircraft is acceptable. [Per-render timings](biplane-12-step-4070.csv)
+
+The reviewer selected C alone. C was the original 16-step DDIM render, B was 12-step DPM-Solver++, and A was the 12-step coarse guidance forecast. The fastest accepted result on this fixture was 3.020 s. Neither shorter run met the reviewer's visual criterion.
