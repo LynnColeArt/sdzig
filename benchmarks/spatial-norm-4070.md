@@ -1,0 +1,55 @@
+# RTX 4070 spatial normalization and workload validation
+
+## Spatial GroupNorm on the biplane
+
+The baseline is `f975f47`. The new path uses one workgroup per channel group to compute the FP32 mean and centered variance with the spatial transformer's 1e-5 epsilon. A second kernel reads neighboring CHW pixels, applies the per-channel affine transform and transposes 16×16 tiles into contiguous token rows. It reuses the existing 256-byte statistics buffer on the in-order OpenCL queue. The smaller shapes and resource-failure fallback use the previous ordered kernel.
+
+The spatial operation fell from **73.7 to 8.2 ms** per image across all 372 native calls, including the 24 small calls on the ordered kernel. Fresh Diffusers CUDA events around the corresponding 192 batched GroupNorm calls measured **5.4 ms**. Each figure is the median of three warm traces. Injecting a resource failure on all 348 new transpose launches after their statistics kernels succeeded recovered the original native RGB bytes.
+
+Two loaded processes each warmed both variants and rendered six pairs. Within each process the order reversed between pairs. Both variants used the same SD 1.5 nine-channel checkpoint, 512×512 source, mask, feathering, prompts, 12-step DPM-Solver++ schedule, CFG 7.5 and seed-4069 CUDA noise draws. Time includes RGB output and feathering, with disk output outside the timer.
+
+| Median across warm images | Before | After | Median saving within pairs |
+| --- | ---: | ---: | ---: |
+| Image | 4.954 s | 4.895 s | 48 ms |
+| UNet | 3.330 s | 3.280 s | 56 ms |
+
+Image time improved in 10 of 12 pairs, ranging from a 21 ms loss to a 118 ms saving. UNet time improved in all 12. Relative to the preceding native render, 488 pixels changed by at most one level per channel. Against saved Diffusers B, edited-region correlation was 0.99999604 and mean absolute RGB8 channel error was 0.02825. The 99th-percentile and maximum errors were one and eight. All 146,880 protected pixels retained their source RGB. [Individual paired timings](workload-pairs-4070.csv)
+
+## Accumulated changes across workloads
+
+The earlier endpoint is `a6f9edd`, immediately before the pointwise projection and residual-normalization changes. The later endpoint is `efd2265`, which includes those changes and spatial normalization. Each case used one warmup per mode and four alternating pairs in one loaded context. The second seed reversed the starting order. For every case we checked that the diagnostic switch reproduced the RGB bytes of each corresponding standalone plugin. Every Diffusers case had one warmup and three timed renders. Native and CUDA comparisons used FP32, TF32 disabled in the CUDA oracle, trailing second-order DPM-Solver++, 12 steps and guidance 7.5. Each implementation evaluated its own model. Native replayed the CUDA standard-normal draws.
+
+- The biplane used the selected source and feathered mask above. The seed-4069 CUDA rerun reproduced saved B exactly.
+- The owl used the 512×512 eagle source and binary ellipse from the dedicated inpainting parity fixture, the prompt “a carved wooden owl” and negative prompt “blurry.”
+- The lighthouse used the four-channel SD 1.5 text-to-image model at 384×256, the prompt “a photograph of a white lighthouse on a rocky coast at dawn” and negative prompt “blurry.”
+
+Inpainting scores cover editable pixels. We checked protected pixels separately against the source. Lighthouse scores cover the entire image. RGB errors use the 0–255 scale. The case-level data include baseline and optimized scores, p99 and maximum errors. [Case-level measurements](workload-parity-4070.csv)
+
+| Case | Before | After | Paired saving | Diffusers | Optimized RGB correlation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| biplane-4069 | 5.439 s | 4.925 s | 520.5 ms | 2.312 s | 0.99999604 |
+| biplane-7121 | 5.457 s | 4.909 s | 571.5 ms | 2.292 s | 0.99999868 |
+| owl-4069 | 5.487 s | 4.886 s | 552 ms | 2.296 s | 0.99999390 |
+| owl-7121 | 5.361 s | 4.893 s | 454.5 ms | 2.354 s | 0.99999354 |
+| lighthouse-4069 | 4.809 s | 4.660 s | 135 ms | 0.992 s | 0.99999267 |
+| lighthouse-7121 | 4.617 s | 4.511 s | 105 ms | 0.998 s | 0.99997288 |
+
+The accumulated changes won all 24 pairs in this six-case sweep. In every inpainting case, every protected pixel of both native variants matched the source. Across the six optimized renders, RGB correlation ranged from 0.99997288 to 0.99999868. The largest error was 19 channel levels in the second lighthouse render, which also had the largest baseline error.
+
+## Remaining gap on the biplane
+
+Native OpenCL profiling used an in-order queue with profiling enabled. The diagnostic retained events until image completion and then collected timestamps. No per-launch waits were added. The CUDA run used a separate PyTorch CPU/CUDA activity trace and merged overlapping GPU activity intervals. Frame wall time includes prompt encoding, VAE encode, denoising, decode and RGB compositing. Both diagnostics reproduced their uninstrumented outputs.
+
+| Warm diagnostic | sdzig OpenCL | Diffusers CUDA |
+| --- | ---: | ---: |
+| Frame wall time | 5.058 s | 2.331 s |
+| GPU kernels | 2.885 s | 2.300 s |
+| Explicit device copies and reads | 89 ms | 0.4 ms memcpy, 0.9 ms memset |
+
+The native values are medians of three traces. Diffusers has one activity trace and three uninstrumented renders with a 2.322 s median. The OpenCL queue recorded 13,866 commands per measured image. Between the first and last command, 1.777 s elapsed outside recorded device execution. For 1.615 s of those gaps, the next recorded command had yet to reach its OpenCL *queued* timestamp. Another 0.266 s elapsed outside the first-to-last event span. Buffer initialization and other uninstrumented driver activity may occupy part of these intervals. The 48 blocking reads occupied 0.313 s on the calling thread, overlapping device execution. OpenCL buffer creation occupied 0.028 s of host wall time. The host measurements overlap the device spans. [Per-trace timings in milliseconds](biplane-queue-4070.csv)
+
+### Calling-thread cost
+
+A separate CPU-time sampler took 14,424 instruction-pointer samples on the calling thread over three warm images. Of those samples, 50.5% were inside `clReleaseMemObject`, 17.3% were inside kernel enqueue, and 6.3% were inside buffer reads. A further 23.9% were outside the six instrumented OpenCL calls, including host UNet preparation, the text encoder and VAE work. Worker-thread CPU is excluded from these percentages.
+
+Direct timing confirmed that **5,626 buffer releases took 2.413 s of host wall time per image**. Kernel enqueue calls took 0.921 s and the 48 blocking reads took 0.304 s in this follow-up. The frame itself took 4.928 s. Those API calls can wait for work already running on the GPU. Buffer lifetime and reuse are the next experiment. A paired comparison can establish whether retaining temporary buffers across their last use reduces both the gaps between commands and end-to-end image time.
