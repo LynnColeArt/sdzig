@@ -48,7 +48,7 @@ python tests/denoising_probe.py /models/sd15-inpainting /tmp/sdzig-guidance --ma
 
 ## Balloon and biplane solver timings
 
-Two previously accepted 512×512, 28-step DDIM edits served as controls. Both used the mountain valley source. The balloon used seed 7121 and the original ellipse (52, 91, 246, 302). The biplane used seed 4069 and the ellipse (307, 86, 546, 317) dilated by 80 pixels. Both rerendered controls matched the accepted RGB8 images byte-for-byte.
+Two 512×512, 28-step DDIM edits selected in the mask pilot served as timing controls. Both used the mountain valley source. The balloon used seed 7121 and the original ellipse (52, 91, 246, 302). The biplane used seed 4069 and the ellipse (307, 86, 546, 317) dilated by 80 pixels. Both rerendered controls matched the pilot images byte-for-byte. In the subsequent visual review, the reviewer rejected every biplane render, including the 28-step control, for missing or unreadable wings. Exclude that fixture when deciding which solver preserves an acceptable edit. A replacement reference needs a recognizable upper and lower wing pair.
 
 The 12- and 16-step options used plain DDIM, second-order DPM-Solver++, or DDIM with the coarse guidance secant described above. The forecast skipped the negative branch on alternating evaluations in the second half, indices 6, 8 and 10 at 12 steps, and 8, 10, 12 and 14 at 16. All methods used the same seed per fixture, strength 1.0, CFG 7.5, trailing timestep spacing and FP32.
 
