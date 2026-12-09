@@ -1,0 +1,47 @@
+# Forecasting the guidance residual in SD 1.5 inpainting
+
+Can an eight-step sampler run the positive UNet branch every step and forecast the correction from the negative prompt twice? For positive and negative noise predictions p and n, define d = p − n. The usual CFG prediction is p + (w − 1)d. At w = 7.5, an error in the cached difference enters the guided prediction with a factor of 6.5. sdzig's guidance branches already share a prefix, so the native time saved by dropping one branch would have to be measured directly.
+
+The original CIFAR-10 study fit a global derivative basis that explained 77.65% of training energy but lost on held-out trajectories. Its spatial study found that even the dense oracle for the fixed low-frequency basis exceeded the error budget. The current pilot changes the target to a per-trajectory guidance difference. Skipping a guidance branch also has direct precedent in Adaptive Guidance. [Derivative-snapshot POD](https://arxiv.org/abs/1501.02004) · [Product-graph sampling](https://arxiv.org/abs/1809.10049) · [Adaptive Guidance](https://arxiv.org/abs/2312.12487)
+
+## Two skipped branches
+
+The experiment uses the dedicated nine-channel checkpoint, the 512×512 eagle source and elliptical mask, and negative prompt “blurry.” The two positive prompts are “a bronze eagle statue” and “a carved wooden owl”, each with seeds 73 and 211. The production parity fixture uses the leading DDIM grid. This experiment uses trailing spacing so seven-, eight- and forty-step schedules start at the same training timestep (999). All methods reset the same CUDA generator for a given seed and use full strength, FP32 and the same VAE and text encoder. The 40-step DDIM image is a numerical reference. Image preference was not scored.
+
+On the fifth and seventh evaluations of eight, the experimental paths run only the positive batch item. They close the loop by feeding their own prediction back to the scheduler. Drop sets d to zero. Hold uses the most recent measured d. Secant extrapolates from the two most recent measured differences in log signal-to-noise ratio. The coarse secant averages the secant increment over nonoverlapping 2×2 latent cells before adding it to the last full-resolution d. Its spatial assumption applies only to the predicted change. Seven fully guided steps cost the same 14 branch evaluations as six fully guided and two positive-only steps.
+
+The deferred variant holds d at a skipped step and waits for the next measured residual. In coordinates z = x / sqrt(a) and σ = sqrt((1 − a) / a), a DDIM step adds (σ_next − σ_now) times the guided noise estimate to z. Interpolate d at the missed σ between its two measured neighbors. On the next step, add the missed guidance difference times the ratio of the missed and current σ increments. This exactly corrects the integrated guidance term when d is affine in σ and the branch predictions are independent of the perturbation. A real UNet sees a perturbed latent at the correction step.
+
+| Method | Branch evaluations | Image time (s) | Masked MAE vs 8-step DDIM | Masked MAE vs 40-step DDIM |
+| --- | ---: | ---: | ---: | ---: |
+| 8-step DDIM | 16 | 1.644 | 0.000 | 8.792 |
+| 7-step DDIM | 14 | 1.465 | 5.242 | 9.145 |
+| 7-step DPM-Solver++ (second order) | 14 | 1.481 | 4.627 | 10.062 |
+| Drop guidance on skipped branches | 14 | 1.527 | 4.024 | 9.084 |
+| Hold the last guidance difference | 14 | 1.522 | 4.230 | 8.904 |
+| Secant | 14 | 1.490 | 4.642 | 8.906 |
+| Coarse secant | 14 | 1.502 | 4.413 | 8.874 |
+| Deferred correction | 14 | 1.501 | 4.146 | 8.991 |
+
+Each column is the median over four cases. Errors are mean absolute channel differences on the 0–255 scale over 78,857 masked pixels. Times are synchronized Diffusers CUDA pipeline wall times on an RTX 4070, including encode/decode and an in-memory PIL output. The UNet ran with batch two on full steps and batch one on skips. Both batch shapes were warmed and method order rotated across cases. There was one timed image per case/method. These times do not estimate a native OpenCL speedup. [Per-case scores and timings](denoising-guidance-4070.csv)
+
+The screen required sub-one-level masked MAE versus eight-step DDIM on every case and a lower median error versus forty-step DDIM than both equal-budget solvers. The coarse secant met the second criterion. On individual cases it beat each solver twice and hold once. Its masked MAE versus eight-step DDIM ranged from 1.994 to 4.800 levels. The deferred correction beat hold on one of four cases against each reference. Its median error against eight-step DDIM fell from 4.230 to 4.146, while median error against forty-step DDIM rose from 8.904 to 8.991. The earlier pilot and the rerun with deferred correction produced identical RGB error scores for every shared case and method. No predictor passed the fidelity gate.
+
+## Moving a single skip
+
+A second test holds the most recent d at just one of the seven eligible steps. All subsequent steps use fresh positive and negative predictions on the perturbed trajectory. On two calibration cases we swept all seven positions. We then locked the position with the lowest worst-case final masked MAE across the pair and evaluated it on two new prompts and seeds.
+
+For a deterministic DDIM transition from t to s with cumulative signal powers a_t and a_s, the coefficient of the predicted noise is B = sqrt(1 − a_s) − sqrt(a_s/a_t) sqrt(1 − a_t). On the dense trajectory we also measured |B| (w − 1) RMS(d_t − d_previous). This gives the immediate latent error attributable to holding the residual, with the current positive prediction fixed. It uses the true current residual, so it is an offline diagnostic. The final RGB measurement includes later UNet responses, decoding and any change in floating-point arithmetic from evaluating the positive branch at batch one.
+
+On the wooden owl (seed 211), skipping the second evaluation gave the **smallest** local latent RMS (0.0156) and the **largest** final masked MAE (10.74). Skipping the seventh gave the **largest** local RMS (0.0582) and a smaller final MAE (3.71). On the eagle (seed 73) the best final error occurred at the seventh evaluation (0.70). The minimax choice was the eighth and last evaluation. Its final errors were 1.35 and 3.45 on the calibration cases, then **0.83** for “a blue porcelain teapot” (487) and **1.80** for “a red fox in snow” (991). A fixed late skip also missed the one-level target. [Single-step interventions](denoising-single-skips-4070.csv)
+
+A follow-up could perturb one *spatial band* of d at a time, score the eventual masked RGB change, then test whether a signal available before the negative branch runs can predict that change on new masks and seeds. Controls should include the fixed late skip, residual hold and a cheaper fully guided solver. An adaptive rule must account for the cost of its own observations and be allowed to take the exact path.
+
+## Reproduction
+
+Run from the repository root with the Diffusers environment used by the inpainting fixture. Supply the local checkpoint directory with its FP16 weight variant. Each command writes its own CSV in the destination.
+
+```sh
+python tests/denoising_probe.py /models/sd15-inpainting /tmp/sdzig-guidance
+python tests/denoising_probe.py /models/sd15-inpainting /tmp/sdzig-guidance --map-skips
+```
