@@ -302,7 +302,7 @@ fn midForward(
 }
 
 /// Encode [3, H, W] RGB -> moments [8, H/8, W/8] (pre-quant_conv).
-/// For the SD1.5 pipeline the latent is moments[0:4] (posterior mode).
+/// Apply quantConv before sampling the posterior mean and log variance.
 pub fn encode(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, out: []f32) !void {
     try encodeCap(scratch, weights, rgb, h, w, out, null);
 }

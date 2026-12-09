@@ -766,6 +766,34 @@ pub const Capture = struct {
     }
 };
 
+const controlnet = @import("controlnet.zig");
+const ControlPass = union(enum) {
+    none,
+    collect: struct { heads: *const controlnet.Heads, scale: f32, allocator: std.mem.Allocator, result: *controlnet.Residuals },
+    inject: *const controlnet.Residuals,
+};
+
+/// Standard ControlNet runs its own down and mid blocks with the same text,
+/// latent and timestep as the corresponding classifier-free guidance branch.
+pub fn forwardControlled(scratch: *Scratch, base: *Weights, control: *Weights, heads: *const controlnet.Heads, hint: []const f32, scale: f32, weight_alloc: std.mem.Allocator, input: UnetInput, out: []f32) !void {
+    var residuals: controlnet.Residuals = undefined;
+    {
+        var enc = Scratch.init(scratch.arena.child_allocator);
+        defer enc.deinit();
+        const prefix = try preparePrefix(&enc, control, input, out, null, false, hint);
+        defer prefix.releaseDevice();
+        try forwardConditioned(&enc, control, weight_alloc, input, out, null, &prefix, .{ .collect = .{
+            .heads = heads,
+            .scale = scale,
+            .allocator = scratch.allocator(),
+            .result = &residuals,
+        } });
+    }
+    const prefix = try preparePrefix(scratch, base, input, out, null, false, null);
+    defer prefix.releaseDevice();
+    try forwardConditioned(scratch, base, weight_alloc, input, out, null, &prefix, .{ .inject = &residuals });
+}
+
 const Prefix = struct {
     height: usize,
     width: usize,
@@ -786,7 +814,7 @@ const Prefix = struct {
     }
 };
 
-fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []f32, cap: ?*Capture, enable_skips: bool) !Prefix {
+fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []f32, cap: ?*Capture, enable_skips: bool, hint: ?[]const f32) !Prefix {
     const latent_n = input.latent.len;
     const side = std.math.sqrt(latent_n / 4);
     const h0 = if (input.shape) |shape| shape.h else side;
@@ -809,6 +837,10 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
     if (graph == null) {
         const p_in = conv.ConvParams{ .in_c = 4, .out_c = 320, .k = 3, .padding = 1 };
         conv.conv2d(p_in, input.latent, h0, w0, weights.conv_in_w, weights.conv_in_b, cur);
+        if (hint) |condition| {
+            if (condition.len != cur.len) return error.InvalidControlNetShape;
+            for (cur, condition) |*v, feature| v.* += feature;
+        }
         if (cap) |c| try c.record("conv_in", cur);
     }
     prefix.height = h0;
@@ -819,10 +851,12 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
             dst.* = try projectTime(scratch.allocator(), time_emb, rw);
         };
     for (&weights.mid_resnets, &prefix.mid_time) |*rw, *dst| dst.* = try projectTime(scratch.allocator(), time_emb, rw);
-    for (&weights.up_resnets, &prefix.up_time) |*block, *times|
-        for (block, times) |*rw, *dst| {
-            dst.* = try projectTime(scratch.allocator(), time_emb, rw);
-        };
+    if (hint == null) {
+        for (&weights.up_resnets, &prefix.up_time) |*block, *times|
+            for (block, times) |*rw, *dst| {
+                dst.* = try projectTime(scratch.allocator(), time_emb, rw);
+            };
+    }
     prefix.first_resnet = if (graph == null) try scratch.allocator().alloc(f32, cur.len) else &.{};
     var temporary = Scratch.init(scratch.arena.child_allocator);
     defer temporary.deinit();
@@ -860,9 +894,9 @@ fn forwardWithCapture(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
 }
 
 fn forwardAttempt(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture, enable_skips: bool) !void {
-    const prefix = try preparePrefix(scratch, weights, input, out, cap, enable_skips);
+    const prefix = try preparePrefix(scratch, weights, input, out, cap, enable_skips, null);
     defer prefix.releaseDevice();
-    try forwardConditioned(scratch, weights, alloc, input, out, cap, &prefix);
+    try forwardConditioned(scratch, weights, alloc, input, out, cap, &prefix, .none);
 }
 
 /// Both guidance branches use the same latent and timestep. Keep common
@@ -878,18 +912,18 @@ fn guidedAttempt(allocator: std.mem.Allocator, weights: *Weights, weight_alloc: 
     if (negative_out.len != positive_out.len) return error.InvalidLatentShape;
     var shared = Scratch.init(allocator);
     defer shared.deinit();
-    const prefix = try preparePrefix(&shared, weights, input, positive_out, null, enable_skips);
+    const prefix = try preparePrefix(&shared, weights, input, positive_out, null, enable_skips, null);
     defer prefix.releaseDevice();
     for ([_][]const f32{ input.text_emb, negative }, [_][]f32{ positive_out, negative_out }) |text, dst| {
         var branch = Scratch.init(allocator);
         defer branch.deinit();
         var conditioned = input;
         conditioned.text_emb = text;
-        try forwardConditioned(&branch, weights, weight_alloc, conditioned, dst, null, &prefix);
+        try forwardConditioned(&branch, weights, weight_alloc, conditioned, dst, null, &prefix, .none);
     }
 }
 
-fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture, prefix: *const Prefix) !void {
+fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32, cap: ?*Capture, prefix: *const Prefix, pass: ControlPass) !void {
     // Host block outputs live in the branch arena. Recycle temporary storage
     // independently of the skip tensors, which live until their up-block pop.
     var work = Scratch.init(scratch.arena.child_allocator);
@@ -1021,6 +1055,17 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
         cur = m1;
     }
 
+    switch (pass) {
+        .none => {},
+        .collect => |d| {
+            d.result.* = try d.heads.project(d.allocator, skips, cur, d.scale);
+            return;
+        },
+        .inject => |res| {
+            for (cur, res.mid) |*v, delta| v.* += delta;
+        },
+    }
+
     // --- up blocks ---
     // UpBlock2D (block 0): 3 resnets, no attention, upsampler at end.
     // CrossAttnUpBlock2D (blocks 1..3): 3 resnets, attention after EVERY
@@ -1060,6 +1105,9 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             if (graph == null) {
                 const cat = try work.allocator().alloc(f32, concat_c * up_h * up_w);
                 concatChannels(cur, skip, up_c, skip_c, up_h, up_w, cat);
+                if (pass == .inject) {
+                    for (cat[up_c * up_h * up_w ..], pass.inject.down[skip_ptr]) |*v, delta| v.* += delta;
+                }
                 cur = cat;
             }
             const r_out: []f32 = if (up_ops == null) try scratch.allocator().alloc(f32, out_c * up_h * up_w) else &.{};

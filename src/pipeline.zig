@@ -1,4 +1,4 @@
-//! End-to-end text→image pipeline.
+//! SD 1.5 text- and image-conditioned DDIM pipelines.
 //!
 //! Context holds loaded weights + tokenizer + schedule. text2img():
 //!   1. tokenize prompt (CLIP BPE, 77 tokens)
@@ -15,6 +15,7 @@ const tokenizer_mod = @import("tokenizer.zig");
 const unet_mod = @import("unet.zig");
 const vae_mod = @import("vae.zig");
 const sampler_mod = @import("sampler.zig");
+const controlnet = @import("controlnet.zig");
 const math = @import("math.zig");
 
 /// Progress callback signature. Called after each DDIM step with:
@@ -71,12 +72,20 @@ pub var debug_init_latent_load_path: ?[]const u8 = null;
 /// <prefix>.<i>.bin for each DDIM step i.
 pub var debug_steps_path: ?[]const u8 = null;
 
+const ControlModel = struct {
+    ws: weights_mod.WeightSet,
+    encoder: unet_mod.Weights,
+    heads: controlnet.Heads,
+};
+const ControlInput = struct { rgb: []const u8, scale: f32 };
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     ws: weights_mod.WeightSet,
     gpu: ?@import("gpu.zig").Backend = null,
     weight_arena: std.heap.ArenaAllocator,
+    control: ?ControlModel = null,
     tok: tokenizer_mod.Tokenizer,
     schedule: sampler_mod.Schedule,
 
@@ -134,6 +143,7 @@ pub const Context = struct {
 
     pub fn deinit(self: *Context) void {
         self.disableGpu();
+        if (self.control) |*model| model.ws.deinit();
         self.weight_arena.deinit();
         self.ws.deinit();
         self.tok.deinit();
@@ -179,12 +189,31 @@ pub const Context = struct {
 
     /// Run the full pipeline. Returns owned RGB8 buffer (width*height*3).
     pub fn text2img(self: *Context, prompt: []const u8, opts: Text2ImgOptions) ![]u8 {
-        return self.generate(prompt, opts, null, 1.0, null);
+        return self.generate(prompt, opts, null, 1.0, null, null);
+    }
+
+    /// Load an RGB SD 1.5 ControlNet in Diffusers format for this context.
+    pub fn loadControlNet(self: *Context, directory: []const u8) !void {
+        if (self.control != null) return error.ControlNetAlreadyLoaded;
+        var ws = try controlnet.open(self.allocator, self.io, directory, &self.ws);
+        errdefer ws.deinit();
+        var tmp = unet_mod.Scratch.init(self.allocator);
+        defer tmp.deinit();
+        const heads = try controlnet.Heads.load(&ws);
+        // Reuse the encoder structure and executor. Only the down and mid
+        // blocks run on this copy, and all their weights come from ControlNet.
+        var encoder = (try self.getUnetWeights()).*;
+        try loadEncoderWeights(&ws, tmp.allocator(), &encoder);
+        self.control = .{ .ws = ws, .encoder = encoder, .heads = heads };
+    }
+
+    pub fn control2img(self: *Context, prompt: []const u8, conditioning_rgb: []const u8, scale: f32, opts: Text2ImgOptions) ![]u8 {
+        return self.generate(prompt, opts, null, 1.0, null, .{ .rgb = conditioning_rgb, .scale = scale });
     }
 
     /// Source and result are tightly packed RGB8 at the generation dimensions.
     pub fn img2img(self: *Context, prompt: []const u8, rgb: []const u8, opts: Img2ImgOptions) ![]u8 {
-        return self.generate(prompt, opts.generation, rgb, opts.strength, null);
+        return self.generate(prompt, opts.generation, rgb, opts.strength, null, null);
     }
 
     /// Enlarge the source with bilinear interpolation and refine at the target dimensions.
@@ -196,7 +225,7 @@ pub const Context = struct {
 
     /// Four-channel SD 1.5 inpainting. Mask values >= 128 select pixels to edit.
     pub fn inpaint(self: *Context, prompt: []const u8, rgb: []const u8, mask: []const u8, opts: Img2ImgOptions) ![]u8 {
-        return self.generate(prompt, opts.generation, rgb, opts.strength, mask);
+        return self.generate(prompt, opts.generation, rgb, opts.strength, mask, null);
     }
 
     fn encodeImage(self: *Context, rgb: []const u8, width: usize, height: usize, rng: *sampler_mod.Rng, latent: []f32) !void {
@@ -218,13 +247,18 @@ pub const Context = struct {
         }
     }
 
-    fn generate(self: *Context, prompt: []const u8, opts: Text2ImgOptions, source: ?[]const u8, strength: f64, mask: ?[]const u8) ![]u8 {
+    fn generate(self: *Context, prompt: []const u8, opts: Text2ImgOptions, source: ?[]const u8, strength: f64, mask: ?[]const u8, control_input: ?ControlInput) ![]u8 {
         if (opts.steps == 0 or opts.steps >= sampler_mod.num_train_timesteps) return error.InvalidSteps;
         // The VAE downsamples by 8; width/height must be multiples of 8.
         if (opts.width == 0 or opts.width % 8 != 0) return error.InvalidResolution;
         if (opts.height == 0 or opts.height % 8 != 0) return error.InvalidResolution;
         if (opts.width > 4096 or opts.height > 4096) return error.InvalidResolution;
         if (!std.math.isFinite(opts.guidance_scale)) return error.InvalidGuidance;
+        if (control_input) |c| {
+            if (c.rgb.len != opts.width * opts.height * 3) return error.InvalidImageLength;
+            if (!std.math.isFinite(c.scale) or c.scale < 0) return error.InvalidControlScale;
+            if (c.scale != 0 and self.control == null) return error.ControlNetRequired;
+        }
         const active_steps = try denoisingSteps(opts.steps, strength);
         if (source) |rgb| {
             if (rgb.len != opts.width * opts.height * 3) return error.InvalidImageLength;
@@ -258,7 +292,6 @@ pub const Context = struct {
             std.debug.print("[dbg] dumped embedding to {s}\n", .{dbg_path});
         }
         std.debug.print("[timing] text encoder: {d}ms\n", .{t_start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
-        const t1 = std.Io.Timestamp.now(self.io, .real);
 
         // 2. initial noise. The UNet operates on the SCALED latent space
         // (latent * vae.scaling_factor). diffusers initializes the denoising
@@ -272,7 +305,9 @@ pub const Context = struct {
         const step_ratio = sampler_mod.num_train_timesteps / opts.steps;
         const clean = if (source) |rgb| init: {
             const z = try alloc.alloc(f32, latent_n);
+            const start = std.Io.Timestamp.now(self.io, .real);
             try self.encodeImage(rgb, opts.width, opts.height, &rng, z);
+            std.debug.print("[timing] vae encode: {d}ms\n", .{start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
             break :init z;
         } else null;
         if (debug_init_latent_load_path) |load_path| {
@@ -308,6 +343,7 @@ pub const Context = struct {
         }
 
         // 3. load UNet weights (cached in Context after first call)
+        const t1 = std.Io.Timestamp.now(self.io, .real);
         const uw = try self.getUnetWeights();
         std.debug.print("[timing] unet weights: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
         const t2 = std.Io.Timestamp.now(self.io, .real);
@@ -333,6 +369,11 @@ pub const Context = struct {
         //   timesteps[i] = (num_steps - 1 - i) * step_ratio + 1   (i = 0..num_steps-1)
         // In step(): prev_timestep = timestep - step_ratio; if < 0, use
         // final_alpha_cumprod (= alphas_cumprod[0]).
+        const hint = if (control_input != null and control_input.?.scale != 0)
+            try self.control.?.heads.encode(self.allocator, control_input.?.rgb, opts.height, opts.width)
+        else
+            null;
+        defer if (hint) |v| self.allocator.free(v);
         const out_buf = try alloc.alloc(f32, latent_n);
         const eps_uncond = try alloc.alloc(f32, latent_n);
         var i: usize = 0;
@@ -340,30 +381,32 @@ pub const Context = struct {
             const t_idx: usize = (active_steps - 1 - i) * step_ratio + 1;
             const prev_t_idx: usize = if (t_idx >= step_ratio) t_idx - step_ratio else sampler_mod.num_train_timesteps; // >= n triggers final_alpha_cumprod
             const ts = std.Io.Timestamp.now(self.io, .real);
-            if (use_cfg) {
-                const input = unet_mod.UnetInput{
-                    .latent = x,
-                    .shape = .{ .h = latent_h, .w = latent_w },
-                    .timestep = @floatFromInt(t_idx),
-                    .text_emb = text_emb,
-                    .text_seq = tokenizer_mod.Tokenizer.context_length,
-                };
+            var input = unet_mod.UnetInput{
+                .latent = x,
+                .shape = .{ .h = latent_h, .w = latent_w },
+                .timestep = @floatFromInt(t_idx),
+                .text_emb = text_emb,
+                .text_seq = tokenizer_mod.Tokenizer.context_length,
+            };
+            if (hint) |encoded| {
+                const model = &self.control.?;
+                const branches: usize = if (use_cfg) 2 else 1;
+                for (0..branches) |branch| {
+                    var step_scratch = unet_mod.Scratch.init(self.allocator);
+                    defer step_scratch.deinit();
+                    if (branch == 1) input.text_emb = uncond_emb.?;
+                    try unet_mod.forwardControlled(&step_scratch, uw, &model.encoder, &model.heads, encoded, control_input.?.scale, self.weight_arena.allocator(), input, if (branch == 0) out_buf else eps_uncond);
+                }
+            } else if (use_cfg) {
                 try unet_mod.forwardGuided(self.allocator, uw, self.weight_arena.allocator(), input, uncond_emb.?, out_buf, eps_uncond);
-                // Combine: eps = eps_uncond + scale * (eps_cond - eps_uncond)
-                const scale = opts.guidance_scale;
-                for (out_buf, eps_uncond) |*ec, eu| ec.* = eu + scale * (ec.* - eu);
             } else {
-                const input = unet_mod.UnetInput{
-                    .latent = x,
-                    .shape = .{ .h = latent_h, .w = latent_w },
-                    .timestep = @floatFromInt(t_idx),
-                    .text_emb = text_emb,
-                    .text_seq = tokenizer_mod.Tokenizer.context_length,
-                };
                 var step_scratch = unet_mod.Scratch.init(self.allocator);
                 defer step_scratch.deinit();
                 try unet_mod.forward(&step_scratch, uw, self.weight_arena.allocator(), input, out_buf);
             }
+            if (use_cfg) for (out_buf, eps_uncond) |*ec, eu| {
+                ec.* = eu + opts.guidance_scale * (ec.* - eu);
+            };
             std.debug.print("[timing] unet step {d}: {d}ms\n", .{ i, ts.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds() });
             if (self.gpu) |gpu| if (gpu.failed) return error.GpuDispatchFailed;
             sampler_mod.ddimStep(&self.schedule, x, out_buf, t_idx, prev_t_idx, x);
@@ -504,32 +547,13 @@ pub fn loadUnetWeightsPublic(ws: *weights_mod.WeightSet, alloc: std.mem.Allocato
     return loadUnetWeightsImpl(ws, alloc);
 }
 
-fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*unet_mod.Weights {
-    var uw_mut = try alloc.create(unet_mod.Weights);
-    uw_mut.* = .{
-        .conv_in_w = try ws.get("conv_in.weight"),
-        .conv_in_b = try ws.get("conv_in.bias"),
-        .conv_out_w = try ws.get("conv_out.weight"),
-        .conv_out_b = try ws.get("conv_out.bias"),
-        .conv_norm_w = try ws.get("conv_norm_out.weight"),
-        .conv_norm_b = try ws.get("conv_norm_out.bias"),
-        // time embedding: linear_1 (256->1280), linear_2 (1280->1280). No time_proj.
-        .time_linear1_w = try ws.get("time_embedding.linear_1.weight"),
-        .time_linear1_b = try ws.get("time_embedding.linear_1.bias"),
-        .time_linear2_w = try ws.get("time_embedding.linear_2.weight"),
-        .time_linear2_b = try ws.get("time_embedding.linear_2.bias"),
-        .down_resnets = undefined,
-        .down_attn = undefined,
-        .downsample_w = undefined,
-        .downsample_b = undefined,
-        .mid_resnets = undefined,
-        .mid_attn = undefined,
-        .up_resnets = undefined,
-        .up_attn = undefined,
-        .upsample_w = undefined,
-        .upsample_b = undefined,
-    };
-
+fn loadEncoderWeights(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, uw_mut: *unet_mod.Weights) !void {
+    uw_mut.conv_in_w = try ws.get("conv_in.weight");
+    uw_mut.conv_in_b = try ws.get("conv_in.bias");
+    uw_mut.time_linear1_w = try ws.get("time_embedding.linear_1.weight");
+    uw_mut.time_linear1_b = try ws.get("time_embedding.linear_1.bias");
+    uw_mut.time_linear2_w = try ws.get("time_embedding.linear_2.weight");
+    uw_mut.time_linear2_b = try ws.get("time_embedding.linear_2.bias");
     // down blocks: 4 blocks x 2 resnets; attention on blocks 0..2
     for (0..4) |b| {
         for (0..2) |rn| {
@@ -553,6 +577,35 @@ fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*u
         uw_mut.mid_resnets[rn] = try loadResnetWeights(ws, alloc, prefix);
     }
     uw_mut.mid_attn = try loadAttnWeights(ws, alloc, "mid_block.attentions.0");
+}
+
+fn loadUnetWeightsImpl(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator) !*unet_mod.Weights {
+    var uw_mut = try alloc.create(unet_mod.Weights);
+    uw_mut.* = .{
+        .conv_in_w = undefined,
+        .conv_in_b = undefined,
+        .conv_out_w = try ws.get("conv_out.weight"),
+        .conv_out_b = try ws.get("conv_out.bias"),
+        .conv_norm_w = try ws.get("conv_norm_out.weight"),
+        .conv_norm_b = try ws.get("conv_norm_out.bias"),
+        // time embedding: linear_1 (256->1280), linear_2 (1280->1280). No time_proj.
+        .time_linear1_w = undefined,
+        .time_linear1_b = undefined,
+        .time_linear2_w = undefined,
+        .time_linear2_b = undefined,
+        .down_resnets = undefined,
+        .down_attn = undefined,
+        .downsample_w = undefined,
+        .downsample_b = undefined,
+        .mid_resnets = undefined,
+        .mid_attn = undefined,
+        .up_resnets = undefined,
+        .up_attn = undefined,
+        .upsample_w = undefined,
+        .upsample_b = undefined,
+    };
+
+    try loadEncoderWeights(ws, alloc, uw_mut);
 
     // up blocks: 4 blocks x 3 resnets; attention on blocks 1..3 (after every resnet);
     // upsampler on blocks 0..2

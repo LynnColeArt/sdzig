@@ -39,3 +39,5 @@ zig-out/
 *.gguf
 *.onnx
 pytorch_model*.bin
+
+tests/__pycache__/

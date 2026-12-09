@@ -256,9 +256,30 @@ fn checkImageGeneration(ctx: *sd.Context) !void {
     try std.testing.expectEqual(source.len, larger.len);
 }
 
+fn checkControlNet(ctx: *sd.Context, model_dir: []const u8) !void {
+    const opts = sd.Text2ImgOptions{ .width = 72, .height = 88, .steps = 2 };
+    const hint = try ctx.allocator.alloc(u8, opts.width * opts.height * 3);
+    defer ctx.allocator.free(hint);
+    @memset(hint, 0);
+    try std.testing.expectError(error.ControlNetRequired, ctx.control2img("glass", hint, 1, opts));
+    try std.testing.expectError(error.InvalidImageLength, ctx.control2img("glass", hint[1..], 0, opts));
+    try std.testing.expectError(error.InvalidControlScale, ctx.control2img("glass", hint, std.math.nan(f32), opts));
+    try ctx.loadControlNet(model_dir);
+    const first = try ctx.control2img("glass", hint, 0.75, opts);
+    defer ctx.allocator.free(first);
+    @memset(hint, 255);
+    const second = try ctx.control2img("glass", hint, 0.75, opts);
+    defer ctx.allocator.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    @memset(hint, 0);
+    const repeat = try ctx.control2img("glass", hint, 0.75, opts);
+    defer ctx.allocator.free(repeat);
+    try std.testing.expectEqualSlices(u8, first, repeat);
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const args = init.args.vector;
-    if (args.len < 3 or args.len > 4) return error.ExpectedWeightsTokenizerAndOptionalGpuPlugin;
+    if (args.len < 3 or args.len > 5) return error.ExpectedWeightsTokenizerAndOptionalGpuPluginAndControlNet;
     var counts = std.testing.FailingAllocator.init(std.heap.page_allocator, .{});
     const allocator = counts.allocator();
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
@@ -266,7 +287,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     {
         var ctx = try sd.Context.init(allocator, threaded.io(), std.mem.span(args[1]), std.mem.span(args[2]));
         defer ctx.deinit();
-        if (args.len == 4) {
+        if (args.len >= 4 and !std.mem.eql(u8, std.mem.span(args[3]), "-")) {
             try ctx.enableGpu(std.mem.span(args[3]));
             try checkGpuConvolution(&ctx);
             try checkGpuProjection(&ctx);
@@ -274,6 +295,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try checkGpuAttention(&ctx, 2048, 2048);
             try checkGpuAttention(&ctx, 2049, 2049);
         }
+        if (args.len == 5) try checkControlNet(&ctx, std.mem.span(args[4]));
         try checkImageGeneration(&ctx);
         var progress = Progress{};
         var options = sd.Text2ImgOptions{

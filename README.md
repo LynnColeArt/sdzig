@@ -12,7 +12,7 @@ The Zig API and CLI expose the following workflows on CPU and OpenCL.
 | Image-to-image | Supported | `Context.img2img` encodes RGB8 input, samples its VAE posterior and runs the strength-selected suffix of the DDIM schedule. |
 | Image upscaling | Supported | `Context.upscale` enlarges RGB8 input with pixel-centered bilinear interpolation, then refines it at the output resolution with SD 1.5 img2img. |
 | Inpainting | Supported | `Context.inpaint` uses the base four-channel SD 1.5 model, a source image and a binary edit mask. Protected output pixels retain their exact source RGB values. |
-| SD 1.5 ControlNet | Unsupported | The UNet accepts a latent, timestep and text embeddings. ControlNet requires a conditioning image, ControlNet weights and a way to inject down-block and mid-block residuals. |
+| SD 1.5 ControlNet | Supported | `Context.control2img` conditions generation with a prepared RGB hint and a single RGB SD 1.5 ControlNet. The Canny v1.1 checkpoint is covered by the oracle test. |
 
 ## Build and generate
 
@@ -92,6 +92,22 @@ Both methods accept the same options as img2img. For `ctx.upscale(prompt, source
 
 For `ctx.inpaint(prompt, source_rgb8, mask, opts)`, supply one mask byte per source pixel (binary P5 PGM in the CLI). Values 128–255 select the edit region. Each selected pixel activates its 8×8 latent cell. After each denoising step, protected cells are restored to the source latent at the corresponding noise level. After decoding, protected RGB pixels are copied from the source. An all-white mask gives the same result as img2img.
 
+## ControlNet
+
+```sh
+sdzig controlnet /models/sd15 tokenizer.json "a stained glass sunset" edges.ppm /models/sd15-canny out.ppm 1.0 20 42 7.5
+```
+
+```zig
+try ctx.loadControlNet(control_model_dir);
+const controlled = try ctx.control2img(prompt, hint_rgb8, 1.0, .{
+    .width = width, .height = height, .steps = 20, .guidance_scale = 7.5,
+});
+defer allocator.free(controlled);
+```
+
+Load one ControlNet per context from a separate Diffusers directory containing `config.json` and `diffusion_pytorch_model[.fp16].safetensors`. Pass a prepared RGB8 hint at the output dimensions. For Canny, supply a previously computed edge map with white edges on black. The runtime encodes the hint once per image and applies the model’s 12 down-block residuals and its mid-block residual at each step, including both guidance branches. Scale zero reproduces the ordinary text-to-image path. The supported architecture is the four-channel SD 1.5 UNet with an RGB ControlNet. SDXL, multiple simultaneous ControlNets, and nine-channel inpainting checkpoints require different execution paths.
+
 ## Verification
 
 ```sh
@@ -102,6 +118,19 @@ zig build integration -- /models/sd15 /models/sd15/tokenizer/vocab.json \
 ```
 
 The native consumer checks rectangular RGB output, deterministic reuse, negative conditioning, cancellation, stable host allocation counts after warmup and complete teardown. The verification report includes the fixed input and command for replaying the 256×256 comparison.
+
+The following checks run the native CLI on CPU and OpenCL and compare the RGB8 outputs against FP32 CUDA Diffusers. They require PyTorch, Diffusers, Transformers, NumPy, Pillow and local model directories. Supply the combined `tokenizer/tokenizer.json` for these checks.
+
+```sh
+python tests/img2img_parity.py /models/sd15 "$PWD/zig-out/lib/libsdzig-opencl.so" /tmp/sdzig-img2img-check
+python tests/controlnet_parity.py /models/sd15 /models/sd15-canny "$PWD/zig-out/lib/libsdzig-opencl.so" /tmp/sdzig-control-check
+```
+
+The tested weights were the FP16 safetensors at revision `115a470d547982438f70198e353a921996e2e819`. [SD 1.5 Canny v1.1 checkpoint](https://huggingface.co/lllyasviel/control_v11p_sd15_canny/tree/115a470d547982438f70198e353a921996e2e819)
+
+To exercise ControlNet reuse and teardown in the native consumer, append the ControlNet directory after the plugin path in the integration command. Use `-` in the plugin position to exercise CPU inference.
+
+The img2img fixture uses a 128×96 source, four scheduled DDIM steps, guidance 7.5, and the same posterior and scheduler noise in both implementations. Strengths 0.25, 0.5, and 1.0 gave RGB correlations of at least 0.999996 on CPU and RTX 4070. Strength zero returned an exact copy. On the same geometry, Canny v1.1 at scale one gave correlations of 0.99999838 on CPU and 0.99999835 on the 4070. At scale zero, each backend reproduced its own text-to-image output byte-for-byte. A separate 512×512 img2img check on the RTX 4070 (seed 73, 12 scheduled steps, strength 0.5) gave RGB correlation 0.99999539 and mean absolute RGB8 error 0.0376.
 
 [Measured results](FINAL_REPORT.md) · [Architecture](ARCHITECTURE.md) · [Historical development audit](AUDIT.md)
 
