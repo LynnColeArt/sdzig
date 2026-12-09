@@ -415,7 +415,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 defer allocator.free(separate);
                 try std.testing.expectEqualSlices(u8, resident, separate);
             }
+            if (backend.decoder_up) |dispatch| {
+                options.progress_callback = null;
+                const resident = try ctx.text2img("a red car", options);
+                defer allocator.free(resident);
+                backend.decoder_up = null;
+                defer backend.decoder_up = dispatch;
+                const previous = try ctx.text2img("a red car", options);
+                defer allocator.free(previous);
+                for (resident, previous) |a, b| try std.testing.expect(@abs(@as(i16, a) - b) <= 1);
+            }
             if (backend.decoder_last != null) {
+                const up = backend.decoder_up;
+                backend.decoder_up = null;
+                defer backend.decoder_up = up;
                 options.progress_callback = null;
                 const resident = try ctx.text2img("a red car", options);
                 defer allocator.free(resident);

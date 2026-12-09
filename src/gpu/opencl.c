@@ -513,47 +513,68 @@ int sdzig_gpu_unet_residual(Backend *g, const float *input, float *output, int h
     return unet_residual(g, input, NULL, output, h, w, in_c, out_c, time, r, NULL);
 }
 
-// Last SD 1.5 decoder stage: 256 -> 128 -> 128 -> 128 channels.
-int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
-                           int w, const ResidualWeights *blocks) {
-    if (!g->norm || !g->add) return CL_INVALID_KERNEL;
-    if (!blocks[0].shortcut_w || !blocks[0].shortcut_b) return CL_INVALID_VALUE;
+// Three VAE ResNet blocks at one spatial resolution. The input is borrowed;
+// on success the caller owns the returned buffer. The in-order queue lets
+// both convolutions share a destination and the shortcut reuse norm scratch.
+static cl_int decoder_blocks(Backend *g, cl_mem input, cl_mem *out, int h, int w,
+                             int in_c, int out_c, const ResidualWeights *blocks) {
     int spatial = h*w;
-    size_t n = (size_t)128*spatial;
-    cl_mem mem[5] = {0};
+    size_t n = (size_t)out_c*spatial, scratch_count = (size_t)in_c*spatial;
     cl_int status;
-    for (int i = 0; i < 5; ++i) {
-        size_t bytes = (i < 2 ? 2*n : n)*sizeof(float);
-        mem[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE | (i == 0 ? CL_MEM_COPY_HOST_PTR : 0),
-                                bytes, i == 0 ? (void *)input : NULL, &status);
+    cl_mem states[2] = {NULL, NULL};
+    cl_mem norm = clCreateBuffer(g->context, CL_MEM_READ_WRITE,
+                                 (scratch_count > n ? scratch_count : n)*sizeof(float), NULL, &status);
+    if (status != CL_SUCCESS) goto done;
+    for (int i = 0; i < 2; ++i) {
+        states[i] = clCreateBuffer(g->context, CL_MEM_READ_WRITE, n*sizeof(float), NULL, &status);
         if (status != CL_SUCCESS) goto done;
     }
-    cl_mem x = mem[0], norm = mem[1], temp = mem[2], y = mem[3], shortcut = mem[4];
+    cl_mem x = input;
     for (int i = 0; i < 3; ++i) {
+        cl_mem y = states[i%2];
         const ResidualWeights *r = &blocks[i];
-        int channels = i == 0 ? 256 : 128;
+        int channels = i == 0 ? in_c : out_c;
         status = resident_norm(g, g->norm, x, norm, r->norm1_w, r->norm1_b, channels, spatial, 32);
         if (status != CL_SUCCESS) goto done;
-        status = resident_conv(g, norm, temp, r->conv1_w, r->conv1_b, channels, 128, 3, h, w, 0);
+        status = resident_conv(g, norm, y, r->conv1_w, r->conv1_b, channels, out_c, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;
-        status = resident_norm(g, g->norm, temp, norm, r->norm2_w, r->norm2_b, 128, spatial, 32);
+        status = resident_norm(g, g->norm, y, norm, r->norm2_w, r->norm2_b, out_c, spatial, 32);
         if (status != CL_SUCCESS) goto done;
-        status = resident_conv(g, norm, y, r->conv2_w, r->conv2_b, 128, 128, 3, h, w, 0);
+        status = resident_conv(g, norm, y, r->conv2_w, r->conv2_b, out_c, out_c, 3, h, w, 0);
         if (status != CL_SUCCESS) goto done;
-        if (i == 0) {
-            status = resident_conv(g, x, shortcut, r->shortcut_w, r->shortcut_b, 256, 128, 1, h, w, 0);
+        if (r->shortcut_w) {
+            status = resident_conv(g, x, norm, r->shortcut_w, r->shortcut_b, channels, out_c, 1, h, w, 0);
             if (status != CL_SUCCESS) goto done;
         }
-        cl_mem add_args[] = {y, i == 0 ? shortcut : x};
+        cl_mem add_args[] = {y, r->shortcut_w ? norm : x};
         status = bind_buffers(g->add, add_args, 2);
         if (status != CL_SUCCESS) goto done;
         status = clEnqueueNDRangeKernel(g->queue, g->add, 1, NULL, &n, NULL, 0, NULL, NULL);
         if (status != CL_SUCCESS) goto done;
-        cl_mem swap = x; x = y; y = swap;
+        x = y;
     }
-    status = clEnqueueReadBuffer(g->queue, x, CL_TRUE, 0, n*sizeof(float), output, 0, NULL, NULL);
+    *out = states[0];
+    states[0] = NULL;
 done:
-    for (int i = 0; i < 5; ++i) if (mem[i]) clReleaseMemObject(mem[i]);
+    if (norm) clReleaseMemObject(norm);
+    for (int i = 0; i < 2; ++i) if (states[i]) clReleaseMemObject(states[i]);
+    return status;
+}
+
+int sdzig_gpu_decoder_last(Backend *g, const float *input, float *output, int h,
+                           int w, const ResidualWeights *blocks) {
+    if (!g->norm || !g->add) return CL_INVALID_KERNEL;
+    if (!blocks[0].shortcut_w || !blocks[0].shortcut_b) return CL_INVALID_VALUE;
+    size_t plane = (size_t)h*w*sizeof(float);
+    cl_int status;
+    cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                              256*plane, (void *)input, &status);
+    cl_mem result = NULL;
+    if (status == CL_SUCCESS) status = decoder_blocks(g, x, &result, h, w, 256, 128, blocks);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, 128*plane, output, 0, NULL, NULL);
+    if (result) clReleaseMemObject(result);
+    if (x) clReleaseMemObject(x);
     return resident_status(g, status);
 }
 
@@ -791,6 +812,53 @@ int sdzig_gpu_up_resize(Backend *g, cl_mem input, int c, int h, int w, int oh, i
     if (status == CL_SUCCESS)
         status = sdzig_gpu_skip_conv(g, NULL, resized, oh, ow, c, c, 1, weights, bias, out);
     clReleaseMemObject(resized);
+    return resident_status(g, status);
+}
+
+typedef struct {
+    ResidualWeights blocks[4][3];
+    const float *up_w[3], *up_b[3], *norm_w, *norm_b, *rgb_w, *rgb_b;
+} DecoderUpWeights;
+
+// After mid attention, keep all feature maps on the queue through RGB output.
+int sdzig_gpu_decoder_up(Backend *g, const float *input, float *output, int h, int w,
+                         const DecoderUpWeights *weights) {
+    if (!g->norm || !g->add || !g->resize) return 1;
+    const int channels[] = {512, 512, 256, 128};
+    int in_c = 512;
+    cl_int status;
+    cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                              (size_t)in_c*h*w*sizeof(float), (void *)input, &status);
+    if (!x) return resident_status(g, status);
+    cl_mem norm = NULL, rgb = NULL;
+    for (int b = 0; b < 4; ++b) {
+        cl_mem next = NULL;
+        status = decoder_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b]);
+        if (status != CL_SUCCESS) goto done;
+        clReleaseMemObject(x);
+        x = next;
+        in_c = channels[b];
+        if (b < 3) {
+            next = NULL;
+            status = sdzig_gpu_up_resize(g, x, in_c, h, w, 2*h, 2*w, weights->up_w[b], weights->up_b[b], &next);
+            if (status != CL_SUCCESS) goto done;
+            clReleaseMemObject(x);
+            x = next;
+            h *= 2;
+            w *= 2;
+        }
+    }
+    size_t plane = (size_t)h*w*sizeof(float);
+    norm = clCreateBuffer(g->context, CL_MEM_READ_WRITE, in_c*plane, NULL, &status);
+    if (status != CL_SUCCESS) goto done;
+    rgb = clCreateBuffer(g->context, CL_MEM_WRITE_ONLY, 3*plane, NULL, &status);
+    if (status == CL_SUCCESS) status = resident_norm(g, g->norm, x, norm, weights->norm_w, weights->norm_b, in_c, h*w, 32);
+    if (status == CL_SUCCESS) status = resident_conv(g, norm, rgb, weights->rgb_w, weights->rgb_b, in_c, 3, 3, h, w, 0);
+    if (status == CL_SUCCESS) status = clEnqueueReadBuffer(g->queue, rgb, CL_TRUE, 0, 3*plane, output, 0, NULL, NULL);
+done:
+    if (rgb) clReleaseMemObject(rgb);
+    if (norm) clReleaseMemObject(norm);
+    clReleaseMemObject(x);
     return resident_status(g, status);
 }
 

@@ -30,3 +30,22 @@ zig build -Dopencl=true
 python tests/inpaint_parity.py /models/sd15-inpainting \
     "$PWD/zig-out/lib/libsdzig-opencl.so" /tmp/sdzig-inpaint-results
 ```
+
+## RTX 4070 decoder optimization
+
+The original 15.613 s image spent 4.902 s in eight UNet forwards and 5.263 s in VAE decode. Its timer grouped the remaining 5.448 s of encode and other work. A fresh baseline with an explicit encode timer gave the following breakdown on the same 512×512 masked eagle fixture.
+
+| Median warm seconds | sdzig before | sdzig after | Diffusers |
+| --- | ---: | ---: | ---: |
+| VAE encode, masked image | 4.366 | 4.239 | 0.086 |
+| UNet, eight denoising steps | 4.684 | 4.671 | 1.345 |
+| VAE decode | 5.085 | 0.610 | 0.149 |
+| **Complete image** | **14.952** | **10.288** | **1.663** |
+
+Decode had the largest initial gap at 4.936 s. The OpenCL decoder now keeps feature maps on the 4070 from the end of the middle block through all four up blocks, the final group norm and SiLU, and the RGB convolution. A separate OpenCL trace counted 24 blocking reads requesting 1,235 MiB after the middle block before this change, and one 3 MiB RGB read afterward. Across the full decode, the counts fell from 35 to 12. These byte counts come from the read requests at the OpenCL API.
+
+Decode was 8.34× faster. Warm full-image latency fell 4.664 s (31.2%), from 14.970, 14.881, 14.952 s to 10.052, 10.288, 10.371 s. Diffusers took 1.663, 1.661, 1.679 s. Each row uses the median of three runs after one warm-up. Native stage timers include host work and transfers. Diffusers uses CUDA events around the masked-image encode, each UNet forward and the VAE decode. The complete-image wall timer also covers text encoding, scheduler work, compositing and runtime overhead.
+
+Across the 78,857 edited pixels, masked RGB correlation with Diffusers went from 0.99999040 to 0.99999314 and RGB8 MAE went from 0.0409 to 0.0281. The 99th-percentile and maximum channel errors remained 1 and 4. Before and after sdzig differed by at most one level. All 183,287 protected pixels matched the input exactly.
+
+To repeat the stage comparison, append `--backend 4070 --profile-stages` to the command above.

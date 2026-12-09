@@ -376,6 +376,21 @@ pub fn quantConv(scratch: *Scratch, weights: *const VaeWeights, moments: []const
     conv.conv2d(p, moments, h, w, weights.quant_conv_w, weights.quant_conv_b, out);
 }
 
+fn decoderResidual(rw: ResnetW) @import("gpu.zig").DecoderResidual {
+    return .{
+        .norm1_w = rw.gn1_w.ptr,
+        .norm1_b = rw.gn1_b.ptr,
+        .conv1_w = rw.conv1_w.ptr,
+        .conv1_b = rw.conv1_b.ptr,
+        .norm2_w = rw.gn2_w.ptr,
+        .norm2_b = rw.gn2_b.ptr,
+        .conv2_w = rw.conv2_w.ptr,
+        .conv2_b = rw.conv2_b.ptr,
+        .shortcut_w = if (rw.shortcut_w) |weight| weight.ptr else null,
+        .shortcut_b = if (rw.shortcut_b) |b| b.ptr else null,
+    };
+}
+
 /// Decode [4, h, w] latent -> [3, h*8, w*8] RGB. Input should already be
 /// divided by scaling_factor (0.18215) per the diffusers pipeline.
 pub fn decode(scratch: *Scratch, weights: *const VaeWeights, latent: []const f32, h: usize, w: usize, out: []f32) !void {
@@ -405,6 +420,28 @@ pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const 
     try midForward(scratch, cur, h, w, &weights.dec_mid_resnets[0], &weights.dec_mid_attn, &weights.dec_mid_resnets[1], m, cap, "dec_mid");
     cur = m;
     std.debug.print("[vae] mid: {d}ms\n", .{t1.durationTo(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real)).toMilliseconds()});
+    if (cap == null) {
+        if (@import("gpu.zig").active) |gpu| if (gpu.decoder_up) |dispatch| {
+            var graph: @import("gpu.zig").DecoderUpWeights = undefined;
+            for (weights.dec_resnets, &graph.blocks) |block, *dst| {
+                for (block, dst) |rw, *r| r.* = decoderResidual(rw);
+            }
+            for (0..3) |b| {
+                graph.up_w[b] = weights.dec_up_w[b].ptr;
+                graph.up_b[b] = weights.dec_up_b[b].ptr;
+            }
+            graph.norm_w = weights.dec_norm_out_w.ptr;
+            graph.norm_b = weights.dec_norm_out_b.ptr;
+            graph.rgb_w = weights.dec_conv_out_w.ptr;
+            graph.rgb_b = weights.dec_conv_out_b.ptr;
+            const status = dispatch(gpu.handle, cur.ptr, out.ptr, @intCast(h), @intCast(w), &graph);
+            if (status == 0) {
+                gpu.dispatches += 70;
+                return;
+            }
+            if (status != 1) return error.GpuDispatchFailed;
+        };
+    }
     const t2 = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real);
     var ch = h;
     var cw = w;
@@ -419,20 +456,7 @@ pub fn decodeCap(scratch: *Scratch, weights: *const VaeWeights, latent: []const 
             if (@import("gpu.zig").active) |gpu| if (gpu.decoder_last) |dispatch| {
                 const result = try scratch.allocator().alloc(f32, out_c * ch * cw);
                 var blocks: [3]@import("gpu.zig").DecoderResidual = undefined;
-                for (weights.dec_resnets[ub], &blocks) |rw, *dst| {
-                    dst.* = .{
-                        .norm1_w = rw.gn1_w.ptr,
-                        .norm1_b = rw.gn1_b.ptr,
-                        .conv1_w = rw.conv1_w.ptr,
-                        .conv1_b = rw.conv1_b.ptr,
-                        .norm2_w = rw.gn2_w.ptr,
-                        .norm2_b = rw.gn2_b.ptr,
-                        .conv2_w = rw.conv2_w.ptr,
-                        .conv2_b = rw.conv2_b.ptr,
-                        .shortcut_w = if (rw.shortcut_w) |weight| weight.ptr else null,
-                        .shortcut_b = if (rw.shortcut_b) |b| b.ptr else null,
-                    };
-                }
+                for (weights.dec_resnets[ub], &blocks) |rw, *dst| dst.* = decoderResidual(rw);
                 const status = dispatch(gpu.handle, cur.ptr, result.ptr, @intCast(ch), @intCast(cw), &blocks);
                 if (status == 0) {
                     gpu.dispatches += 16;

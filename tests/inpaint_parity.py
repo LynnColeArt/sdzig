@@ -1,4 +1,5 @@
 """Run from the repository root. See --help for prerequisites and arguments."""
+from contextlib import ExitStack
 import argparse
 import json
 import re
@@ -32,6 +33,24 @@ def native(args, backend):
                         "cpu" if backend == "cpu" else args.plugin.resolve(),
                         args.dest/"source.ppm", args.dest/"mask.pgm", args.dest/f"sdzig-{backend}.ppm",
                         str(args.steps), str(args.strength), str(1+args.repeats)], stderr=output, check=True)
+
+
+def profile_cuda_stages(pipe, stack, events):
+    import torch
+
+    def measure(name, method):
+        def timed(*args, **kwargs):
+            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+            start.record()
+            result = method(*args, **kwargs)
+            end.record()
+            events[name].append((start, end))
+            return result
+        return timed
+
+    for name, obj, attr in (("encode", pipe, "_encode_vae_image"),
+                            ("unet", pipe.unet, "forward"), ("decode", pipe.vae, "decode")):
+        stack.enter_context(patch.object(obj, attr, measure(name, getattr(obj, attr))))
 
 
 def reference(args, backend, image, mask):
@@ -70,17 +89,41 @@ def reference(args, backend, image, mask):
             raw = pipe(**options).images[0]
         raw.save(args.dest/f"diffusers-{backend}.png")
         seconds = []
-        for _ in range(args.repeats):
-            generator = torch.Generator(device=device).manual_seed(73)
-            if device == "cuda":
-                torch.cuda.synchronize()
-            start = time.perf_counter()
-            result = pipe(**options, generator=generator).images[0]
-            Image.composite(result, image, mask)
-            if device == "cuda":
-                torch.cuda.synchronize()
-            seconds.append(time.perf_counter() - start)
+        stage_runs = []
+        with ExitStack() as stack:
+            events = {name: [] for name in ("encode", "unet", "decode")}
+            if args.profile_stages and device == "cuda":
+                profile_cuda_stages(pipe, stack, events)
+            for _ in range(args.repeats):
+                generator = torch.Generator(device=device).manual_seed(73)
+                if device == "cuda":
+                    torch.cuda.synchronize()
+                start = time.perf_counter()
+                result = pipe(**options, generator=generator).images[0]
+                Image.composite(result, image, mask)
+                if device == "cuda":
+                    torch.cuda.synchronize()
+                seconds.append(time.perf_counter() - start)
+                if args.profile_stages and device == "cuda":
+                    stage_runs.append({name: sum(a.elapsed_time(b) for a, b in spans)/1000
+                                       for name, spans in events.items()})
+                    for spans in events.values():
+                        spans.clear()
+        if stage_runs:
+            (args.dest/"diffusers-4070-stages.json").write_text(json.dumps(stage_runs, indent=2))
     (args.dest/f"diffusers-{backend}.json").write_text(json.dumps(seconds))
+
+
+def native_stages(log):
+    runs = []
+    for image in re.split(r"^image_ms \d+$", log, flags=re.M)[:-1]:
+        def timings(label):
+            return [int(ms) / 1000 for ms in re.findall(r"^\[timing\] " + label + r": (\d+)ms$", image, re.M)]
+        encode, unet, decode = timings("vae encode"), timings(r"unet step \d+"), timings("vae decode")
+        if not (encode and unet and decode):
+            raise ValueError("Missing native VAE or UNet timing in completed image")
+        runs.append(dict(encode=sum(encode), unet=sum(unet), decode=sum(decode)))
+    return runs[1:]  # Exclude warm-up, as for the image timer.
 
 
 def report(args, backend, image, mask):
@@ -91,14 +134,24 @@ def report(args, backend, image, mask):
     assert np.any(got[selected] != np.asarray(image)[selected])
     a, b = got[selected].ravel(), ref[selected].ravel()
     err = np.abs(a - b)
-    native_ms = re.findall(r"^image_ms (\d+)$", (args.dest/f"sdzig-{backend}.log").read_text(), re.M)
+    log = (args.dest/f"sdzig-{backend}.log").read_text()
+    native_ms = re.findall(r"^image_ms (\d+)$", log, re.M)
     times = dict(sdzig=[int(ms)/1000 for ms in native_ms[1:]],
                  diffusers=json.loads((args.dest/f"diffusers-{backend}.json").read_text()))
     assert all(len(t) == args.repeats for t in times.values())
     corr = np.corrcoef(a, b)[0, 1]
-    print(json.dumps(dict(backend=backend, masked_pixels=int(selected.sum()), correlation=corr,
-                          mae=err.mean(), p99=np.percentile(err, 99), max_error=err.max(),
-                          seconds=times, median={k: np.median(v) for k, v in times.items()})), flush=True)
+    result = dict(backend=backend, masked_pixels=int(selected.sum()), correlation=corr,
+                  mae=err.mean(), p99=np.percentile(err, 99), max_error=err.max(),
+                  seconds=times, median={k: np.median(v) for k, v in times.items()})
+    if args.profile_stages and backend == "4070":
+        runs = dict(sdzig=native_stages(log),
+                    diffusers=json.loads((args.dest/"diffusers-4070-stages.json").read_text()))
+        assert all(len(rows) == args.repeats for rows in runs.values())
+        result["stage_median_seconds"] = {
+            name: {k: np.median([row[k] for row in rows]) for k in ("encode", "unet", "decode")}
+            for name, rows in runs.items()
+        }
+    print(json.dumps(result), flush=True)
     assert corr > 0.999 and err.mean() < 1
 
 
@@ -112,6 +165,7 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--strength", type=float, default=1.0)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--profile-stages", action="store_true", help="Compare 4070 encode, UNet and decode times using native logs and Diffusers CUDA events.")
     args = parser.parse_args()
     args.dest.mkdir(parents=True, exist_ok=True)
     image, mask = fixtures(args.dest, args.size)

@@ -100,6 +100,16 @@ pub const UpOps = struct {
         };
     }
 };
+pub const DecoderUpWeights = extern struct {
+    blocks: [4][3]DecoderResidual,
+    up_w: [3][*]const f32,
+    up_b: [3][*]const f32,
+    norm_w: [*]const f32,
+    norm_b: [*]const f32,
+    rgb_w: [*]const f32,
+    rgb_b: [*]const f32,
+};
+const DecoderUp = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const DecoderUpWeights) callconv(.c) c_int;
 const DecoderLast = *const fn (*anyopaque, [*]const f32, [*]f32, c_int, c_int, *const [3]DecoderResidual) callconv(.c) c_int;
 
 pub const Backend = struct {
@@ -112,6 +122,7 @@ pub const Backend = struct {
     feed_forward: ?FeedForward = null,
     transformer_output: ?TransformerOutput = null,
     decoder_last: ?DecoderLast = null,
+    decoder_up: ?DecoderUp = null,
     up: ?UpOps = null,
     skips: ?SkipOps = null,
     prompt_branch: ?PromptBranch = null,
@@ -145,6 +156,7 @@ pub const Backend = struct {
             .prompt_branch = lib.lookup(PromptBranch, "sdzig_gpu_prompt_branch"),
             .resident_transformer = ResidentTransformer.load(&lib),
             .unet_residual = lib.lookup(UnetResidual, "sdzig_gpu_unet_residual"),
+            .decoder_up = lib.lookup(DecoderUp, "sdzig_gpu_decoder_up"),
             .decoder_last = lib.lookup(DecoderLast, "sdzig_gpu_decoder_last"),
             .attention = lib.lookup(Attention, "sdzig_gpu_attention"),
         };
