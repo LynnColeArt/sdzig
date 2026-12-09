@@ -137,6 +137,23 @@ fn checkGpuResidualNorm(ctx: *sd.Context) !void {
         try std.testing.expectApproxEqAbs(normalized + skip, got, 2e-4);
 }
 
+// Compare all 77 rows, including the partial final token tile. Use two
+// different prompts so the test exercises fresh activations on cached weights.
+fn checkClipEmbeddings(ctx: *sd.Context) !void {
+    const gpu = &ctx.gpu.?;
+    const dispatch = gpu.clip_projection orelse return;
+    defer gpu.clip_projection = dispatch;
+    for ([_][]const u8{ "a red biplane", "a lighthouse in fog" }) |prompt| {
+        var scratch = sd.unet.Scratch.init(ctx.allocator);
+        defer scratch.deinit();
+        gpu.clip_projection = null;
+        const host = try ctx.embedPrompt(&scratch, prompt);
+        gpu.clip_projection = dispatch;
+        const device = try ctx.embedPrompt(&scratch, prompt);
+        try std.testing.expectEqualSlices(f32, host, device);
+    }
+}
+
 fn checkGpuProjection(ctx: *sd.Context) !void {
     const gpu = ctx.gpu orelse return;
     const depth = 96;
@@ -396,6 +413,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try ctx.enableGpu(std.mem.span(args[3]));
             try checkGpuConvolution(&ctx);
             try checkGpuProjection(&ctx);
+            try checkClipEmbeddings(&ctx);
             try checkGpuAttention(&ctx, 3, 77, 40);
             try checkGpuAttention(&ctx, 1024, 1024, 80);
             try checkGpuAttention(&ctx, 2048, 2048, 40);

@@ -5,6 +5,7 @@ const InitUnetNorm = *const fn (*anyopaque, [*:0]const u8) callconv(.c) void;
 const Close = *const fn (*anyopaque) callconv(.c) void;
 const Convolve = *const fn (*anyopaque, [*]const f32, [*]const f32, ?[*]const f32, [*]f32, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) c_int;
 
+const ClipProjection = *const fn (*anyopaque, [*]const f32, [*]const f32, [*]const f32, [*]f32, c_int, c_int, c_int) callconv(.c) c_int;
 const Attention = *const fn (*anyopaque, [*]const f32, [*]const f32, [*]const f32, [*]f32, c_int, c_int, c_int, c_int, f32) callconv(.c) c_int;
 
 pub const ResidualWeights = extern struct {
@@ -141,6 +142,7 @@ pub const Backend = struct {
     handle: *anyopaque,
     close: Close,
     convolve: Convolve,
+    clip_projection: ?ClipProjection = null,
     attention: ?Attention = null,
     self_attention: ?SelfAttention = null,
     feed_forward: ?FeedForward = null,
@@ -168,7 +170,7 @@ pub const Backend = struct {
             winogradSource(64, 320, 320, "conv64") ++ winogradSource(64, 640, 320, "conv64_640_320") ++ "\n" ++ @embedFile("gpu/attention.cl") ++
             attentionTileSource("attention_tile40", 40, 4) ++ // Launch geometry used by older plugins.
             attentionTileSource("attention_32x32_d40", 40, 8) ++ attentionTileSource("attention_32x32_d80", 80, 8) ++
-            @embedFile("gpu/attention_d40.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");
+            @embedFile("gpu/attention_d40.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl") ++ "\n" ++ @embedFile("gpu/clip_projection.cl");
         const handle = open(source) orelse return error.GpuUnavailable;
         if (lib.lookup(InitUnetNorm, "sdzig_gpu_init_unet_norm")) |init_norm|
             init_norm(handle, @embedFile("gpu/unet_norm.cl"));
@@ -177,6 +179,7 @@ pub const Backend = struct {
             .handle = handle,
             .close = close,
             .convolve = convolve,
+            .clip_projection = lib.lookup(ClipProjection, "sdzig_gpu_clip_projection"),
             .self_attention = lib.lookup(SelfAttention, "sdzig_gpu_self_attention"),
             .feed_forward = lib.lookup(FeedForward, "sdzig_gpu_feed_forward"),
             .transformer_output = lib.lookup(TransformerOutput, "sdzig_gpu_transformer_output"),

@@ -45,6 +45,7 @@ typedef struct {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
+    cl_kernel clip_projection;
     cl_kernel kernel, tiled_conv, tiled_projection, pointwise64, projection64;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials, winograd_workspace;
@@ -154,6 +155,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->conv_partial) clReleaseKernel(g->conv_partial);
     if (g->conv_reduce) clReleaseKernel(g->conv_reduce);
     if (g->tiled_conv) clReleaseKernel(g->tiled_conv);
+    if (g->clip_projection) clReleaseKernel(g->clip_projection);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
     if (g->queue) clReleaseCommandQueue(g->queue);
@@ -176,6 +178,7 @@ Backend *sdzig_gpu_open(const char *source) {
         if (g->program && clBuildProgram(g->program, 1, &device, NULL, NULL, NULL) == CL_SUCCESS)
             g->kernel = clCreateKernel(g->program, "convolution", NULL);
         if (g->kernel) {
+            g->clip_projection = clCreateKernel(g->program, "clip_projection", NULL);
             g->pointwise64 = clCreateKernel(g->program, "conv1x1_64x64", NULL);
             g->projection64 = clCreateKernel(g->program, "projection_64x64", NULL);
             g->tiled_projection = clCreateKernel(g->program, "projection_32x32", NULL);
@@ -261,6 +264,40 @@ static int resource_failure(cl_int status) {
     return status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
            status == CL_OUT_OF_HOST_MEMORY || status == CL_INVALID_WORK_GROUP_SIZE ||
            status == CL_INVALID_WORK_ITEM_SIZE;
+}
+
+// Only the owning Context dispatches its immutable CLIP weights here.
+int sdzig_gpu_clip_projection(Backend *g, const float *input, const float *weights, const float *bias,
+                              float *out, int tokens, int depth, int channels) {
+    if (!g->clip_projection || tokens != 77 || (depth != 768 && depth != 3072) ||
+        (channels != 768 && channels != 3072)) return 1;
+    size_t out_bytes = (size_t)tokens * channels * sizeof(float);
+    cl_int status;
+    cl_mem output = NULL;
+    cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                              (size_t)tokens * depth * sizeof(float), (void *)input, &status);
+    if (!x) goto done;
+    cl_mem w = weight_buffer(g, weights, (size_t)channels * depth, &status);
+    if (!w) goto done;
+    cl_mem b = weight_buffer(g, bias, channels, &status);
+    if (!b) goto done;
+    output = clCreateBuffer(g->context, CL_MEM_WRITE_ONLY, out_bytes, NULL, &status);
+    if (!output) goto done;
+    cl_mem buffers[] = {x, w, b, output};
+    cl_kernel kernel = g->clip_projection;
+    status = bind_buffers(kernel, buffers, 4);
+    int dims[] = {tokens, depth, channels};
+    for (int i = 0; i < 3 && status == CL_SUCCESS; ++i)
+        status = clSetKernelArg(kernel, 4+i, sizeof(int), &dims[i]);
+    if (status != CL_SUCCESS) goto done;
+    size_t local[] = {16, 8}, global[] = {(size_t)channels/64*16, ((size_t)tokens+15)/16*8};
+    status = clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(g->queue, output, CL_TRUE, 0, out_bytes, out, 0, NULL, NULL);
+done:
+    if (output) clReleaseMemObject(output);
+    if (x) clReleaseMemObject(x);
+    return resource_failure(status) ? 1 : status;
 }
 
 static cl_int enqueue_split_conv(Backend *g, cl_mem *buffers, int side, int in_c, int out_c) {
