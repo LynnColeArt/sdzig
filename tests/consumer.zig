@@ -44,16 +44,19 @@ fn checkGpuConvolution(ctx: *sd.Context) !void {
     }
 }
 
-// Taps spaced across the input channels give an exact integer oracle for
-// both split counts, including borders, bias and reuse of the partials.
-fn checkGpuSplitConvolution(ctx: *sd.Context) !void {
+// Sparse integer taps make each output and padded border exactly checkable,
+// including Winograd input/filter transforms and all split-reduction groups.
+fn checkGpuUNetConvolutions(ctx: *sd.Context) !void {
     const gpu = ctx.gpu orelse return;
     const alloc = ctx.allocator;
-    const out_c = 1280;
-    var bias: [out_c]f32 = undefined;
+    var bias: [1280]f32 = undefined;
     for (&bias, 0..) |*v, oc| v.* = @floatFromInt(oc % 13);
-    for ([_][2]usize{ .{ 8, 1280 }, .{ 16, 1280 }, .{ 8, 2560 } }) |shape| {
-        const side, const in_c = shape;
+    const shapes = [_][3]usize{
+        .{ 8, 1280, 1280 },  .{ 16, 1280, 1280 }, .{ 8, 2560, 1280 },
+        .{ 16, 2560, 1280 }, .{ 32, 640, 640 },
+    };
+    for (shapes) |shape| {
+        const side, const in_c, const out_c = shape;
         const pixels = side * side;
         const out = try alloc.alloc(f32, out_c * pixels);
         defer alloc.free(out);
@@ -70,7 +73,7 @@ fn checkGpuSplitConvolution(ctx: *sd.Context) !void {
                 weights[(oc * in_c + ic) * 9 + oc % 9] = 1;
             }
         }
-        const rc = gpu.convolve(gpu.handle, input.ptr, weights.ptr, &bias, out.ptr, @intCast(side), @intCast(side), @intCast(in_c), out_c, 3, 1, 1, 0);
+        const rc = gpu.convolve(gpu.handle, input.ptr, weights.ptr, &bias, out.ptr, @intCast(side), @intCast(side), @intCast(in_c), @intCast(out_c), 3, 1, 1, 0);
         try std.testing.expectEqual(@as(c_int, 0), rc);
         for (0..out_c) |oc| {
             for (0..pixels) |pixel| {
@@ -490,7 +493,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
             try checkGpuFeedForward(&ctx, 19, 11);
             try checkGpuFeedForward(&ctx, 64, 32);
-            try checkGpuSplitConvolution(&ctx);
+            try checkGpuUNetConvolutions(&ctx);
         } else try checkGuidedPair(&ctx);
     }
     try std.testing.expectEqual(counts.allocated_bytes, counts.freed_bytes);

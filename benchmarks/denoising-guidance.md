@@ -116,3 +116,23 @@ Whole-image times are profiler-free medians of three warm renders per standalone
 The production build saved **548 ms per warm image (8.7%)**. The optimized native output matched the previous native render byte for byte. Against Diffusers B the masked RGB correlation remained **0.99999589**, the RGB8 mean absolute error was **0.02877**, and the 99th percentile and maximum channel errors were one and eight. All 146,880 protected pixels retained their exact source RGB.
 
 A second comparison kept the model loaded and toggled only the GEGLU kernel. After warming both paths, five pairs alternated which kernel ran first. The tiled kernel was faster in every pair. Median paired image savings were **566 ms** (range 533–698 ms). All paired renders matched the standalone output. [Individual timings](native-biplane-geglu-4070.csv)
+
+### RTX 4070 UNet 3×3 convolution shapes on B
+
+We ranked all 21 convolution shapes on the 12-step biplane by the difference in total UNet device time per image. The two largest baseline gaps were within 0.74 ms of each other. Times below are medians over three warm traces per implementation, after discarding a warmup. Native totals include every kernel in each convolution, including the Winograd transforms and split reduction. Diffusers batches the two guidance branches. [Full shape ranking and call counts](biplane-unet-conv3-4070.csv)
+
+| Input shape and channels | sdzig before | Diffusers | sdzig after | Native saving |
+| --- | ---: | ---: | ---: | ---: |
+| 32×32, 640 → 640 | 118.2 ms | 44.8 ms | 64.8 ms | 53.4 ms |
+| 16×16, 2,560 → 1,280 | 144.0 ms | 71.3 ms | 59.0 ms | 85.0 ms |
+| All UNet 3×3 convolutions | 1,134.2 ms | 732.7 ms | 994.7 ms | 139.4 ms |
+
+The 32×32 shape now uses FP32 Winograd F(2×2, 3×3). A 4×4 input patch produces four output pixels with 16 channel products per input/output channel pair, down from 36 in direct convolution. All layers share a 45 MiB device workspace. The measured 64.8 ms includes transforming the filters on each call. At 16×16 the runtime also uses its existing eight-way channel split for 2,560-channel input, reusing the existing 10 MiB reduction buffer. Other convolution shapes retain their previous dispatch.
+
+The standalone warm image median fell from 5.686 s to 5.560 s (three baseline images and four optimized images). The previous experiment measured 5.723 s for the baseline. UNet step timers summed to 4.066 s before and 3.896 s after. The fresh Diffusers FP32 CUDA median was 2.280 s. Each implementation used the B prompt, mask, feathering and seed-4069 draws. The CUDA reruns reproduced saved B exactly.
+
+Against the saved Diffusers B, masked RGB8 mean absolute error was 0.02871, correlation was 0.99999591, and the 99th-percentile and maximum channel differences were one and eight. Against the pre-optimization native output, 240 pixels changed, by at most one channel level. All 146,880 protected pixels still matched the source.
+
+To isolate the largest gap, we also timed the baseline, the 32×32 optimization alone, and both changes in one loaded context. We warmed all three variants, then ran six blocks covering every order. The 32×32 change alone saved a median **48 ms per image** within blocks (five wins, one 1 ms loss). With both changes the warm image median fell from **5.678 s to 5.486 s**. The combined path won all six blocks and saved a median **192 ms per image (3.4%)**, ranging from 104 to 239 ms. Median within-block UNet savings were **164 ms**. Each variant produced deterministic output. Both endpoint variants matched their standalone builds byte for byte. [Individual image and UNet timings](biplane-conv3-images-4070.csv)
+
+An injected allocation failure for the 45 MiB Winograd workspace exercised the direct 32×32 convolution fallback. Its render matched the split-16×16-only build byte for byte.
