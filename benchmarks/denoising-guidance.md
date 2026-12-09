@@ -197,3 +197,28 @@ For the wall-clock comparison, each of two loaded processes warmed both paths an
 Both native paths reproduced the preceding sdzig render byte for byte. Against saved Diffusers B, masked RGB correlation was **0.99999602** and mean absolute RGB8 channel error was **0.02798** across 115,264 editable pixels. The 99th-percentile error was one level and the maximum was eight. All 146,880 protected pixels matched the source exactly. Every CUDA profiling and timing run reproduced saved B byte for byte.
 
 The standalone production plugin took 5.124 s per warm image (median of three). Injecting a launch resource error for all 3,444 wide tiles exercised the previous kernels across all four layouts and reproduced the baseline bytes. The consumer test also compares CHW and token-major outputs, with and without bias, to an ascending-order FP32 reference for wide, small and partial tiles.
+
+### RTX 4070 UNet normalization and activation on B
+
+We reran the 512×512 nine-channel biplane with the saved B prompts, mask, feathering, seed-4069 CUDA draws, CFG 7.5 and 12 DPM-Solver++ steps. UNet normalization and activation took 317.9 ms across three warm OpenCL traces, compared with 49.9 ms across three warm Diffusers CUDA traces (medians of per-image totals). The native kernel names below identify where sdzig spends that time. The CUDA comparison sums event spans around the matching UNet GroupNorm, LayerNorm and SiLU modules. CUDA also ran roughly 0.9 ms of time-embedding activation work. Spatial normalization in sdzig includes the transpose into token rows.
+
+| Operation | Native calls per image | Native baseline | Diffusers |
+| --- | ---: | ---: | ---: |
+| Residual-block GroupNorm and SiLU | 1,032 | 195.6 ms | 23.3 ms |
+| Spatial transformer GroupNorm | 372 | 73.3 ms | 4.6 ms |
+| Token LayerNorm | 1,128 | 39.6 ms | 19.8 ms |
+| Output GroupNorm and SiLU | 24 | 8.4 ms | 0.7 ms |
+
+The 64×64 residual maps alone cost 108.6 ms. At 320, 640 and 960 channels their costs were 50.5, 33.1 and 25.0 ms respectively. The old kernel assigned one workgroup to each of 32 channel groups. Within each group one lane added every input in sequence for the mean and every squared deviation for the variance. The same 32 workgroups then applied the channel weights, biases and SiLU across the map.
+
+We tested three ways to handle the 696 eligible residual calls. Splitting the activation into a separate launch while preserving the original FP32 addition order reduced total residual time to 118.8 ms and reproduced the previous native render exactly. A parallel reduction with SiLU in the same kernel took 46.7 ms. The fastest trial, at 28.8 ms, used the parallel reduction and a separate activation launch. Each total includes the other 336 residual calls on the original kernel.
+
+The selected path computes the mean and then the variance of centered values, with a fixed FP32 reduction tree. It stores 32 pairs of means and inverse standard deviations in a reusable 256-byte device buffer. A second kernel distributes the affine transform and SiLU across the map. The new path uses the existing epsilon and SiLU arithmetic. It runs for 32 groups with at least 256 spatial positions and a multiple of 256 elements per group. If the optional kernels or buffer are unavailable, or a launch reports a resource failure, the existing ordered kernel handles that call.
+
+With profiling disabled, two processes each warmed both paths and ran six pairs, reversing the order between pairs. Only the residual normalization dispatch changed. Median warm image times were **5.1860 s before** and **5.0485 s after**. The optimization won all 12 pairs, saving a median **138 ms per image (2.7%)**, with a range of 36–228 ms. The UNet medians were 3.5620 s before and 3.4005 s after, with a median **152.5 ms** saving within pairs. The fresh Diffusers warm image median was 2.354 s. [Individual image and stage timings](biplane-resnorm-4070.csv)
+
+Across the 115,264 editable pixels, optimized sdzig had RGB correlation **0.99999612** and mean absolute channel error **0.02759** against saved B (baseline 0.99999602 and 0.02798). The 99th-percentile channel error was one and the maximum was eight. Relative to the previous native render, 600 pixels changed, each by at most one level per channel. All 146,880 protected pixels matched the source. All fresh Diffusers runs reproduced saved B exactly.
+
+A final three-trace profile of the production kernel source measured **29.9 ms** for residual GroupNorm and SiLU versus **195.6 ms** originally and **23.3 ms** in Diffusers. The 320-channel, 64×64 shape fell from 50.5 to 4.8 ms across its 144 calls. Total UNet normalization and activation fell from **317.9 to 152.4 ms**. Spatial transformer normalization and its transpose now have the largest remaining gap in this family at 73.7 ms native versus 4.6 ms for Diffusers GroupNorm. [Full per-shape profile](biplane-norm-shapes-4070.csv)
+
+Separate release processes each discarded one warmup and measured three images, giving medians of 5.159 s before and 5.024 s after. The release render matched the paired optimized render byte for byte. Rejecting all 696 application launches after their statistics kernels had succeeded recovered the original ordered render byte for byte.

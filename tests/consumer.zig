@@ -93,6 +93,50 @@ fn checkGpuUNetConvolutions(ctx: *sd.Context) !void {
     }
 }
 
+// Identity convolutions expose both GroupNorm/SiLU stages of a residual block.
+fn checkGpuResidualNorm(ctx: *sd.Context) !void {
+    const gpu = ctx.gpu orelse return;
+    const residual = gpu.unet_residual orelse return;
+    const channels = 64;
+    const pixels = 16 * 32;
+    var input: [channels * pixels]f32 = undefined;
+    var actual: [channels * pixels]f32 = undefined;
+    var identity = [_]f32{0} ** (channels * channels * 9);
+    const zeros = [_]f32{0} ** channels;
+    var scale: [channels]f32 = undefined;
+    var shift: [channels]f32 = undefined;
+    for (0..channels) |c| {
+        identity[(c * channels + c) * 9 + 4] = 1;
+        scale[c] = 0.5 + @as(f32, @floatFromInt(c % 5)) / 8;
+        shift[c] = @as(f32, @floatFromInt(c % 7)) / 16;
+        for (0..pixels) |pixel| {
+            // Include a constant group and variations around a nonzero mean.
+            const noise: f32 = if (c < 2) 0 else @as(f32, @floatFromInt((13 * pixel + c) % 17)) / 64;
+            input[c * pixels + pixel] = @as(f32, @floatFromInt(c / 2)) + noise;
+        }
+    }
+    const rc = residual(gpu.handle, &input, &actual, 16, 32, channels, channels, &zeros, &.{
+        .norm1_w = &scale,
+        .norm1_b = &shift,
+        .conv1_w = &identity,
+        .conv1_b = &zeros,
+        .norm2_w = &scale,
+        .norm2_b = &shift,
+        .conv2_w = &identity,
+        .conv2_b = &zeros,
+        .shortcut_w = null,
+        .shortcut_b = null,
+    });
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+    var expected = input;
+    for (0..2) |_| {
+        sd.math.groupNormInPlace(&expected, 32, channels / 32, 1e-6, &scale, &shift);
+        for (&expected) |*v| v.* = sd.math.silu(v.*);
+    }
+    for (actual, expected, input) |got, normalized, skip|
+        try std.testing.expectApproxEqAbs(normalized + skip, got, 2e-4);
+}
+
 fn checkGpuProjection(ctx: *sd.Context) !void {
     const gpu = ctx.gpu orelse return;
     const depth = 96;
@@ -503,6 +547,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try checkGpuFeedForward(&ctx, 19, 11);
             try checkGpuFeedForward(&ctx, 64, 32);
             try checkGpuUNetConvolutions(&ctx);
+            try checkGpuResidualNorm(&ctx);
         } else try checkGuidedPair(&ctx);
     }
     try std.testing.expectEqual(counts.allocated_bytes, counts.freed_bytes);

@@ -42,6 +42,8 @@ typedef struct {
     WinogradKernels winograd32, winograd64, winograd64_640_320;
     cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80, attention_block_d40;
     cl_kernel norm, add, geglu, tiled_geglu, time_add, unet_norm;
+    cl_kernel resnorm_stats, resnorm_apply;
+    cl_mem resnorm_groups;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
     Weight *weights;
     PromptKV prompt_kv[PROMPT_KV_CAPACITY];
@@ -81,6 +83,9 @@ void sdzig_gpu_close(Backend *g) {
         clReleaseMemObject(entry->device);
         free(entry);
     }
+    if (g->resnorm_groups) clReleaseMemObject(g->resnorm_groups);
+    if (g->resnorm_stats) clReleaseKernel(g->resnorm_stats);
+    if (g->resnorm_apply) clReleaseKernel(g->resnorm_apply);
     if (g->output_norm) clReleaseKernel(g->output_norm);
     if (g->resize) clReleaseKernel(g->resize);
     if (g->spatial_norm) clReleaseKernel(g->spatial_norm);
@@ -170,6 +175,11 @@ void sdzig_gpu_init_unet_norm(Backend *g, const char *source) {
     if (!program) return;
     if (clBuildProgram(program, 1, &device, "-cl-fp32-correctly-rounded-divide-sqrt", NULL, NULL) == CL_SUCCESS) {
         g->output_norm = clCreateKernel(program, "output_norm_silu", NULL);
+        g->resnorm_stats = clCreateKernel(program, "resnorm_stats", NULL);
+        g->resnorm_apply = clCreateKernel(program, "resnorm_apply_silu", NULL);
+        // All residual blocks reuse the same 32 statistic pairs on the in-order queue.
+        if (g->resnorm_stats && g->resnorm_apply)
+            g->resnorm_groups = clCreateBuffer(g->context, CL_MEM_READ_WRITE, 32*sizeof(cl_float2), NULL, NULL);
         g->unet_norm = clCreateKernel(program, "unet_norm_silu", NULL);
         g->spatial_norm = clCreateKernel(program, "spatial_norm_rows", NULL);
         g->layer_norm = clCreateKernel(program, "token_layer_norm", NULL);
@@ -597,6 +607,23 @@ done:
     return resident_status(g, status);
 }
 
+static cl_int enqueue_resnorm(Backend *g, cl_mem *buffers, int spatial, int per_group) {
+    size_t local = 256, global = 32*local;
+    cl_mem stats_args[] = {buffers[0], g->resnorm_groups};
+    cl_int status = bind_buffers(g->resnorm_stats, stats_args, 2);
+    if (status == CL_SUCCESS) status = clSetKernelArg(g->resnorm_stats, 2, sizeof(int), &per_group);
+    if (status == CL_SUCCESS)
+        status = clEnqueueNDRangeKernel(g->queue, g->resnorm_stats, 1, NULL, &global, &local, 0, NULL, NULL);
+    if (status != CL_SUCCESS) return status;
+    cl_mem apply_args[] = {buffers[0], buffers[1], buffers[2], buffers[3], g->resnorm_groups};
+    status = bind_buffers(g->resnorm_apply, apply_args, 5);
+    if (status == CL_SUCCESS) status = clSetKernelArg(g->resnorm_apply, 5, sizeof(int), &spatial);
+    if (status == CL_SUCCESS) status = clSetKernelArg(g->resnorm_apply, 6, sizeof(int), &per_group);
+    if (status != CL_SUCCESS) return status;
+    global = (size_t)32*per_group;
+    return clEnqueueNDRangeKernel(g->queue, g->resnorm_apply, 1, NULL, &global, &local, 0, NULL, NULL);
+}
+
 static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, const float *w,
                             const float *b, int channels, int spatial, int groups) {
     int per_group = (int)((size_t)channels * spatial / groups);
@@ -606,6 +633,10 @@ static cl_int resident_norm(Backend *g, cl_kernel kernel, cl_mem x, cl_mem out, 
     if (status != CL_SUCCESS) return status;
     buffers[3] = weight_buffer(g, b, channels, &status);
     if (status != CL_SUCCESS) return status;
+    if (kernel == g->unet_norm && g->resnorm_groups && groups == 32 && spatial >= 256 && per_group % 256 == 0) {
+        status = enqueue_resnorm(g, buffers, spatial, per_group);
+        if (!resource_failure(status)) return status;
+    }
     status = bind_buffers(kernel, buffers, 4);
     if (status != CL_SUCCESS) return status;
     status = clSetKernelArg(kernel, 4, sizeof(int), &spatial);

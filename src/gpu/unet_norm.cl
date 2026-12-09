@@ -1,4 +1,4 @@
-// Preserve Zig's scalar FP32 reduction order and SiLU rounding.
+// Keep the host SiLU rounding and disable contraction in normalization.
 #pragma OPENCL FP_CONTRACT OFF
 
 /* expf adapted from Zig compiler_rt (see LICENSES/Zig-MIT.txt)
@@ -98,4 +98,41 @@ __kernel void token_layer_norm(__global const float *x, __global float *out,
                              int spatial, int per_group) {
     __local float tile[256], value;
     ordered_norm(x, out, weight, bias, spatial, per_group, 1, 0, 1e-5f, tile, &value);
+}
+
+// Residual blocks have 32 independent channel groups. Compute their centered
+// variances before spreading the affine transform and SiLU over the entire map.
+__kernel void resnorm_stats(__global const float *x, __global float2 *stats, int per_group) {
+    int group = get_group_id(0), lane = get_local_id(0);
+    __global const float *values = x + (size_t)group * per_group;
+    __local float partial[256];
+    float mean = 0.f;
+    for (int pass = 0; pass < 2; ++pass) {
+        float sum = 0.f;
+        for (int i = lane; i < per_group; i += 256) {
+            float v = values[i];
+            float delta = v - mean;
+            sum += pass ? delta * delta : v;
+        }
+        partial[lane] = sum;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int stride = 128; stride; stride /= 2) {
+            if (lane < stride) partial[lane] += partial[lane + stride];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (pass == 0) mean = partial[0] / (float)per_group;
+        else if (lane == 0)
+            stats[group] = (float2)(mean, 1.f / sqrt(partial[0] / (float)per_group + 1e-6f));
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+__kernel void resnorm_apply_silu(__global const float *x, __global float *out,
+                                 __global const float *weight, __global const float *bias,
+                                 __global const float2 *stats, int spatial, int per_group) {
+    size_t i = get_global_id(0);
+    float2 s = stats[i / per_group];
+    size_t c = i / spatial;
+    float a = (x[i] - s.x) * s.y * weight[c] + bias[c];
+    out[i] = a / (1.f + zig_expf(-a));
 }
