@@ -35,7 +35,7 @@ typedef struct {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
-    cl_kernel kernel, tiled_conv, tiled_projection;
+    cl_kernel kernel, tiled_conv, tiled_projection, pointwise64, projection64;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials, winograd_workspace;
     size_t winograd_bytes;
@@ -96,6 +96,8 @@ void sdzig_gpu_close(Backend *g) {
     if (g->attention_32x32_d80) clReleaseKernel(g->attention_32x32_d80);
     if (g->tiled_attention) clReleaseKernel(g->tiled_attention);
     if (g->attention) clReleaseKernel(g->attention);
+    if (g->projection64) clReleaseKernel(g->projection64);
+    if (g->pointwise64) clReleaseKernel(g->pointwise64);
     if (g->tiled_projection) clReleaseKernel(g->tiled_projection);
     if (g->conv16_partial) clReleaseKernel(g->conv16_partial);
     if (g->conv16_reduce) clReleaseKernel(g->conv16_reduce);
@@ -129,6 +131,8 @@ Backend *sdzig_gpu_open(const char *source) {
         if (g->program && clBuildProgram(g->program, 1, &device, NULL, NULL, NULL) == CL_SUCCESS)
             g->kernel = clCreateKernel(g->program, "convolution", NULL);
         if (g->kernel) {
+            g->pointwise64 = clCreateKernel(g->program, "conv1x1_64x64", NULL);
+            g->projection64 = clCreateKernel(g->program, "projection_64x64", NULL);
             g->tiled_projection = clCreateKernel(g->program, "projection_32x32", NULL);
             g->tiled_conv = clCreateKernel(g->program, "convolution_3x3_tile", NULL);
             g->conv_partial = clCreateKernel(g->program, "convolution_8x8_partial", NULL);
@@ -285,6 +289,22 @@ static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int
     }
     int ow = conv_extent(w, k, stride, pad, end_pad);
     int pixels = ow * conv_extent(h, k, stride, pad, end_pad);
+    cl_kernel wide = layout == 0 ? g->pointwise64 : g->projection64;
+    if (wide && k == 1 && stride == 1 && pad == 0 && end_pad == 0 &&
+        pixels >= 256 && pixels % 64 == 0 && channels % 64 == 0 && in_c % 32 == 0 && layout >= 0 && layout <= 3) {
+        int args[] = {pixels, in_c, channels, use_bias, layout};
+        cl_int status = bind_buffers(wide, buffers, 4);
+        for (int i = 0; i < (layout == 0 ? 4 : 5) && status == CL_SUCCESS; ++i)
+            status = clSetKernelArg(wide, 4+i, sizeof(int), &args[i]);
+        if (status != CL_SUCCESS) return status;
+        size_t global[] = {(size_t)pixels/64*16, (size_t)channels/64*8}, local[] = {16, 8};
+        if (layout != 0) {
+            global[0] = (size_t)channels/64*16;
+            global[1] = (size_t)pixels/64*8;
+        }
+        status = clEnqueueNDRangeKernel(g->queue, wide, 2, NULL, global, local, 0, NULL, NULL);
+        if (!resource_failure(status)) return status;
+    }
     cl_kernel tile = NULL;
     size_t tile_global[2];
     int tile_args[] = {h, w, in_c, use_bias, layout};

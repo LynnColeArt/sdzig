@@ -173,3 +173,27 @@ We used the same 512×512 nine-channel inpainting fixture, mask, feathering, pro
 For image time, two processes each warmed both paths, then rendered six pairs in alternating order with profiling disabled. The diagnostic plugin switched only this shape in the same loaded context. Across all 12 pairs, the warm image medians were **5.4335 s direct** and **5.3830 s Winograd**. The median saving measured within each pair was **55 ms (1.0%)**. Winograd won 11 out of 12 pairs, ranging from a 112 ms loss to a 74 ms saving. The UNet was faster in every pair, with a median paired saving of **48 ms** (range 19–88 ms). Its pooled medians were 3.8180 s direct and 3.7665 s Winograd. The separate Diffusers FP32 CUDA image median was 2.368 s across three warm renders. [Per-image timings and RGB hashes](biplane-winograd640-320-4070.csv)
 
 The standalone production and direct plugins reproduced the corresponding paired renders byte for byte. With one warmup and three measured images in each process, the standalone medians were 5.370 s Winograd and 5.398 s direct. Rejecting the larger workspace allocation on all 48 calls also reproduced the direct render exactly.
+
+### RTX 4070 re-profile of B and 64×64 pointwise matrix tiles
+
+We repeated the nine-channel 512×512 inpaint with the B prompts, source, mask, feathering, seed-4069 CUDA draws, CFG 7.5 and 12 DPM-Solver++ steps. The previous warm image medians were 5.383 s for sdzig and 2.368 s for Diffusers. In the fresh standalone profiles, the largest stage gap was the UNet at 3.897 s native versus 2.025 s in Diffusers. Native VAE encode and decode were 524 and 647 ms versus 88 and 145 ms in Diffusers. Native stage times come from the uninstrumented process. The Diffusers stage figures are CUDA event spans from a separate render.
+
+| UNet operation family, time per image | sdzig before | Diffusers | Initial gap | sdzig after |
+| --- | ---: | ---: | ---: | ---: |
+| Linear projections and 1×1 convolutions | 651.3 ms | 366.2 ms | +285.1 ms | **407.6 ms** |
+| Normalization and activation | 319.2 ms | 50.5 ms | +268.7 ms | 318.8 ms |
+| 3×3 convolutions | 886.1 ms | 744.9 ms | +141.2 ms | 881.4 ms |
+| Attention | 745.1 ms | 657.1 ms | +88.0 ms | 747.0 ms |
+| GEGLU including its input projection | 163.0 ms | 209.0 ms | −46.0 ms | 163.1 ms |
+
+Each operation total is the median of three warm profiles, including both guidance branches. sdzig reports OpenCL kernel event durations. Diffusers reports CUDA event spans around the corresponding UNet modules, with scaled dot-product attention timed only inside the UNet. The pointwise row sums the linear and 1×1 convolution times within each render before taking the median. The native normalization kernels also cover some layout changes. These device timings explain part of the stage gap. Host work, transfers and scheduling also contribute to wall time.
+
+The first experiment shared one matrix tile between CHW and token-major inputs. It accelerated residual shortcuts but slowed several large token-major projections. The selected implementation uses separate loads for the two layouts. Both kernels compute 64 positions by 64 output channels per workgroup, accumulate in input-channel order in FP32, and use local memory without allocating a device workspace. The token-major kernel also handles both residual output layouts. Dispatch requires at least 256 positions, a multiple of 64 positions and output channels, and a multiple of 32 input channels.
+
+The two kernels together saved **243.7 ms** of UNet device time in the pointwise family. The 64×64, 640→320 1×1 shortcut fell from 36.2 to 9.1 ms per image, and the 16×16, 2,560→1,280 shortcut fell from 38.1 to 11.7 ms. The 4,096-token, 320→320 projection with token-major residual output fell from 43.2 to 17.7 ms.
+
+For the wall-clock comparison, each of two loaded processes warmed both paths and then alternated which path ran first across six pairs. Profiling was disabled. The new kernels won all 12 pairs. The warm image medians were **5.419 s before and 5.1165 s after**. Taking the difference within each pair gave **306 ms saved per image (5.6%)**, ranging from 199 to 360 ms. The UNet fell from 3.783 s to 3.5315 s, with **253 ms** median paired savings. The fresh Diffusers warm image median was **2.299 s**. [Individual image and stage timings](biplane-pointwise-4070.csv)
+
+Both native paths reproduced the preceding sdzig render byte for byte. Against saved Diffusers B, masked RGB correlation was **0.99999602** and mean absolute RGB8 channel error was **0.02798** across 115,264 editable pixels. The 99th-percentile error was one level and the maximum was eight. All 146,880 protected pixels matched the source exactly. Every CUDA profiling and timing run reproduced saved B byte for byte.
+
+The standalone production plugin took 5.124 s per warm image (median of three). Injecting a launch resource error for all 3,444 wide tiles exercised the previous kernels across all four layouts and reproduced the baseline bytes. The consumer test also compares CHW and token-major outputs, with and without bias, to an ascending-order FP32 reference for wide, small and partial tiles.

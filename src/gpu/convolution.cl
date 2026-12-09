@@ -178,3 +178,82 @@ __kernel void projection_32x32(__global const float *input, __global const float
         }
     }
 }
+
+// Multiply 64 positions by 64 output channels. Each lane accumulates four
+// adjacent positions in eight channels, preserving the input-channel FMA order.
+__kernel void conv1x1_64x64(__global const float *input, __global const float *weights,
+                              __global const float *bias, __global float *output,
+                              int pixels, int depth, int channels, int use_bias) {
+    int x = get_local_id(0), y = get_local_id(1), lane = 16*y + x;
+    int pixel_base = get_group_id(0)*64, channel_base = get_group_id(1)*64;
+    __local float4 samples[32][16];
+    __local float filters[32][65];
+    float4 sums[8] = {0};
+    for (int base = 0; base < depth; base += 32) {
+        for (int i = lane; i < 512; i += 128) {
+            int c = i / 8, k = (i % 8)*4;
+            float4 w = vload4(0, weights + (size_t)(channel_base + c)*depth + base + k);
+            for (int j = 0; j < 4; ++j) filters[k+j][c] = w[j];
+            int f = i / 16, p = i % 16;
+            samples[f][p] = vload4(0, input + (size_t)(base + f)*pixels + pixel_base + 4*p);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float4 v = samples[k][x];
+            #pragma unroll
+            for (int c = 0; c < 8; ++c)
+                sums[c] = fma((float4)filters[k][y + 8*c], v, sums[c]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    int pixel = pixel_base + 4*x;
+    for (int c = 0; c < 8; ++c) {
+        int channel = channel_base + y + 8*c;
+        float4 projected = sums[c] + (use_bias ? bias[channel] : 0.f);
+        vstore4(projected, 0, output + (size_t)channel*pixels + pixel);
+    }
+}
+
+// Token-major inputs allow contiguous depth loads for both operands.
+__kernel void projection_64x64(__global const float *input, __global const float *weights,
+                         __global const float *bias, __global float *output,
+                         int tokens, int dim, int channels, int use_bias, int layout) {
+    int x = get_local_id(0), y = get_local_id(1), lane = y * 16 + x;
+    int first_token = get_group_id(1) * 64, first_channel = get_group_id(0) * 64;
+    __local float4 rows[64][9], values[64][9];
+    float sum[8][4] = {0};
+    for (int base = 0; base < dim; base += 32) {
+        for (int i = lane; i < 64 * 8; i += 128) {
+            int row = i / 8, k = i % 8;
+            rows[row][k] = vload4(0, input + (size_t)(first_token+row)*dim + base + 4*k);
+            size_t pos = (size_t)(first_channel+row)*dim + base + 4*k;
+            values[row][k] = vload4(0, weights + pos);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float4 a = rows[y + 8*r][k];
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float4 w = values[x + 16*c][k];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        sum[r][c] = fma(w[j], a[j], sum[r][c]);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int r = 0; r < 8; ++r) {
+        int token = first_token + y + r*8;
+        for (int c = 0; c < 4; ++c) {
+            int channel = first_channel + x + c*16;
+            float projected = sum[r][c] + (use_bias ? bias[channel] : 0.f);
+            size_t i = layout == 3 ? (size_t)channel*tokens + token : (size_t)token*channels + channel;
+            output[i] = layout >= 2 ? projected + output[i] : projected;
+        }
+    }
+}

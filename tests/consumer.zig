@@ -97,27 +97,32 @@ fn checkGpuProjection(ctx: *sd.Context) !void {
     const gpu = ctx.gpu orelse return;
     const depth = 96;
     const channels = 64;
-    var input: [65 * depth]f32 = undefined;
+    var input: [257 * depth]f32 = undefined;
     var weights: [channels * depth]f32 = undefined;
     var bias: [channels]f32 = undefined;
-    var output: [65 * channels]f32 = undefined;
+    var output: [257 * channels]f32 = undefined;
     var rng = std.Random.DefaultPrng.init(1280);
     for ([_][]f32{ &input, &weights, &bias }) |data|
         for (data) |*v| {
             v.* = rng.random().float(f32) - 0.5;
         };
 
-    // Two full token tiles and a partial-tile fallback. Check every output
-    // against the same ascending-depth FP32 dot product, with and without bias.
-    for ([_]usize{ 64, 65 }) |tokens| {
+    // Cover wide tiles, smaller tiles and the partial-tile fallback in both input layouts.
+    for ([_]usize{ 64, 256, 257 }) |tokens| {
         for ([_]bool{ true, false }) |use_bias| {
-            const rc = gpu.convolve(gpu.handle, &input, &weights, if (use_bias) &bias else null, &output, 1, @intCast(tokens), depth, channels, 1, 1, 0, 1);
-            try std.testing.expectEqual(@as(c_int, 0), rc);
-            for (0..tokens) |t| {
-                for (0..channels) |c| {
-                    var sum: f32 = 0;
-                    for (0..depth) |k| sum = @mulAdd(f32, weights[c * depth + k], input[t * depth + k], sum);
-                    try std.testing.expectEqual(sum + (if (use_bias) bias[c] else 0), output[t * channels + c]);
+            for ([_]bool{ true, false }) |row_major| {
+                const rc = gpu.convolve(gpu.handle, &input, &weights, if (use_bias) &bias else null, &output, 1, @intCast(tokens), depth, channels, 1, 1, 0, @intFromBool(row_major));
+                try std.testing.expectEqual(@as(c_int, 0), rc);
+                for (0..tokens) |t| {
+                    for (0..channels) |c| {
+                        var sum: f32 = 0;
+                        for (0..depth) |k| {
+                            const i = if (row_major) t * depth + k else k * tokens + t;
+                            sum = @mulAdd(f32, weights[c * depth + k], input[i], sum);
+                        }
+                        const i = if (row_major) t * channels + c else c * tokens + t;
+                        try std.testing.expectEqual(sum + (if (use_bias) bias[c] else 0), output[i]);
+                    }
                 }
             }
         }
