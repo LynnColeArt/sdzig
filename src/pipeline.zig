@@ -223,18 +223,19 @@ pub const Context = struct {
         return self.img2img(prompt, resized, opts);
     }
 
-    /// Four-channel SD 1.5 inpainting. Mask values >= 128 select pixels to edit.
+    /// Base or dedicated nine-channel SD 1.5 inpainting. Mask values >= 128 select pixels to edit.
     pub fn inpaint(self: *Context, prompt: []const u8, rgb: []const u8, mask: []const u8, opts: Img2ImgOptions) ![]u8 {
         return self.generate(prompt, opts.generation, rgb, opts.strength, mask, null);
     }
 
-    fn encodeImage(self: *Context, rgb: []const u8, width: usize, height: usize, rng: *sampler_mod.Rng, latent: []f32) !void {
+    fn encodeImage(self: *Context, rgb: []const u8, mask: ?[]const u8, width: usize, height: usize, rng: *sampler_mod.Rng, latent: []f32) !void {
+        const start = std.Io.Timestamp.now(self.io, .real);
         var enc = vae_mod.Scratch.init(self.allocator);
         defer enc.deinit();
         const pixels = try enc.allocator().alloc(f32, rgb.len);
         const plane = width * height;
         for (0..plane) |i| for (0..3) |c| {
-            pixels[c * plane + i] = @as(f32, @floatFromInt(rgb[i * 3 + c])) / 127.5 - 1;
+            pixels[c * plane + i] = if (mask != null and mask.?[i] >= 128) 0 else @as(f32, @floatFromInt(rgb[i * 3 + c])) / 127.5 - 1;
         };
         const vw = try self.getVaeWeights();
         const moments = try enc.allocator().alloc(f32, 2 * latent.len);
@@ -245,6 +246,7 @@ pub const Context = struct {
             const stddev = @exp(0.5 * std.math.clamp(logvar, -30, 20));
             x.* = (mean + rng.nextNormal() * stddev) * vae_mod.scaling_factor;
         }
+        std.debug.print("[timing] vae encode: {d}ms\n", .{start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
     }
 
     fn generate(self: *Context, prompt: []const u8, opts: Text2ImgOptions, source: ?[]const u8, strength: f64, mask: ?[]const u8, control_input: ?ControlInput) ![]u8 {
@@ -259,6 +261,9 @@ pub const Context = struct {
             if (!std.math.isFinite(c.scale) or c.scale < 0) return error.InvalidControlScale;
             if (c.scale != 0 and self.control == null) return error.ControlNetRequired;
         }
+        const input_channels = try unetInputChannels(&self.ws);
+        const dedicated = input_channels == 9;
+        if (dedicated and mask == null) return error.InpaintMaskRequired;
         const active_steps = try denoisingSteps(opts.steps, strength);
         if (source) |rgb| {
             if (rgb.len != opts.width * opts.height * 3) return error.InvalidImageLength;
@@ -301,15 +306,19 @@ pub const Context = struct {
         // only at the encode/decode boundary (see step 5 below).
         const scaling_factor: f32 = vae_mod.scaling_factor;
         var rng = sampler_mod.Rng.init(opts.seed);
-        const x = try alloc.alloc(f32, latent_n);
+        // The first four planes are also the DDIM state. The other five
+        // planes of a dedicated inpainting input are constant across steps.
+        const model_input = try alloc.alloc(f32, input_channels * latent_h * latent_w);
+        const x = model_input[0..latent_n];
         const step_ratio = sampler_mod.num_train_timesteps / opts.steps;
-        const clean = if (source) |rgb| init: {
+        const clean = if (source != null and !(dedicated and strength == 1)) init: {
             const z = try alloc.alloc(f32, latent_n);
-            const start = std.Io.Timestamp.now(self.io, .real);
-            try self.encodeImage(rgb, opts.width, opts.height, &rng, z);
-            std.debug.print("[timing] vae encode: {d}ms\n", .{start.durationTo(std.Io.Timestamp.now(self.io, .real)).toMilliseconds()});
+            try self.encodeImage(source.?, null, opts.width, opts.height, &rng, z);
             break :init z;
         } else null;
+        // Preserve the RNG position of the subsequent masked-image posterior
+        // even when a validation run overrides scheduler noise.
+        if (debug_init_latent_load_path == null or dedicated) sampler_mod.fillNoise(&rng, x);
         if (debug_init_latent_load_path) |load_path| {
             // Validation hook: load an externally-provided init latent (raw f32,
             // length latent_n) instead of generating from the seed. Used to
@@ -318,13 +327,18 @@ pub const Context = struct {
             defer self.allocator.free(raw);
             if (raw.len != latent_n * @sizeOf(f32)) return error.InvalidLatent;
             @memcpy(std.mem.sliceAsBytes(x), raw[0 .. latent_n * @sizeOf(f32)]);
-        } else {
-            sampler_mod.fillNoise(&rng, x);
         }
-        const original_noise = if (mask != null) try alloc.dupe(f32, x) else null;
+        if (dedicated) {
+            const plane = latent_h * latent_w;
+            const mask_plane = model_input[latent_n..][0..plane];
+            fillMaskPlane(mask_plane, mask.?, opts.width);
+            try self.encodeImage(source.?, mask, opts.width, opts.height, &rng, model_input[latent_n + plane ..]);
+        }
+        const blend_mask = if (dedicated) null else mask;
+        const original_noise = if (blend_mask != null) try alloc.dupe(f32, x) else null;
         // Any selected pixel activates its 8x8 latent cell. Restore protected
         // RGB pixels after decoding, including cells that cross the mask edge.
-        const latent_mask = if (mask) |m| build: {
+        const latent_mask = if (blend_mask) |m| build: {
             const cells = try alloc.alloc(bool, latent_w * latent_h);
             @memset(cells, false);
             for (m, 0..) |v, p| if (v >= 128) {
@@ -382,7 +396,7 @@ pub const Context = struct {
             const prev_t_idx: usize = if (t_idx >= step_ratio) t_idx - step_ratio else sampler_mod.num_train_timesteps; // >= n triggers final_alpha_cumprod
             const ts = std.Io.Timestamp.now(self.io, .real);
             var input = unet_mod.UnetInput{
-                .latent = x,
+                .latent = model_input,
                 .shape = .{ .h = latent_h, .w = latent_w },
                 .timestep = @floatFromInt(t_idx),
                 .text_emb = text_emb,
@@ -547,7 +561,29 @@ pub fn loadUnetWeightsPublic(ws: *weights_mod.WeightSet, alloc: std.mem.Allocato
     return loadUnetWeightsImpl(ws, alloc);
 }
 
+// Match Diffusers' nearest-neighbor downsampling of the binary mask.
+fn fillMaskPlane(out: []f32, mask: []const u8, width: usize) void {
+    const latent_width = width / 8;
+    for (out, 0..) |*v, i| {
+        const p = i / latent_width * 8 * width + i % latent_width * 8;
+        v.* = if (mask[p] >= 128) 1 else 0;
+    }
+}
+
+fn unetInputChannels(ws: *const weights_mod.WeightSet) !usize {
+    for (ws.readers.items) |*reader| {
+        if (reader.get("conv_in.weight")) |tensor| {
+            const shape = tensor.shape;
+            if (shape.len != 4 or shape[0] != 320 or shape[2] != 3 or shape[3] != 3 or
+                (shape[1] != 4 and shape[1] != 9)) return error.UnsupportedUnetInput;
+            return @intCast(shape[1]);
+        }
+    }
+    return error.TensorNotFound;
+}
+
 fn loadEncoderWeights(ws: *weights_mod.WeightSet, alloc: std.mem.Allocator, uw_mut: *unet_mod.Weights) !void {
+    uw_mut.input_channels = try unetInputChannels(ws);
     uw_mut.conv_in_w = try ws.get("conv_in.weight");
     uw_mut.conv_in_b = try ws.get("conv_in.bias");
     uw_mut.time_linear1_w = try ws.get("time_embedding.linear_1.weight");
@@ -953,4 +989,15 @@ test "image strength selects a suffix of the full schedule" {
     try std.testing.expectEqual(4, try denoisingSteps(4, 1));
     for ([_]f64{ -0.1, 1.1, std.math.nan(f64), std.math.inf(f64) }) |s|
         try std.testing.expectError(error.InvalidStrength, denoisingSteps(4, s));
+}
+
+test "dedicated latent mask samples the top left pixel of each 8x8 cell" {
+    var mask = [_]u8{0} ** (16 * 16);
+    mask[1] = 255;
+    mask[8] = 128;
+    mask[8 * 16] = 127;
+    mask[8 * 16 + 8] = 255;
+    var out: [4]f32 = undefined;
+    fillMaskPlane(&out, &mask, 16);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1, 0, 1 }, &out);
 }

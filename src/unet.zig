@@ -110,6 +110,7 @@ pub const ResnetW = struct {
 
 /// Full UNet weight set. Flat slices; the loader asserts shapes.
 pub const Weights = struct {
+    input_channels: usize = 4,
     conv_in_w: []const f32,
     conv_in_b: []const f32,
     conv_out_w: []const f32,
@@ -154,7 +155,7 @@ pub const CrossKVCache = struct {
 
 pub const UnetInput = struct {
     shape: ?struct { h: usize, w: usize } = null,
-    latent: []const f32, // [4, h, w]
+    latent: []const f32, // [input_channels, h, w]
     timestep: f32,
     text_emb: []const f32, // [text_seq, 768]
     text_seq: usize,
@@ -737,7 +738,7 @@ fn timestepEmbedding(scratch: *Scratch, weights: *const Weights, t: f32, out: []
     }
 }
 
-/// Full UNet forward: latent [4, h, w] + timestep + text emb -> noise pred [4, h, w].
+/// Predict four noise planes from a four- or nine-plane model input, timestep and text embedding.
 pub fn forward(scratch: *Scratch, weights: *Weights, alloc: std.mem.Allocator, input: UnetInput, out: []f32) !void {
     try forwardWithCapture(scratch, weights, alloc, input, out, null);
 }
@@ -816,10 +817,13 @@ const Prefix = struct {
 
 fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []f32, cap: ?*Capture, enable_skips: bool, hint: ?[]const f32) !Prefix {
     const latent_n = input.latent.len;
-    const side = std.math.sqrt(latent_n / 4);
+    const in_c = weights.input_channels;
+    if (in_c != 4 and in_c != 9) return error.UnsupportedUnetInput;
+    const spatial = latent_n / in_c;
+    const side = std.math.sqrt(spatial);
     const h0 = if (input.shape) |shape| shape.h else side;
     const w0 = if (input.shape) |shape| shape.w else side;
-    if (h0 == 0 or w0 == 0 or latent_n % 4 != 0 or latent_n / 4 / h0 != w0 or latent_n / 4 % h0 != 0 or out.len != latent_n) return error.InvalidLatentShape;
+    if (h0 == 0 or w0 == 0 or latent_n % in_c != 0 or spatial / h0 != w0 or spatial % h0 != 0 or out.len != 4 * spatial) return error.InvalidLatentShape;
 
     const time_emb = try scratch.allocator().alloc(f32, 1280);
     try timestepEmbedding(scratch, weights, input.timestep, time_emb);
@@ -827,15 +831,15 @@ fn preparePrefix(scratch: *Scratch, weights: *Weights, input: UnetInput, out: []
     // Every residual block consumes the same activated embedding.
     for (time_emb) |*value| value.* = math.silu(value.*);
 
-    // --- conv_in: 4 -> 320 ---
+    // --- conv_in: 4 or 9 -> 320 ---
     const graph = if (enable_skips and cap == null and h0 * w0 <= 4096) SkipGraph.available() else null;
     const cur: []f32 = if (graph == null) try scratch.allocator().alloc(f32, 320 * h0 * w0) else &.{};
     var prefix: Prefix = undefined;
     prefix.graph = graph;
-    prefix.input_skip = if (graph) |g| try g.conv(input.latent.ptr, null, h0, w0, 4, 320, 1, weights.conv_in_w, weights.conv_in_b) else null;
+    prefix.input_skip = if (graph) |g| try g.conv(input.latent.ptr, null, h0, w0, in_c, 320, 1, weights.conv_in_w, weights.conv_in_b) else null;
     errdefer if (prefix.input_skip) |skip| graph.?.ops.release(skip);
     if (graph == null) {
-        const p_in = conv.ConvParams{ .in_c = 4, .out_c = 320, .k = 3, .padding = 1 };
+        const p_in = conv.ConvParams{ .in_c = in_c, .out_c = 320, .k = 3, .padding = 1 };
         conv.conv2d(p_in, input.latent, h0, w0, weights.conv_in_w, weights.conv_in_b, cur);
         if (hint) |condition| {
             if (condition.len != cur.len) return error.InvalidControlNetShape;

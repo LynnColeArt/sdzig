@@ -11,7 +11,7 @@ The Zig API and CLI expose the following workflows on CPU and OpenCL.
 | Text-to-image | Supported | `Context.text2img` generates RGB8 pixels from a prompt and initial noise. |
 | Image-to-image | Supported | `Context.img2img` encodes RGB8 input, samples its VAE posterior and runs the strength-selected suffix of the DDIM schedule. |
 | Image upscaling | Supported | `Context.upscale` enlarges RGB8 input with pixel-centered bilinear interpolation, then refines it at the output resolution with SD 1.5 img2img. |
-| Inpainting | Supported | `Context.inpaint` uses the base four-channel SD 1.5 model, a source image and a binary edit mask. Protected output pixels retain their exact source RGB values. |
+| Inpainting | Supported | `Context.inpaint` accepts the base four-channel or dedicated nine-channel SD 1.5 checkpoint, a source image and a binary edit mask. Protected output pixels retain their exact source RGB values. |
 | SD 1.5 ControlNet | Supported | `Context.control2img` conditions generation with a prepared RGB hint and a single RGB SD 1.5 ControlNet. The Canny v1.1 checkpoint is covered by the oracle test. |
 
 ## Build and generate
@@ -85,12 +85,16 @@ The CLI reads binary P6 PPM with 8-bit channels and takes the dimensions from th
 
 ```sh
 sdzig upscale /models/sd15 tokenizer.json "more detail" source.ppm large.ppm 768 512 0.35 20
-sdzig inpaint /models/sd15 tokenizer.json "red roses" source.ppm mask.pgm edit.ppm 0.75 20
+sdzig inpaint /models/sd15-inpainting /models/sd15-inpainting/tokenizer/vocab.json "red roses" source.ppm mask.pgm edit.ppm 0.75 20
 ```
 
 Both methods accept the same options as img2img. For `ctx.upscale(prompt, source, opts)`, pass an `sd.RgbImage` with the original dimensions and set the target dimensions in `opts.generation`. Strength zero returns the bilinear enlargement. Positive strength allows the model to add or change detail. This workflow uses the base SD 1.5 weights.
 
-For `ctx.inpaint(prompt, source_rgb8, mask, opts)`, supply one mask byte per source pixel (binary P5 PGM in the CLI). Values 128–255 select the edit region. Each selected pixel activates its 8×8 latent cell. After each denoising step, protected cells are restored to the source latent at the corresponding noise level. After decoding, protected RGB pixels are copied from the source. An all-white mask gives the same result as img2img.
+For `ctx.inpaint(prompt, source_rgb8, mask, opts)`, supply one mask byte per source pixel (binary P5 PGM in the CLI). Values 128–255 select the edit region. Protected RGB pixels are copied from the source after decoding. An empty mask or zero active steps returns an owned copy of the source.
+
+The UNet input weight shape selects the inpainting path automatically. With base four-channel SD 1.5, each selected pixel activates its 8×8 latent cell, and the sampler restores protected cells after each step. An all-white mask gives the same result as img2img.
+
+With the dedicated nine-channel SD 1.5 checkpoint, the UNet receives four noisy latent planes, the nearest-neighbor latent mask and four VAE planes from the masked source. Masked RGB values are zeroed after normalization. Strength one starts with pure noise. Lower strengths start from a noised encoding of the source. The same `ctx.inpaint` call and CLI command work on CPU and OpenCL.
 
 ## ControlNet
 
@@ -106,7 +110,7 @@ const controlled = try ctx.control2img(prompt, hint_rgb8, 1.0, .{
 defer allocator.free(controlled);
 ```
 
-Load one ControlNet per context from a separate Diffusers directory containing `config.json` and `diffusion_pytorch_model[.fp16].safetensors`. Pass a prepared RGB8 hint at the output dimensions. For Canny, supply a previously computed edge map with white edges on black. The runtime encodes the hint once per image and applies the model’s 12 down-block residuals and its mid-block residual at each step, including both guidance branches. Scale zero reproduces the ordinary text-to-image path. The supported architecture is the four-channel SD 1.5 UNet with an RGB ControlNet. SDXL, multiple simultaneous ControlNets, and nine-channel inpainting checkpoints require different execution paths.
+Load one ControlNet per context from a separate Diffusers directory containing `config.json` and `diffusion_pytorch_model[.fp16].safetensors`. Pass a prepared RGB8 hint at the output dimensions. For Canny, supply a previously computed edge map with white edges on black. The runtime encodes the hint once per image and applies the model’s 12 down-block residuals and its mid-block residual at each step, including both guidance branches. Scale zero reproduces the ordinary text-to-image path. The supported architecture is the four-channel SD 1.5 UNet with an RGB ControlNet.
 
 ## Verification
 
