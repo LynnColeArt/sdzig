@@ -34,7 +34,7 @@ typedef struct {
     cl_kernel kernel, tiled_conv, tiled_projection;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials;
-    cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80;
+    cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80, attention_block_d40;
     cl_kernel norm, add, geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
     Weight *weights;
@@ -71,6 +71,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->geglu) clReleaseKernel(g->geglu);
     if (g->norm) clReleaseKernel(g->norm);
     if (g->add) clReleaseKernel(g->add);
+    if (g->attention_block_d40) clReleaseKernel(g->attention_block_d40);
     if (g->attention_32x32_d40) clReleaseKernel(g->attention_32x32_d40);
     if (g->attention_32x32_d80) clReleaseKernel(g->attention_32x32_d80);
     if (g->tiled_attention) clReleaseKernel(g->tiled_attention);
@@ -113,6 +114,7 @@ Backend *sdzig_gpu_open(const char *source) {
             g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
+            g->attention_block_d40 = clCreateKernel(g->program, "attention_block_d40", NULL);
             g->attention_32x32_d40 = clCreateKernel(g->program, "attention_32x32_d40", NULL);
             g->attention_32x32_d80 = clCreateKernel(g->program, "attention_32x32_d80", NULL);
             g->norm = clCreateKernel(g->program, "decoder_norm", NULL);
@@ -277,25 +279,33 @@ done:
     return status;
 }
 
+static cl_int enqueue_attention_tile(Backend *g, cl_kernel kernel, cl_mem *buffers, int tokens,
+                                     int heads, float scale, size_t tile_queries, size_t lx, size_t ly) {
+    cl_int status = bind_buffers(kernel, buffers, 4);
+    if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(tokens), &tokens);
+    if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 5, sizeof(int), &heads);
+    if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 6, sizeof(float), &scale);
+    if (status != CL_SUCCESS) return status;
+    size_t local[] = {lx, ly}, global[] = {(size_t)tokens / tile_queries * lx, (size_t)heads * ly};
+    return clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
+}
+
 static cl_int enqueue_attention(Backend *g, cl_mem *buffers, int queries, int keys,
                                 int heads, int width, float scale) {
     SDZIG_PROFILE_ATTENTION(queries, keys, heads, width);
+    if (queries == 4096 && keys == 4096 && width == 40 && g->attention_block_d40) {
+        cl_int status = enqueue_attention_tile(g, g->attention_block_d40, buffers, keys, heads, scale, 64, 4, 16);
+        if (!resource_failure(status)) return status;
+    }
     cl_kernel kernel = NULL;
     if (queries == keys && keys % 32 == 0) {
         if (width == 40 && keys >= 2048) kernel = g->attention_32x32_d40 ? g->attention_32x32_d40 : g->tiled_attention;
         if (width == 80 && keys >= 1024) kernel = g->attention_32x32_d80;
     }
     if (kernel) {
-        cl_int status = bind_buffers(kernel, buffers, 4);
-        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 4, sizeof(int), &keys);
-        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 5, sizeof(int), &heads);
-        if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 6, sizeof(float), &scale);
-        if (status != CL_SUCCESS) return status;
-        int tile_queries = kernel == g->tiled_attention ? 16 : 32;
-        size_t local[] = {32, 4}, global[] = {(size_t)queries / tile_queries * 32, (size_t)heads * 4};
-        status = clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
-        if (status != CL_OUT_OF_RESOURCES && status != CL_INVALID_WORK_GROUP_SIZE &&
-            status != CL_INVALID_WORK_ITEM_SIZE) return status;
+        size_t tile_queries = kernel == g->tiled_attention ? 16 : 32;
+        cl_int status = enqueue_attention_tile(g, kernel, buffers, keys, heads, scale, tile_queries, 32, 4);
+        if (!resource_failure(status)) return status;
         // The row kernel fits devices with a smaller workgroup resource limit.
     }
     cl_int status = bind_buffers(g->attention, buffers, 4);

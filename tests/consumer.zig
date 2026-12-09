@@ -164,7 +164,10 @@ fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: u
             @memcpy(vh[i * width ..][0..width], &vr[head]);
         }
         // Include both sides of a query-tile boundary and the last row.
-        const sample_rows = if (queries < 33) [_]usize{ 0, 1, queries - 1 } else [_]usize{ 0, 15, 16, 31, 32, queries - 1 };
+        const sample_rows = if (queries < 65)
+            [_]usize{ 0, 1, queries - 1 }
+        else
+            [_]usize{ 0, 15, 16, 31, 32, 63, 64, queries - 1 };
         for (sample_rows) |i| {
             sd.attention.attention(1, keys, width, &q[i][head], &kh, &vh, &expected, &scores);
             for (out[i][head], expected) |actual, ref| {
@@ -342,6 +345,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try checkGpuAttention(&ctx, 3, 77, 40);
             try checkGpuAttention(&ctx, 1024, 1024, 80);
             try checkGpuAttention(&ctx, 2048, 2048, 40);
+            try checkGpuAttention(&ctx, 4096, 4096, 40);
             try checkGpuAttention(&ctx, 2049, 2049, 40);
         }
         if (args.len == 5) try checkControlNet(&ctx, std.mem.span(args[4]));

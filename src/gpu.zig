@@ -156,7 +156,7 @@ pub const Backend = struct {
         const source = comptime @embedFile("gpu/convolution.cl") ++ "\n" ++ @embedFile("gpu/attention.cl") ++
             attentionTileSource("attention_tile40", 40, 4) ++ // Launch geometry used by older plugins.
             attentionTileSource("attention_32x32_d40", 40, 8) ++ attentionTileSource("attention_32x32_d80", 80, 8) ++
-            @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");
+            @embedFile("gpu/attention_d40.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");
         const handle = open(source) orelse return error.GpuUnavailable;
         if (lib.lookup(InitUnetNorm, "sdzig_gpu_init_unet_norm")) |init_norm|
             init_norm(handle, @embedFile("gpu/unet_norm.cl"));

@@ -119,3 +119,27 @@ For the stride-one 16×16 UNet 3×3 convolution with 1,280 input and output chan
 Separate warm traces counted 112 sdzig convolutions or 56 Diffusers calls with both guidance branches batched. The new kernels spent 67.9 ms computing partial sums and 1.3 ms reducing them. For whole-image timing, we ran four processes in before/after/after/before order, each with one warm-up and five measured images. Diffusers times are medians of five warm renders. A separate single-process check kept the model loaded and alternated which path ran first in eight warm pairs. The split path was faster in all eight pairs, with median paired savings of 84.5 ms in the UNet and 105 ms per complete inpaint.
 
 On the same dedicated SD 1.5 inpainting checkpoint and matched-noise fixture (seed 73, strength 1), masked RGB correlation with Diffusers changed from 0.999999303 to **0.999999299**. RGB8 mean absolute error changed from 0.003027 to **0.003043**. Of 236,571 masked channel values, 720 differed by one level (previously 716) and the rest matched exactly. All 183,287 protected pixels matched the source exactly.
+
+## RTX 4070 UNet re-profile and 4,096-token self-attention
+
+On the eight-step eagle inpaint, attention accounted for 1.032 s of sdzig GPU time and 0.447 s in Diffusers. The largest single gap was self-attention at 4,096 queries, 4,096 keys and head width 40. It took 737.5 ms in sdzig versus 374.7 ms in Diffusers, a 362.8 ms gap. For comparison, all 3×3 convolutions together were 240.1 ms behind. The fused GEGLU kernel was at most 326.3 ms behind, using only the Diffusers projection time as a lower bound on its full GEGLU time.
+
+The new FP32 kernel computes 64 queries per workgroup, streaming 32 keys and values at a time. Each lane reuses its query and key values across a 4×8 block of dot products, then reuses probabilities and value features across a 4×10 block of outputs. It tracks the softmax maximum per query, rounds the denominator when rescaling it, and accumulates probabilities in the original key order. The tile uses 29.7 KiB of workgroup memory.
+
+| RTX 4070, eight DDIM steps | sdzig before (`0be2f3d`) | sdzig after | Diffusers FP32 |
+| --- | ---: | ---: | ---: |
+| 4,096-token self-attention, summed GPU time | 737.5 ms | **215.0 ms** | 374.7 ms |
+| All UNet attention, summed GPU time | 1.032 s | **0.507 s** | 0.447 s |
+| UNet denoising, warm median | 3.841 s | **3.288 s** | 1.454 s |
+| Complete 512×512 inpaint, warm median | 5.610 s | **5.093 s** | 1.810 s |
+
+The attention rows use separate warm traces. At 4,096 tokens, sdzig shares the first self-attention result across guidance branches and ran 72 single-branch kernels. Diffusers ran 40 calls with both branches batched. The UNet and image rows use profiler-free sdzig timing with one model kept loaded. After warming each path, a diagnostic plugin toggled only the new kernel, reversing the order in each successive pair. The new kernel was faster in all eight pairs. Median paired savings were **560 ms for the UNet** (range 381–616 ms) and **519 ms per inpaint** (range 254–676 ms). Each path's output matched its standalone build byte-for-byte. The final standalone build took 5.154, 5.122 and 5.166 s on three warm renders. Diffusers times are medians of five warm images.
+
+Both final renders matched their pre-optimization sdzig RGB8 outputs byte-for-byte. Each case uses the same source image, mask, scheduler and matched Gaussian draws in Diffusers. All 183,287 protected pixels matched the source on both renders.
+
+| Masked region against Diffusers, before and after | RGB correlation | Mean absolute error (RGB8) | 99th percentile | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| “a bronze eagle statue”, seed 73 | 0.999999299 | 0.003043 | 0 | 1 |
+| “a carved wooden owl”, seed 211 | 0.999958972 | 0.144870 | 2 | 14 |
+
+An earlier version summed the denominator independently in four lanes. It saved another 5.5 ms across eight steps, but raised mean error on the owl to 0.151849 and its maximum to 15. Keeping the original reduction order recovered all baseline pixels on both fixtures.
