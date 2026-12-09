@@ -66,6 +66,13 @@ def profile_unet(pipe, options):
     def attention_shape(query, key, value, *args, **kwargs):
         return f"attention q={query.shape[-2]} k={key.shape[-2]} width={query.shape[-1]}"
 
+    def convolution_shape(module):
+        def label(input):
+            h, w = input.shape[-2:]
+            return (f"conv3 {h}x{w} {module.in_channels}->{module.out_channels} "
+                    f"stride={module.stride[0]} pad={module.padding[0]}")
+        return label
+
     unet = pipe.unet.forward
     sdpa = timed_cuda_call(F.scaled_dot_product_attention, spans, attention_shape)
 
@@ -77,7 +84,7 @@ def profile_unet(pipe, options):
         stack.enter_context(patch.object(pipe.unet, "forward", forward))
         for name, module in pipe.unet.named_modules():
             if isinstance(module, torch.nn.Conv2d):
-                label = f"conv{module.kernel_size[0]}"
+                label = convolution_shape(module) if module.kernel_size == (3, 3) else f"conv{module.kernel_size[0]}"
             elif isinstance(module, torch.nn.Linear):
                 label = "geglu_projection" if name.endswith("ff.net.0.proj") else "linear"
             else:
@@ -85,8 +92,11 @@ def profile_unet(pipe, options):
             stack.enter_context(patch.object(module, "forward", timed_cuda_call(module.forward, spans, label)))
         pipe(**options, generator=torch.Generator(device="cuda").manual_seed(73))
     torch.cuda.synchronize()
-    return {k: dict(calls=len(v), seconds=sum(a.elapsed_time(b) for a, b in v)/1000)
-            for k, v in spans.items()}
+    results = {k: dict(calls=len(v), seconds=sum(a.elapsed_time(b) for a, b in v)/1000)
+               for k, v in spans.items()}
+    conv3 = [v for k, v in results.items() if k.startswith("conv3 ")]
+    results["conv3"] = {field: sum(v[field] for v in conv3) for field in ("calls", "seconds")}
+    return results
 
 
 def reference(args, backend, image, mask):

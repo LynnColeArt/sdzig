@@ -87,3 +87,21 @@ The first four rows are diagnostic measurements from a warm image. They sum Open
 With matched noise, masked RGB correlation against Diffusers changed from 0.99999933 to 0.99999932 and RGB8 mean absolute error from 0.00291 to 0.00295. Of 236,571 masked channel values, 699 differed by one and the rest matched exactly. All 183,287 protected pixels matched the source. Repeated warm renders and the OpenCL trace produced identical output.
 
 To reproduce the CUDA breakdown, append `--backend 4070 --profile-stages --profile-unet` to the reproduction command. This writes `diffusers-unet-ops.json` from a separate diagnostic image after the timed images. For OpenCL, build `tests/profile_opencl.c` as a shared library, pass its absolute path to the same benchmark executable, and request two images. For the second image, sum the `[opencl]` kernel events between `[timing] unet weights` and `[timing] unet step 7`. Each `[opencl-attention]` line identifies the next attention kernel's query count, key count, head count and width.
+
+## RTX 4070 UNet 3×3 convolutions
+
+The largest of 21 measured shape gaps was the stride-one 8×8 convolution with 1,280 input and output channels. Across eight steps it took 216.7 ms in sdzig and 86.1 ms in Diffusers. With only 64 output positions, the spatial tiling used at larger resolutions leaves little parallel work. Splitting the input channels into 32 groups lets the GPU compute partial sums concurrently. A second kernel combines the sums and adds the bias. Both kernels use FP32 and share a reusable 10 MiB device buffer. [Full shape ranking with call counts](inpaint-unet-conv3-4070.csv)
+
+| Across eight steps | sdzig before | sdzig after | Diffusers |
+| --- | ---: | ---: | ---: |
+| 8×8, 1,280 → 1,280, stride 1 | 216.7 ms | **43.8 ms** | 86.1 ms |
+| 8×8, 2,560 → 1,280, stride 1 | 123.2 ms | **23.5 ms** | 47.7 ms |
+| All UNet 3×3 convolutions | 1.103 s | **0.829 s** | 0.489 s |
+| UNet denoising | 3.882 s | **3.586 s** | 1.319 s |
+| Complete 512×512 inpaint | 5.466 s | **5.197 s** | 1.647 s |
+
+Enabling only the largest-gap shape gave **3.711 s** for the UNet and **5.319 s** per image over five warm renders. The shipped version also handles the second-ranked shape, which has the same output dimensions. Compared with baseline commit `ef20a9a`, UNet time fell 7.6% and image time fell 4.9%. The largest remaining convolution gap is the 16×16, 1,280 → 1,280 shape at 149.6 ms versus 82.9 ms.
+
+The baseline and shipped times are medians of ten warm images per version. Four processes ran in before/after/after/before order, with one warm-up and five measured images each. Diffusers times are medians of three warm renders. Kernel totals come from separate diagnostic images and include both the partial-sum kernel and the reduction. At the top shape, sdzig ran 176 convolutions and Diffusers ran 88 with both guidance branches batched. The `--profile-unet` report records CUDA convolution timings by input dimensions, channels, stride and padding. The OpenCL trace identifies the corresponding events with `[opencl-shape] conv`.
+
+On the matched-noise fixture, masked RGB correlation changed from 0.99999932 to **0.99999930** and RGB8 mean absolute error from 0.00295 to **0.00303**. Of 236,571 masked channel values, 716 differed from Diffusers by one level and the rest matched exactly. The 99th percentile was zero, and all 183,287 protected pixels matched the source. The traced and timed sdzig outputs were byte-identical.

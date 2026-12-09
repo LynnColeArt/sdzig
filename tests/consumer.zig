@@ -44,6 +44,46 @@ fn checkGpuConvolution(ctx: *sd.Context) !void {
     }
 }
 
+// One tap in each input-channel partition gives an exact integer oracle for
+// the split convolution, including borders, bias and reuse of the partials.
+fn checkGpuSplitConvolution(ctx: *sd.Context) !void {
+    const gpu = ctx.gpu orelse return;
+    const alloc = ctx.allocator;
+    const out_c = 1280;
+    var bias: [out_c]f32 = undefined;
+    for (&bias, 0..) |*v, oc| v.* = @floatFromInt(oc % 13);
+    const out = try alloc.alloc(f32, out_c * 64);
+    defer alloc.free(out);
+    for ([_]usize{ 1280, 2560 }) |in_c| {
+        const input = try alloc.alloc(f32, in_c * 64);
+        defer alloc.free(input);
+        const weights = try alloc.alloc(f32, out_c * in_c * 9);
+        defer alloc.free(weights);
+        for (input, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 37)) - 18);
+        @memset(weights, 0);
+        const chunk = in_c / 32;
+        for (0..out_c) |oc| {
+            for (0..32) |split| {
+                const ic = split * chunk + oc % chunk;
+                weights[(oc * in_c + ic) * 9 + oc % 9] = 1;
+            }
+        }
+        const rc = gpu.convolve(gpu.handle, input.ptr, weights.ptr, &bias, out.ptr, 8, 8, @intCast(in_c), out_c, 3, 1, 1, 0);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        for (0..out_c) |oc| {
+            for (0..64) |pixel| {
+                const y = pixel / 8 + (oc % 9) / 3;
+                const x = pixel % 8 + oc % 3;
+                var expected = bias[oc];
+                if (y > 0 and y <= 8 and x > 0 and x <= 8) {
+                    for (0..32) |split| expected += input[(split * chunk + oc % chunk) * 64 + (y - 1) * 8 + x - 1];
+                }
+                try std.testing.expectEqual(expected, out[oc * 64 + pixel]);
+            }
+        }
+    }
+}
+
 fn checkGpuProjection(ctx: *sd.Context) !void {
     const gpu = ctx.gpu orelse return;
     const depth = 96;
@@ -445,6 +485,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 for (resident, original) |a, b| try std.testing.expect(@abs(@as(i16, a) - b) <= 1);
             }
             try checkGpuFeedForward(&ctx);
+            try checkGpuSplitConvolution(&ctx);
         } else try checkGuidedPair(&ctx);
     }
     try std.testing.expectEqual(counts.allocated_bytes, counts.freed_bytes);

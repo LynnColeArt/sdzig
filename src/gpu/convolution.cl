@@ -44,17 +44,17 @@ __kernel void upsample_nearest(__global const float *input, __global float *out,
 // An 8x8 workgroup produces an 8x8 spatial tile in 32 output channels.
 // Four input channels and their one-pixel border fit in a 4x10x10 patch.
 // Each lane keeps four output channels and eight rows in registers.
-__kernel void convolution_3x3_tile(__global const float *input, __global const float *weights,
-                                   __global const float *bias, __global float *output,
-                                   int height, int width, int in_channels) {
+inline void conv3_tile_channels(__global const float *input, __global const float *weights,
+                                __global const float *bias, __global float *output,
+                                int height, int width, int in_channels, int begin, int end,
+                                __local float *patch, __local float *filters) {
     int x = get_local_id(0), y = get_local_id(1), lane = 8*y + x;
     int tile_x = (get_group_id(0) % (width/8)) * 8;
     int tile_y = (get_group_id(0) / (width/8)) * 8;
     int first_out = get_group_id(1) * 32;
-    __local float patch[4*10*10], filters[32*36];
     float sum[4][8] = {0};
 
-    for (int first_in = 0; first_in < in_channels; first_in += 4) {
+    for (int first_in = begin; first_in < end; first_in += 4) {
         for (int i = lane; i < 4*10*10; i += 64) {
             int ix = tile_x + i%10 - 1, iy = tile_y + (i/10)%10 - 1;
             patch[i] = (uint)ix < (uint)width && (uint)iy < (uint)height
@@ -83,8 +83,34 @@ __kernel void convolution_3x3_tile(__global const float *input, __global const f
     for (int c = 0; c < 4; ++c) {
         size_t channel = first_out + y + 8*c;
         for (int row = 0; row < 8; ++row)
-            output[(channel*height + tile_y + row)*width + tile_x + x] = sum[c][row] + bias[channel];
+            output[(channel*height + tile_y + row)*width + tile_x + x] = sum[c][row] + (bias ? bias[channel] : 0.f);
     }
+}
+
+__kernel void convolution_3x3_tile(__global const float *input, __global const float *weights,
+                                   __global const float *bias, __global float *output,
+                                   int height, int width, int in_channels) {
+    __local float patch[4*10*10], filters[32*36];
+    conv3_tile_channels(input, weights, bias, output, height, width, in_channels, 0, in_channels, patch, filters);
+}
+
+// An entire 8x8 feature map occupies one spatial tile. Use the third grid
+// dimension to distribute its deep channel reduction across more workgroups.
+__kernel void convolution_8x8_partial(__global const float *input, __global const float *weights,
+                                      __global float *partials, int in_channels) {
+    int split = get_group_id(2), chunk = in_channels / get_num_groups(2);
+    size_t plane = get_num_groups(1) * 32 * 64;
+    __local float patch[4*10*10], filters[32*36];
+    conv3_tile_channels(input, weights, 0, partials + split*plane, 8, 8, in_channels,
+                        split*chunk, (split+1)*chunk, patch, filters);
+}
+
+__kernel void convolution_8x8_reduce(__global const float *partials, __global const float *bias,
+                                     __global float *output, int splits) {
+    size_t i = get_global_id(0), plane = get_global_size(0);
+    float sum = 0;
+    for (int split = 0; split < splits; ++split) sum += partials[split*plane + i];
+    output[i] = sum + bias[i/64];
 }
 
 // An 8x8 workgroup multiplies 32 token rows by 32 output-channel rows.

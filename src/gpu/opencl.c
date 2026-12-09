@@ -32,6 +32,8 @@ typedef struct {
     cl_command_queue queue;
     cl_program program;
     cl_kernel kernel, tiled_conv, tiled_projection;
+    cl_kernel conv_partial, conv_reduce;
+    cl_mem conv_partials;
     cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80;
     cl_kernel norm, add, geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
@@ -74,6 +76,9 @@ void sdzig_gpu_close(Backend *g) {
     if (g->tiled_attention) clReleaseKernel(g->tiled_attention);
     if (g->attention) clReleaseKernel(g->attention);
     if (g->tiled_projection) clReleaseKernel(g->tiled_projection);
+    if (g->conv_partials) clReleaseMemObject(g->conv_partials);
+    if (g->conv_partial) clReleaseKernel(g->conv_partial);
+    if (g->conv_reduce) clReleaseKernel(g->conv_reduce);
     if (g->tiled_conv) clReleaseKernel(g->tiled_conv);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
@@ -99,6 +104,8 @@ Backend *sdzig_gpu_open(const char *source) {
         if (g->kernel) {
             g->tiled_projection = clCreateKernel(g->program, "projection_32x32", NULL);
             g->tiled_conv = clCreateKernel(g->program, "convolution_3x3_tile", NULL);
+            g->conv_partial = clCreateKernel(g->program, "convolution_8x8_partial", NULL);
+            g->conv_reduce = clCreateKernel(g->program, "convolution_8x8_reduce", NULL);
             g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
@@ -160,9 +167,44 @@ static int conv_extent(int size, int kernel, int stride, int pad, int end_pad) {
     return (size + pad + end_pad - kernel) / stride + 1;
 }
 
+static int resource_failure(cl_int status) {
+    return status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
+           status == CL_OUT_OF_HOST_MEMORY || status == CL_INVALID_WORK_GROUP_SIZE ||
+           status == CL_INVALID_WORK_ITEM_SIZE;
+}
+
+static cl_int enqueue_split_conv8(Backend *g, cl_mem *buffers, int in_c, int out_c) {
+    const int splits = 32;
+    size_t plane = (size_t)64*out_c;
+    cl_int status;
+    // Both selected shapes produce the same output. One in-order queue per
+    // Context can reuse this scratch immediately after enqueuing the reduction.
+    if (!g->conv_partials) {
+        g->conv_partials = clCreateBuffer(g->context, CL_MEM_READ_WRITE, splits*plane*sizeof(float), NULL, &status);
+        if (!g->conv_partials) return status;
+    }
+    cl_mem partial_args[] = {buffers[0], buffers[1], g->conv_partials};
+    cl_mem reduce_args[] = {g->conv_partials, buffers[2], buffers[3]};
+    status = bind_buffers(g->conv_partial, partial_args, 3);
+    if (status == CL_SUCCESS) status = clSetKernelArg(g->conv_partial, 3, sizeof(in_c), &in_c);
+    if (status == CL_SUCCESS) status = bind_buffers(g->conv_reduce, reduce_args, 3);
+    if (status == CL_SUCCESS) status = clSetKernelArg(g->conv_reduce, 3, sizeof(splits), &splits);
+    if (status != CL_SUCCESS) return status;
+    size_t local[] = {8, 8, 1}, global[] = {8, (size_t)out_c/32*8, splits};
+    status = clEnqueueNDRangeKernel(g->queue, g->conv_partial, 3, NULL, global, local, 0, NULL, NULL);
+    if (status != CL_SUCCESS) return status;
+    return clEnqueueNDRangeKernel(g->queue, g->conv_reduce, 1, NULL, &plane, NULL, 0, NULL, NULL);
+}
+
 static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int in_c,
                                   int channels, int k, int stride, int pad, int end_pad, int use_bias, int layout) {
     SDZIG_PROFILE_SHAPE("conv", h, w, in_c, channels, k, stride, pad, layout);
+    if (g->conv_partial && g->conv_reduce && h == 8 && w == 8 && channels == 1280 &&
+        (in_c == 1280 || in_c == 2560) && k == 3 && stride == 1 && pad == 1 && end_pad == 1 && use_bias && layout == 0) {
+        cl_int status = enqueue_split_conv8(g, buffers, in_c, channels);
+        if (!resource_failure(status)) return status;
+        // The generic kernel can run without the partial-sum buffer.
+    }
     int ow = conv_extent(w, k, stride, pad, end_pad);
     int pixels = ow * conv_extent(h, k, stride, pad, end_pad);
     cl_kernel tile = NULL;
@@ -314,9 +356,7 @@ static cl_int resident_conv(Backend *g, cl_mem x, cl_mem out, const float *w,
 // After a resource failure, drain any submitted work before retrying through
 // the operation-by-operation path with a smaller live set.
 static cl_int resident_status(Backend *g, cl_int status) {
-    if (status == CL_MEM_OBJECT_ALLOCATION_FAILURE || status == CL_OUT_OF_RESOURCES ||
-        status == CL_OUT_OF_HOST_MEMORY || status == CL_INVALID_WORK_GROUP_SIZE ||
-        status == CL_INVALID_WORK_ITEM_SIZE) {
+    if (resource_failure(status)) {
         clear_prompts(g);
         if (clFinish(g->queue) == CL_SUCCESS) return 1;
     }
