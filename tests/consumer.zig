@@ -53,7 +53,7 @@ fn checkGpuUNetConvolutions(ctx: *sd.Context) !void {
     for (&bias, 0..) |*v, oc| v.* = @floatFromInt(oc % 13);
     const shapes = [_][3]usize{
         .{ 8, 1280, 1280 },  .{ 16, 1280, 1280 }, .{ 8, 2560, 1280 },
-        .{ 16, 2560, 1280 }, .{ 32, 640, 640 },
+        .{ 16, 2560, 1280 }, .{ 32, 640, 640 },   .{ 64, 320, 320 },
     };
     for (shapes) |shape| {
         const side, const in_c, const out_c = shape;
@@ -66,11 +66,14 @@ fn checkGpuUNetConvolutions(ctx: *sd.Context) !void {
         defer alloc.free(weights);
         for (input, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 37)) - 18);
         @memset(weights, 0);
+        // Two F(4) filter axes divide by three. A tap divisible by nine
+        // keeps every transformed coefficient exactly representable.
+        const tap: f32 = if (side == 64) 9 else 1;
         const chunk = in_c / 32;
         for (0..out_c) |oc| {
             for (0..32) |split| {
                 const ic = split * chunk + oc % chunk;
-                weights[(oc * in_c + ic) * 9 + oc % 9] = 1;
+                weights[(oc * in_c + ic) * 9 + oc % 9] = tap;
             }
         }
         const rc = gpu.convolve(gpu.handle, input.ptr, weights.ptr, &bias, out.ptr, @intCast(side), @intCast(side), @intCast(in_c), @intCast(out_c), 3, 1, 1, 0);
@@ -81,7 +84,7 @@ fn checkGpuUNetConvolutions(ctx: *sd.Context) !void {
                 const x = pixel % side + oc % 3;
                 var expected = bias[oc];
                 if (y > 0 and y <= side and x > 0 and x <= side) {
-                    for (0..32) |split| expected += input[(split * chunk + oc % chunk) * pixels + (y - 1) * side + x - 1];
+                    for (0..32) |split| expected += tap * input[(split * chunk + oc % chunk) * pixels + (y - 1) * side + x - 1];
                 }
                 try std.testing.expectEqual(expected, out[oc * pixels + pixel]);
             }

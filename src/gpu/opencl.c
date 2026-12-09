@@ -28,13 +28,17 @@ typedef struct {
 } PromptKV;
 
 typedef struct {
+    cl_kernel weights, input, product, output;
+} WinogradKernels;
+
+typedef struct {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
     cl_kernel kernel, tiled_conv, tiled_projection;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials, winograd_workspace;
-    cl_kernel winograd_weights, winograd_input, winograd_product, winograd_output;
+    WinogradKernels winograd32, winograd64;
     cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80, attention_block_d40;
     cl_kernel norm, add, geglu, tiled_geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
@@ -52,6 +56,13 @@ static void release_prompt(PromptKV *pair) {
 static void clear_prompts(Backend *g) {
     for (int i = 0; i < PROMPT_KV_CAPACITY; ++i) release_prompt(&g->prompt_kv[i]);
     g->prompt_clock = 0;
+}
+
+static void release_winograd(WinogradKernels kernels) {
+    if (kernels.weights) clReleaseKernel(kernels.weights);
+    if (kernels.input) clReleaseKernel(kernels.input);
+    if (kernels.product) clReleaseKernel(kernels.product);
+    if (kernels.output) clReleaseKernel(kernels.output);
 }
 
 void sdzig_gpu_close(Backend *g) {
@@ -81,10 +92,8 @@ void sdzig_gpu_close(Backend *g) {
     if (g->tiled_projection) clReleaseKernel(g->tiled_projection);
     if (g->conv16_partial) clReleaseKernel(g->conv16_partial);
     if (g->conv16_reduce) clReleaseKernel(g->conv16_reduce);
-    if (g->winograd_weights) clReleaseKernel(g->winograd_weights);
-    if (g->winograd_input) clReleaseKernel(g->winograd_input);
-    if (g->winograd_product) clReleaseKernel(g->winograd_product);
-    if (g->winograd_output) clReleaseKernel(g->winograd_output);
+    release_winograd(g->winograd32);
+    release_winograd(g->winograd64);
     if (g->winograd_workspace) clReleaseMemObject(g->winograd_workspace);
     if (g->conv_partials) clReleaseMemObject(g->conv_partials);
     if (g->conv_partial) clReleaseKernel(g->conv_partial);
@@ -118,10 +127,14 @@ Backend *sdzig_gpu_open(const char *source) {
             g->conv_reduce = clCreateKernel(g->program, "convolution_8x8_reduce", NULL);
             g->conv16_partial = clCreateKernel(g->program, "convolution_16x16_partial", NULL);
             g->conv16_reduce = clCreateKernel(g->program, "convolution_16x16_reduce", NULL);
-            g->winograd_weights = clCreateKernel(g->program, "conv32_transform_weights", NULL);
-            g->winograd_input = clCreateKernel(g->program, "conv32_transform_input", NULL);
-            g->winograd_product = clCreateKernel(g->program, "conv32_multiply", NULL);
-            g->winograd_output = clCreateKernel(g->program, "conv32_inverse", NULL);
+            g->winograd32.weights = clCreateKernel(g->program, "conv32_transform_weights", NULL);
+            g->winograd32.input = clCreateKernel(g->program, "conv32_transform_input", NULL);
+            g->winograd32.product = clCreateKernel(g->program, "conv32_multiply", NULL);
+            g->winograd32.output = clCreateKernel(g->program, "conv32_inverse", NULL);
+            g->winograd64.weights = clCreateKernel(g->program, "conv64_transform_weights", NULL);
+            g->winograd64.input = clCreateKernel(g->program, "conv64_transform_input", NULL);
+            g->winograd64.product = clCreateKernel(g->program, "conv64_multiply", NULL);
+            g->winograd64.output = clCreateKernel(g->program, "conv64_inverse", NULL);
             g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
@@ -217,9 +230,11 @@ static cl_int enqueue_split_conv(Backend *g, cl_mem *buffers, int side, int in_c
     return clEnqueueNDRangeKernel(g->queue, reduce, 1, NULL, &plane, NULL, 0, NULL, NULL);
 }
 
-// Winograd F(2x2,3x3) on the 32x32, 640-channel UNet layers. Reuse one
-// 45 MiB workspace for all layers and both branches on the in-order queue.
-static cl_int enqueue_winograd32(Backend *g, cl_mem *buffers) {
+// Both shapes have 256 tiles. The shared 45 MiB workspace fits the larger
+// of the two requirements (32x32 F(2) needs 45 MiB, 64x64 F(4) 36.56 MiB).
+static cl_int enqueue_winograd(Backend *g, WinogradKernels kernels, int channels, cl_mem *buffers) {
+    const size_t tile_count = 256;
+    size_t filters = (size_t)channels*channels, tiles = channels*tile_count;
     cl_int status;
     if (!g->winograd_workspace) {
         size_t floats = 16*640*640 + 2*16*640*256;
@@ -229,29 +244,30 @@ static cl_int enqueue_winograd32(Backend *g, cl_mem *buffers) {
     cl_mem weight_args[] = {buffers[1], g->winograd_workspace};
     cl_mem input_args[] = {buffers[0], g->winograd_workspace};
     cl_mem output_args[] = {g->winograd_workspace, buffers[2], buffers[3]};
-    status = bind_buffers(g->winograd_weights, weight_args, 2);
-    if (status == CL_SUCCESS) status = bind_buffers(g->winograd_input, input_args, 2);
-    if (status == CL_SUCCESS) status = bind_buffers(g->winograd_product, &g->winograd_workspace, 1);
-    if (status == CL_SUCCESS) status = bind_buffers(g->winograd_output, output_args, 3);
+    status = bind_buffers(kernels.weights, weight_args, 2);
+    if (status == CL_SUCCESS) status = bind_buffers(kernels.input, input_args, 2);
+    if (status == CL_SUCCESS) status = bind_buffers(kernels.product, &g->winograd_workspace, 1);
+    if (status == CL_SUCCESS) status = bind_buffers(kernels.output, output_args, 3);
     if (status != CL_SUCCESS) return status;
 
-    size_t filters = 640*640, tiles = 640*256;
-    size_t local[] = {16, 8, 1}, global[] = {4*16, 10*8, 16};
-    status = clEnqueueNDRangeKernel(g->queue, g->winograd_weights, 1, NULL, &filters, NULL, 0, NULL, NULL);
-    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, g->winograd_input, 1, NULL, &tiles, NULL, 0, NULL, NULL);
-    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, g->winograd_product, 3, NULL, global, local, 0, NULL, NULL);
-    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, g->winograd_output, 1, NULL, &tiles, NULL, 0, NULL, NULL);
+    size_t local[] = {16, 8, 1}, global[] = {tile_count/64*16, (size_t)channels/64*8, channels == 320 ? 36 : 16};
+    status = clEnqueueNDRangeKernel(g->queue, kernels.weights, 1, NULL, &filters, NULL, 0, NULL, NULL);
+    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.input, 1, NULL, &tiles, NULL, 0, NULL, NULL);
+    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.product, 3, NULL, global, local, 0, NULL, NULL);
+    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.output, 1, NULL, &tiles, NULL, 0, NULL, NULL);
     return status;
 }
 
 static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int in_c,
                                   int channels, int k, int stride, int pad, int end_pad, int use_bias, int layout) {
     SDZIG_PROFILE_SHAPE("conv", h, w, in_c, channels, k, stride, pad, layout);
-    if (h == 32 && w == 32 && in_c == 640 && channels == 640 && k == 3 && stride == 1 &&
-        pad == 1 && end_pad == 1 && use_bias && layout == 0 && g->winograd_weights &&
-        g->winograd_input && g->winograd_product && g->winograd_output) {
-        cl_int status = enqueue_winograd32(g, buffers);
-        if (!resource_failure(status)) return status;
+    if (h == w && channels == in_c && k == 3 && stride == 1 && pad == 1 && end_pad == 1 && use_bias && layout == 0 &&
+        ((h == 32 && channels == 640) || (h == 64 && channels == 320))) {
+        WinogradKernels kernels = h == 32 ? g->winograd32 : g->winograd64;
+        if (kernels.weights && kernels.input && kernels.product && kernels.output) {
+            cl_int status = enqueue_winograd(g, kernels, channels, buffers);
+            if (!resource_failure(status)) return status;
+        }
     }
     int split8 = h == 8 && w == 8 && (in_c == 1280 || in_c == 2560) && g->conv_partial && g->conv_reduce;
     int split16 = h == 16 && w == 16 && (in_c == 1280 || in_c == 2560) && g->conv16_partial && g->conv16_reduce;

@@ -136,3 +136,22 @@ Against the saved Diffusers B, masked RGB8 mean absolute error was 0.02871, corr
 To isolate the largest gap, we also timed the baseline, the 32×32 optimization alone, and both changes in one loaded context. We warmed all three variants, then ran six blocks covering every order. The 32×32 change alone saved a median **48 ms per image** within blocks (five wins, one 1 ms loss). With both changes the warm image median fell from **5.678 s to 5.486 s**. The combined path won all six blocks and saved a median **192 ms per image (3.4%)**, ranging from 104 to 239 ms. Median within-block UNet savings were **164 ms**. Each variant produced deterministic output. Both endpoint variants matched their standalone builds byte for byte. [Individual image and UNet timings](biplane-conv3-images-4070.csv)
 
 An injected allocation failure for the 45 MiB Winograd workspace exercised the direct 32×32 convolution fallback. Its render matched the split-16×16-only build byte for byte.
+
+### RTX 4070 Winograd on the 64×64, 320→320 convolution
+
+On the same 12-step B fixture, the direct 3×3 convolution took 107.0 ms across all 144 native calls. We tried 2×2 and 4×4 Winograd output tiles and selected the faster 4×4 variant. It uses a 6×6 patch to compute sixteen output pixels with 36 channel products per input/output channel pair. Its 36.56 MiB of temporary data fits in the existing 45 MiB device workspace. The product kernel is also used by the 32×32 convolution, with the channel count and workspace offsets specialized for each shape.
+
+| FP32 implementation | Device time per image for this shape |
+| --- | ---: |
+| sdzig direct convolution | 107.0 ms |
+| sdzig Winograd F(2×2, 3×3) trial | 58.6 ms |
+| sdzig Winograd F(4×4, 3×3), production | **37.8 ms** |
+| Diffusers CUDA, both guidance branches batched | 47.6 ms |
+
+Each value is the median of three warm traces with one prior warmup. The Diffusers total covers 84 batched calls. sdzig shares the guidance prefix. The production total includes filter and input transforms, the 36 matrix products and the inverse transform with bias. Their respective median event sums were 4.2, 4.5, 26.9 and 2.2 ms. Winograd saved 69.2 ms of native device time for this shape and finished 9.8 ms ahead of Diffusers on it.
+
+Against saved Diffusers B, the production render had masked RGB correlation **0.99999603** and mean absolute RGB8 error **0.02800** (previously 0.02871). The 99th percentile was one level and the maximum was eight. All 146,880 protected pixels matched the source. Against the previous native render, 341 pixels changed, by at most one channel level. The fresh Diffusers runs reproduced B byte for byte.
+
+For image timing, a diagnostic plugin switched only the 64×64 dispatch in one loaded context. Each process warmed both paths, then reversed the order in successive pairs. Twelve complete pairs across three processes gave median image times of **5.573 s direct** and **5.530 s Winograd**. The median difference within a pair was **27 ms saved (0.5%)**. Winograd won eight pairs, with differences ranging from a 130 ms loss to a 257 ms saving. Median paired UNet savings were 33 ms. The earlier 5.486 s baseline and today's 5.530 s result came from different timing sessions. The shape-level win is more consistent than the full-image timing. [Per-image and UNet timings](biplane-winograd64-4070.csv)
+
+A final standalone check ran four warm renders per plugin with no build or profiling job running. The release path took 5.480 s versus 5.554 s for direct convolution. Earlier separate-process measurements, during the build and test sequence, gave 5.580 s and 5.485 s respectively. The alternating comparison above is the primary estimate. Complete measured pairs from an interrupted first process were retained, then the remaining pairs ran in two freshly warmed processes. All repeated images matched byte for byte within each variant. Injecting a resource error at all 144 inverse-transform launches recovered the direct-convolution output exactly.
