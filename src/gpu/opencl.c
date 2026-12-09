@@ -38,7 +38,8 @@ typedef struct {
     cl_kernel kernel, tiled_conv, tiled_projection;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
     cl_mem conv_partials, winograd_workspace;
-    WinogradKernels winograd32, winograd64;
+    size_t winograd_bytes;
+    WinogradKernels winograd32, winograd64, winograd64_640_320;
     cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80, attention_block_d40;
     cl_kernel norm, add, geglu, tiled_geglu, time_add, unet_norm;
     cl_kernel spatial_norm, layer_norm, output_norm, resize;
@@ -57,6 +58,12 @@ static void clear_prompts(Backend *g) {
     for (int i = 0; i < PROMPT_KV_CAPACITY; ++i) release_prompt(&g->prompt_kv[i]);
     g->prompt_clock = 0;
 }
+
+#define WINOGRAD_KERNELS(program, prefix) ((WinogradKernels){ \
+    .weights = clCreateKernel(program, prefix "_transform_weights", NULL), \
+    .input = clCreateKernel(program, prefix "_transform_input", NULL), \
+    .product = clCreateKernel(program, prefix "_multiply", NULL), \
+    .output = clCreateKernel(program, prefix "_inverse", NULL) })
 
 static void release_winograd(WinogradKernels kernels) {
     if (kernels.weights) clReleaseKernel(kernels.weights);
@@ -94,6 +101,7 @@ void sdzig_gpu_close(Backend *g) {
     if (g->conv16_reduce) clReleaseKernel(g->conv16_reduce);
     release_winograd(g->winograd32);
     release_winograd(g->winograd64);
+    release_winograd(g->winograd64_640_320);
     if (g->winograd_workspace) clReleaseMemObject(g->winograd_workspace);
     if (g->conv_partials) clReleaseMemObject(g->conv_partials);
     if (g->conv_partial) clReleaseKernel(g->conv_partial);
@@ -127,14 +135,9 @@ Backend *sdzig_gpu_open(const char *source) {
             g->conv_reduce = clCreateKernel(g->program, "convolution_8x8_reduce", NULL);
             g->conv16_partial = clCreateKernel(g->program, "convolution_16x16_partial", NULL);
             g->conv16_reduce = clCreateKernel(g->program, "convolution_16x16_reduce", NULL);
-            g->winograd32.weights = clCreateKernel(g->program, "conv32_transform_weights", NULL);
-            g->winograd32.input = clCreateKernel(g->program, "conv32_transform_input", NULL);
-            g->winograd32.product = clCreateKernel(g->program, "conv32_multiply", NULL);
-            g->winograd32.output = clCreateKernel(g->program, "conv32_inverse", NULL);
-            g->winograd64.weights = clCreateKernel(g->program, "conv64_transform_weights", NULL);
-            g->winograd64.input = clCreateKernel(g->program, "conv64_transform_input", NULL);
-            g->winograd64.product = clCreateKernel(g->program, "conv64_multiply", NULL);
-            g->winograd64.output = clCreateKernel(g->program, "conv64_inverse", NULL);
+            g->winograd32 = WINOGRAD_KERNELS(g->program, "conv32");
+            g->winograd64 = WINOGRAD_KERNELS(g->program, "conv64");
+            g->winograd64_640_320 = WINOGRAD_KERNELS(g->program, "conv64_640_320");
             g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
@@ -230,16 +233,19 @@ static cl_int enqueue_split_conv(Backend *g, cl_mem *buffers, int side, int in_c
     return clEnqueueNDRangeKernel(g->queue, reduce, 1, NULL, &plane, NULL, 0, NULL, NULL);
 }
 
-// Both shapes have 256 tiles. The shared 45 MiB workspace fits the larger
-// of the two requirements (32x32 F(2) needs 45 MiB, 64x64 F(4) 36.56 MiB).
-static cl_int enqueue_winograd(Backend *g, WinogradKernels kernels, int channels, cl_mem *buffers) {
-    const size_t tile_count = 256;
-    size_t filters = (size_t)channels*channels, tiles = channels*tile_count;
+// All three shapes share one workspace on the in-order queue. Keep the
+// existing buffer usable if the larger convolution cannot grow it.
+static cl_int enqueue_winograd(Backend *g, WinogradKernels kernels, int in_c, int out_c, cl_mem *buffers) {
+    const size_t tile_count = 256, coordinates = out_c == 320 ? 36 : 16;
+    size_t filters = (size_t)in_c*out_c, inputs = in_c*tile_count, outputs = out_c*tile_count;
+    size_t bytes = coordinates*(filters + inputs + outputs)*sizeof(float);
     cl_int status;
-    if (!g->winograd_workspace) {
-        size_t floats = 16*640*640 + 2*16*640*256;
-        g->winograd_workspace = clCreateBuffer(g->context, CL_MEM_READ_WRITE, floats*sizeof(float), NULL, &status);
-        if (!g->winograd_workspace) return status;
+    if (g->winograd_bytes < bytes) {
+        cl_mem workspace = clCreateBuffer(g->context, CL_MEM_READ_WRITE, bytes, NULL, &status);
+        if (!workspace) return status;
+        if (g->winograd_workspace) clReleaseMemObject(g->winograd_workspace);
+        g->winograd_workspace = workspace;
+        g->winograd_bytes = bytes;
     }
     cl_mem weight_args[] = {buffers[1], g->winograd_workspace};
     cl_mem input_args[] = {buffers[0], g->winograd_workspace};
@@ -250,22 +256,23 @@ static cl_int enqueue_winograd(Backend *g, WinogradKernels kernels, int channels
     if (status == CL_SUCCESS) status = bind_buffers(kernels.output, output_args, 3);
     if (status != CL_SUCCESS) return status;
 
-    size_t local[] = {16, 8, 1}, global[] = {tile_count/64*16, (size_t)channels/64*8, channels == 320 ? 36 : 16};
+    size_t local[] = {16, 8, 1}, global[] = {tile_count/64*16, (size_t)out_c/64*8, coordinates};
     status = clEnqueueNDRangeKernel(g->queue, kernels.weights, 1, NULL, &filters, NULL, 0, NULL, NULL);
-    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.input, 1, NULL, &tiles, NULL, 0, NULL, NULL);
+    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.input, 1, NULL, &inputs, NULL, 0, NULL, NULL);
     if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.product, 3, NULL, global, local, 0, NULL, NULL);
-    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.output, 1, NULL, &tiles, NULL, 0, NULL, NULL);
+    if (status == CL_SUCCESS) status = clEnqueueNDRangeKernel(g->queue, kernels.output, 1, NULL, &outputs, NULL, 0, NULL, NULL);
     return status;
 }
 
 static cl_int enqueue_convolution(Backend *g, cl_mem *buffers, int h, int w, int in_c,
                                   int channels, int k, int stride, int pad, int end_pad, int use_bias, int layout) {
     SDZIG_PROFILE_SHAPE("conv", h, w, in_c, channels, k, stride, pad, layout);
-    if (h == w && channels == in_c && k == 3 && stride == 1 && pad == 1 && end_pad == 1 && use_bias && layout == 0 &&
-        ((h == 32 && channels == 640) || (h == 64 && channels == 320))) {
+    if (h == w && k == 3 && stride == 1 && pad == 1 && end_pad == 1 && use_bias && layout == 0 &&
+        ((h == 32 && in_c == 640 && channels == 640) || (h == 64 && (in_c == 320 || in_c == 640) && channels == 320))) {
         WinogradKernels kernels = h == 32 ? g->winograd32 : g->winograd64;
+        if (h == 64 && in_c == 640) kernels = g->winograd64_640_320;
         if (kernels.weights && kernels.input && kernels.product && kernels.output) {
-            cl_int status = enqueue_winograd(g, kernels, channels, buffers);
+            cl_int status = enqueue_winograd(g, kernels, in_c, channels, buffers);
             if (!resource_failure(status)) return status;
         }
     }

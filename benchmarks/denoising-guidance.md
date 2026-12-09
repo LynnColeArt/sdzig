@@ -155,3 +155,21 @@ Against saved Diffusers B, the production render had masked RGB correlation **0.
 For image timing, a diagnostic plugin switched only the 64×64 dispatch in one loaded context. Each process warmed both paths, then reversed the order in successive pairs. Twelve complete pairs across three processes gave median image times of **5.573 s direct** and **5.530 s Winograd**. The median difference within a pair was **27 ms saved (0.5%)**. Winograd won eight pairs, with differences ranging from a 130 ms loss to a 257 ms saving. Median paired UNet savings were 33 ms. The earlier 5.486 s baseline and today's 5.530 s result came from different timing sessions. The shape-level win is more consistent than the full-image timing. [Per-image and UNet timings](biplane-winograd64-4070.csv)
 
 A final standalone check ran four warm renders per plugin with no build or profiling job running. The release path took 5.480 s versus 5.554 s for direct convolution. Earlier separate-process measurements, during the build and test sequence, gave 5.580 s and 5.485 s respectively. The alternating comparison above is the primary estimate. Complete measured pairs from an interrupted first process were retained, then the remaining pairs ran in two freshly warmed processes. All repeated images matched byte for byte within each variant. Injecting a resource error at all 144 inverse-transform launches recovered the direct-convolution output exactly.
+
+### RTX 4070 Winograd on the 64×64, 640→320 convolution
+
+We changed the 3×3 UNet convolution that reduces 640 input channels to 320 at 64×64. The OpenCL path uses 4×4 Winograd output tiles and specializes the input and output strides separately. It shares a grow-on-demand device workspace with the existing Winograd shapes. The largest workspace grew from 45 MiB to 61.875 MiB. Filter transforms are included on every call.
+
+| Implementation | Calls per 12-step B image | Median device time for this shape |
+| --- | ---: | ---: |
+| sdzig direct | 48 | 70.75 ms |
+| sdzig Winograd F(4×4, 3×3) | 48 | **26.73 ms** |
+| Diffusers FP32 CUDA | 24, guidance branches batched | 29.40 ms |
+
+Each total covers both guidance branches and is the median of three warm profiles. Winograd saved **44.02 ms (62.2%)** over direct convolution and took 2.67 ms less than Diffusers for this shape. Median stage totals were 3.76 ms for filter transforms, 4.03 ms for input transforms, 17.98 ms for matrix products and 0.92 ms for the inverse transform and bias.
+
+We used the same 512×512 nine-channel inpainting fixture, mask, feathering, prompts and seed-4069 draws as the saved B render, with 12 DPM-Solver++ steps and CFG 7.5. The fresh Diffusers runs reproduced B exactly. Across the 115,264 masked pixels, optimized sdzig had RGB correlation **0.99999602** and mean absolute channel error **0.02798** on the 0–255 scale (direct was 0.02800). The 99th percentile error was one level and the maximum was eight. All 146,880 protected pixels matched the source exactly. Compared with the previous native render, 361 pixels changed by at most one level per channel.
+
+For image time, two processes each warmed both paths, then rendered six pairs in alternating order with profiling disabled. The diagnostic plugin switched only this shape in the same loaded context. Across all 12 pairs, the warm image medians were **5.4335 s direct** and **5.3830 s Winograd**. The median saving measured within each pair was **55 ms (1.0%)**. Winograd won 11 out of 12 pairs, ranging from a 112 ms loss to a 74 ms saving. The UNet was faster in every pair, with a median paired saving of **48 ms** (range 19–88 ms). Its pooled medians were 3.8180 s direct and 3.7665 s Winograd. The separate Diffusers FP32 CUDA image median was 2.368 s across three warm renders. [Per-image timings and RGB hashes](biplane-winograd640-320-4070.csv)
+
+The standalone production and direct plugins reproduced the corresponding paired renders byte for byte. With one warmup and three measured images in each process, the standalone medians were 5.370 s Winograd and 5.398 s direct. Rejecting the larger workspace allocation on all 48 calls also reproduced the direct render exactly.

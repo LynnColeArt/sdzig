@@ -54,6 +54,7 @@ fn checkGpuUNetConvolutions(ctx: *sd.Context) !void {
     const shapes = [_][3]usize{
         .{ 8, 1280, 1280 },  .{ 16, 1280, 1280 }, .{ 8, 2560, 1280 },
         .{ 16, 2560, 1280 }, .{ 32, 640, 640 },   .{ 64, 320, 320 },
+        .{ 64, 640, 320 },
     };
     for (shapes) |shape| {
         const side, const in_c, const out_c = shape;

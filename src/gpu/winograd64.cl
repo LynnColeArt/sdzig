@@ -1,6 +1,8 @@
-// F(4x4, 3x3) on 64x64, 320-channel features. Each 6x6 patch
+// F(4x4, 3x3) on 64x64 features. Each 6x6 patch
 // (including its one-pixel halo) produces a 4x4 output tile. The two
 // unused lanes of each float8 are zero in the six-point transforms.
+#ifndef SDZIG_W64_AXES
+#define SDZIG_W64_AXES
 inline float8 w64_input(float8 v) {
     return (float8)(4*v.s0 - 5*v.s2 + v.s4, -4*(v.s1 + v.s2) + v.s3 + v.s4,
                     4*(v.s1 - v.s2) - v.s3 + v.s4, 2*(v.s3 - v.s1) - v.s2 + v.s4,
@@ -17,18 +19,20 @@ inline float4 w64_output(float8 v) {
     return (float4)(v.s0 + s + s2, d + 2*d2, s + 4*s2, d + 8*d2 + v.s5);
 }
 
-__kernel void conv64_transform_weights(__global const float *weights, __global float *out) {
+#endif
+
+__kernel void W_KERNEL(transform_weights)(__global const float *weights, __global float *out) {
     int pair = get_global_id(0);
     float8 rows[3];
     for (int y = 0; y < 3; ++y) rows[y] = w64_filter(vload3(0, weights + pair*9 + y*3));
     for (int x = 0; x < 6; ++x) {
         float8 column = w64_filter((float3)(rows[0][x], rows[1][x], rows[2][x]));
         for (int y = 0; y < 6; ++y)
-            out[(6*y + x)*W_CHANNELS*W_CHANNELS + pair] = column[y];
+            out[(6*y + x)*W_OUT*W_IN + pair] = column[y];
     }
 }
 
-__kernel void conv64_transform_input(__global const float *input, __global float *workspace) {
+__kernel void W_KERNEL(transform_input)(__global const float *input, __global float *workspace) {
     __global float *out = workspace + W_FILTER_SIZE;
     int i = get_global_id(0), channel = i / W_TILES, tile = i % W_TILES;
     int left = (tile % 16)*4 - 1, top = (tile / 16)*4 - 1;
@@ -43,18 +47,18 @@ __kernel void conv64_transform_input(__global const float *input, __global float
     for (int x = 0; x < 6; ++x) {
         float8 column = w64_input((float8)(rows[0][x], rows[1][x], rows[2][x], rows[3][x], rows[4][x], rows[5][x], 0, 0));
         for (int y = 0; y < 6; ++y)
-            out[(6*y + x)*W_CHANNELS*W_TILES + i] = column[y];
+            out[(6*y + x)*W_IN*W_TILES + i] = column[y];
     }
 }
 
-__kernel void conv64_inverse(__global const float *workspace, __global const float *bias,
+__kernel void W_KERNEL(inverse)(__global const float *workspace, __global const float *bias,
                              __global float *output) {
     __global const float *products = workspace + W_FILTER_SIZE + W_TILE_SIZE;
     int i = get_global_id(0), channel = i / W_TILES, tile = i % W_TILES;
     float4 rows[6];
     for (int y = 0; y < 6; ++y) {
         float8 row = 0;
-        for (int x = 0; x < 6; ++x) row[x] = products[(6*y + x)*W_CHANNELS*W_TILES + i];
+        for (int x = 0; x < 6; ++x) row[x] = products[(6*y + x)*W_OUT*W_TILES + i];
         rows[y] = w64_output(row);
     }
     float4 s = rows[1] + rows[2], d = rows[1] - rows[2], s2 = rows[3] + rows[4], d2 = rows[3] - rows[4];

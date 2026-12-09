@@ -125,14 +125,15 @@ fn attentionTileSource(comptime name: []const u8, comptime width: usize, comptim
         @embedFile("gpu/attention_tile.cl") ++ "\n#undef KERNEL_NAME\n#undef HEAD_WIDTH\n#undef ROWS\n";
 }
 
-fn winogradSource(comptime side: usize, comptime channels: usize, comptime coordinates: usize) []const u8 {
+fn winogradSource(comptime side: usize, comptime input: usize, comptime output: usize, comptime prefix: []const u8) []const u8 {
     const transforms = @embedFile(std.fmt.comptimePrint("gpu/winograd{d}.cl", .{side}));
-    // Both shapes have a 16x16 grid of output tiles. Filters, inputs and products
-    // occupy consecutive regions of the same device buffer.
-    return std.fmt.comptimePrint("\n#define W_CHANNELS {d}\n#define W_TILES 256\n#define W_FILTER_SIZE {d}\n#define W_TILE_SIZE {d}\n#define W_PRODUCT conv{d}_multiply\n", .{
-        channels, coordinates * channels * channels, coordinates * channels * 256, side,
+    const coordinates: usize = if (side == 64) 36 else 16;
+    // Each shape has a 16x16 grid of output tiles. Filters, inputs and
+    // products occupy consecutive regions of the same device buffer.
+    return std.fmt.comptimePrint("\n#define W_IN {d}\n#define W_OUT {d}\n#define W_TILES 256\n#define W_FILTER_SIZE {d}\n#define W_TILE_SIZE {d}\n#define W_KERNEL(op) {s}_##op\n", .{
+        input, output, coordinates * input * output, coordinates * input * 256, prefix,
     }) ++ transforms ++ "\n" ++ @embedFile("gpu/winograd_product.cl") ++
-        "\n#undef W_CHANNELS\n#undef W_TILES\n#undef W_FILTER_SIZE\n#undef W_TILE_SIZE\n#undef W_PRODUCT\n";
+        "\n#undef W_IN\n#undef W_OUT\n#undef W_TILES\n#undef W_FILTER_SIZE\n#undef W_TILE_SIZE\n#undef W_KERNEL\n";
 }
 
 pub const Backend = struct {
@@ -163,7 +164,8 @@ pub const Backend = struct {
         const open = lib.lookup(Open, "sdzig_gpu_open") orelse return error.InvalidGpuBackend;
         const close = lib.lookup(Close, "sdzig_gpu_close") orelse return error.InvalidGpuBackend;
         const convolve = lib.lookup(Convolve, "sdzig_gpu_conv") orelse return error.InvalidGpuBackend;
-        const source = comptime @embedFile("gpu/convolution.cl") ++ winogradSource(32, 640, 16) ++ winogradSource(64, 320, 36) ++ "\n" ++ @embedFile("gpu/attention.cl") ++
+        const source = comptime @embedFile("gpu/convolution.cl") ++ winogradSource(32, 640, 640, "conv32") ++
+            winogradSource(64, 320, 320, "conv64") ++ winogradSource(64, 640, 320, "conv64_640_320") ++ "\n" ++ @embedFile("gpu/attention.cl") ++
             attentionTileSource("attention_tile40", 40, 4) ++ // Launch geometry used by older plugins.
             attentionTileSource("attention_32x32_d40", 40, 8) ++ attentionTileSource("attention_32x32_d80", 80, 8) ++
             @embedFile("gpu/attention_d40.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl");

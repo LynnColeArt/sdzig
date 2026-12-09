@@ -17,7 +17,7 @@ __kernel void conv32_transform_weights(__global const float *weights, __global f
     for (int x = 0; x < 4; ++x) {
         float4 column = winograd_weight_axis((float3)(rows[0][x], rows[1][x], rows[2][x]));
         for (int y = 0; y < 4; ++y)
-            out[(4*y + x)*W_CHANNELS*W_CHANNELS + pair] = column[y];
+            out[(4*y + x)*W_OUT*W_IN + pair] = column[y];
     }
 }
 
@@ -36,7 +36,7 @@ __kernel void conv32_transform_input(__global const float *input, __global float
     for (int x = 0; x < 4; ++x) {
         float4 column = winograd_input_axis((float4)(rows[0][x], rows[1][x], rows[2][x], rows[3][x]));
         for (int y = 0; y < 4; ++y)
-            out[(4*y + x)*W_CHANNELS*W_TILES + i] = column[y];
+            out[(4*y + x)*W_IN*W_TILES + i] = column[y];
     }
 }
 
@@ -47,7 +47,7 @@ __kernel void conv32_inverse(__global const float *workspace, __global const flo
     float2 rows[4];
     for (int y = 0; y < 4; ++y) {
         float4 row;
-        for (int x = 0; x < 4; ++x) row[x] = products[(4*y + x)*W_CHANNELS*W_TILES + i];
+        for (int x = 0; x < 4; ++x) row[x] = products[(4*y + x)*W_OUT*W_TILES + i];
         rows[y] = (float2)(row.x + row.y + row.z, row.y - row.z - row.w);
     }
     int pos = (channel*32 + (tile / 16)*2)*32 + (tile % 16)*2;
