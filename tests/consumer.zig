@@ -137,6 +137,31 @@ fn checkGpuResidualNorm(ctx: *sd.Context) !void {
         try std.testing.expectApproxEqAbs(normalized + skip, got, 2e-4);
 }
 
+// Compare all 77 rows, including the partial final token tile. Use two
+// different prompts so the test exercises fresh activations on cached weights.
+fn checkClipEmbeddings(ctx: *sd.Context) !void {
+    const gpu = &ctx.gpu.?;
+    const dispatch = gpu.clip_projection orelse return;
+    defer gpu.clip_projection = dispatch;
+    const encode = gpu.clip_encode;
+    defer gpu.clip_encode = encode;
+    for ([_][]const u8{ "a red biplane", "a lighthouse in fog" }) |prompt| {
+        var scratch = sd.unet.Scratch.init(ctx.allocator);
+        defer scratch.deinit();
+        gpu.clip_encode = null;
+        gpu.clip_projection = null;
+        const host = try ctx.embedPrompt(&scratch, prompt);
+        gpu.clip_projection = dispatch;
+        const device = try ctx.embedPrompt(&scratch, prompt);
+        try std.testing.expectEqualSlices(f32, host, device);
+        if (encode != null) {
+            gpu.clip_encode = encode;
+            const resident = try ctx.embedPrompt(&scratch, prompt);
+            try std.testing.expectEqualSlices(f32, host, resident);
+        }
+    }
+}
+
 fn checkGpuProjection(ctx: *sd.Context) !void {
     const gpu = ctx.gpu orelse return;
     const depth = 96;
@@ -210,22 +235,27 @@ fn checkGpuAttention(ctx: *sd.Context, comptime queries: usize, comptime keys: u
     }
     const rc = dispatch(gpu.handle, @ptrCast(q.ptr), @ptrCast(k.ptr), @ptrCast(v.ptr), @ptrCast(out.ptr), queries, keys, heads, width, 1 / @sqrt(@as(f32, width)));
     try std.testing.expectEqual(@as(c_int, 0), rc);
+    // Full-resolution VAE keys and values exceed the stack budget.
+    const kh = try allocator.alloc(f32, keys * width);
+    defer allocator.free(kh);
+    const vh = try allocator.alloc(f32, keys * width);
+    defer allocator.free(vh);
     for (0..heads) |head| {
-        var kh: [keys * width]f32 = undefined;
-        var vh: [keys * width]f32 = undefined;
         var expected: [width]f32 = undefined;
         var scores: [keys]f32 = undefined;
         for (k, v, 0..) |kr, vr, i| {
             @memcpy(kh[i * width ..][0..width], &kr[head]);
             @memcpy(vh[i * width ..][0..width], &vr[head]);
         }
-        // Include both sides of a query-tile boundary and the last row.
-        const sample_rows = if (queries < 65)
+        // With two heads the VAE score workspace holds 512 queries.
+        const sample_rows = if (queries == 4096 and width == 512)
+            [_]usize{ 0, 31, 32, 511, 512, 1023, 1024, queries - 1 }
+        else if (queries < 65)
             [_]usize{ 0, 1, queries - 1 }
         else
             [_]usize{ 0, 15, 16, 31, 32, 63, 64, queries - 1 };
         for (sample_rows) |i| {
-            sd.attention.attention(1, keys, width, &q[i][head], &kh, &vh, &expected, &scores);
+            sd.attention.attention(1, keys, width, &q[i][head], kh, vh, &expected, &scores);
             for (out[i][head], expected) |actual, ref| {
                 try std.testing.expectApproxEqAbs(ref, actual, 1e-5);
             }
@@ -348,6 +378,20 @@ fn checkImageGeneration(ctx: *sd.Context) !void {
     defer alloc.free(partial);
     try std.testing.expectEqualSlices(u8, source[0 .. 317 * 3], partial[0 .. 317 * 3]);
     try std.testing.expect(!std.mem.eql(u8, source[317 * 3 ..], partial[317 * 3 ..]));
+    if (ctx.gpu) |*backend| if (backend.encoder) |dispatch| {
+        backend.encoder = null;
+        defer backend.encoder = dispatch;
+        const staged = try ctx.inpaint("glass", source, mask, opts);
+        defer alloc.free(staged);
+        try std.testing.expectEqualSlices(u8, staged, partial);
+    };
+    if (ctx.gpu) |*backend| if (backend.vae_mid) |dispatch| {
+        backend.vae_mid = null;
+        defer backend.vae_mid = dispatch;
+        const previous = try ctx.inpaint("glass", source, mask, opts);
+        defer alloc.free(previous);
+        try std.testing.expectEqualSlices(u8, previous, partial);
+    };
     if (ctx.gpu) |*backend| if (backend.encoder_down) |dispatch| {
         backend.encoder_down = null;
         defer backend.encoder_down = dispatch;
@@ -396,7 +440,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try ctx.enableGpu(std.mem.span(args[3]));
             try checkGpuConvolution(&ctx);
             try checkGpuProjection(&ctx);
+            try checkClipEmbeddings(&ctx);
             try checkGpuAttention(&ctx, 3, 77, 40);
+            try checkGpuAttention(&ctx, 4096, 77, 40);
+            try checkGpuAttention(&ctx, 1024, 77, 80);
+            try checkGpuAttention(&ctx, 256, 77, 160);
+            try checkGpuAttention(&ctx, 256, 256, 160);
+            try checkGpuAttention(&ctx, 4096, 4096, 512);
             try checkGpuAttention(&ctx, 1024, 1024, 80);
             try checkGpuAttention(&ctx, 2048, 2048, 40);
             try checkGpuAttention(&ctx, 4096, 4096, 40);
@@ -455,6 +505,46 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     const uploaded = try ctx.text2img(prompts[0], comparison);
                     defer allocator.free(uploaded);
                     try std.testing.expectEqualSlices(u8, uploaded, cached);
+                }
+            }
+            if (backend.time_ops) |ops| {
+                backend.time_ops = null;
+                defer backend.time_ops = ops;
+                var host_time_options = options;
+                host_time_options.negative_prompt = "cloudy";
+                host_time_options.progress_callback = null;
+                const host_time = try ctx.text2img("a red car", host_time_options);
+                defer allocator.free(host_time);
+                try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, host_time));
+            }
+            if (backend.skips) |*ops| {
+                if (ops.recycle) |recycle| {
+                    // Compare the same odd-sized guided pass with the legacy
+                    // release callback. Slot zero is shared by both branches.
+                    ops.recycle = null;
+                    defer ops.recycle = recycle;
+                    var immediate = options;
+                    immediate.negative_prompt = "cloudy";
+                    immediate.progress_callback = null;
+                    const image = try ctx.text2img("a red car", immediate);
+                    defer allocator.free(image);
+                    try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, image));
+                }
+            }
+            if (backend.up) |*ops| {
+                // Force separate storage for each operation in turn. The odd
+                // latent visits 2x2, 3x3, 5x6 and 9x11 in the up blocks.
+                inline for (.{ "concat_scratch", "resize_scratch" }) |name| {
+                    if (@field(ops.*, name)) |dispatch| {
+                        @field(ops.*, name) = null;
+                        defer @field(ops.*, name) = dispatch;
+                        var separate = options;
+                        separate.negative_prompt = "cloudy";
+                        separate.progress_callback = null;
+                        const image = try ctx.text2img("a red car", separate);
+                        defer allocator.free(image);
+                        try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, image));
+                    }
                 }
             }
             if (backend.up) |ops| {

@@ -278,6 +278,18 @@ pub const Capture = struct {
     }
 };
 
+fn midWeights(r0: *const ResnetW, aw: *const AttnW, r1: *const ResnetW) @import("gpu.zig").VaeMidWeights {
+    return .{
+        .resnet = .{ vaeResidual(r0.*), vaeResidual(r1.*) },
+        .norm_w = aw.gn_w.ptr,
+        .norm_b = aw.gn_b.ptr,
+        .qkv_w = .{ aw.q_w.ptr, aw.k_w.ptr, aw.v_w.ptr },
+        .qkv_b = .{ aw.q_b.ptr, aw.k_b.ptr, aw.v_b.ptr },
+        .out_w = aw.proj_w.ptr,
+        .out_b = aw.proj_b.ptr,
+    };
+}
+
 /// Mid block: resnet0 -> AttentionBlock -> resnet1 (512ch).
 fn midForward(
     scratch: *Scratch,
@@ -291,6 +303,20 @@ fn midForward(
     cap: ?*Capture,
     prefix: []const u8,
 ) !void {
+    if (cap == null and h * w <= 4096) {
+        if (@import("gpu.zig").active) |gpu| if (!gpu.failed) {
+            if (gpu.vae_mid) |dispatch| {
+                const weights = midWeights(r0, aw, r1);
+                const scale = 1.0 / @sqrt(@as(f32, 512));
+                const status = dispatch(gpu.handle, x.ptr, out.ptr, @intCast(h), @intCast(w), scale, &weights);
+                if (status == 0) {
+                    gpu.dispatches += 16;
+                    return;
+                }
+                if (status != 1) return error.GpuDispatchFailed;
+            }
+        };
+    }
     const m0 = try scratch.allocator().alloc(f32, 512 * h * w);
     try resnetForward(scratch, x, 512, 512, h, w, r0, m0);
     if (cap) |c| try c.record(try std.fmt.allocPrint(scratch.allocator(), "{s}.resnet.0", .{prefix}), m0);
@@ -307,19 +333,56 @@ pub fn encode(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h
     try encodeCap(scratch, weights, rgb, h, w, out, null);
 }
 
+fn encoderDownWeights(weights: *const VaeWeights) @import("gpu.zig").EncoderDownWeights {
+    var graph: @import("gpu.zig").EncoderDownWeights = undefined;
+    graph.input_w = weights.enc_conv_in_w.ptr;
+    graph.input_b = weights.enc_conv_in_b.ptr;
+    for (weights.enc_resnets, &graph.blocks) |block, *dst| {
+        for (block, dst) |rw, *r| r.* = vaeResidual(rw);
+    }
+    for (0..3) |b| {
+        graph.down_w[b] = weights.enc_ds_w[b].ptr;
+        graph.down_b[b] = weights.enc_ds_b[b].ptr;
+    }
+    return graph;
+}
+
+/// Encode through quant_conv. The sampling step consumes eight CHW moment channels.
+pub fn encodeQuantized(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, out: []f32) !void {
+    if (h < 8 or w < 8 or h > std.math.maxInt(usize) / 3 / w) return error.InvalidResolution;
+    const spatial = (h / 8) * (w / 8);
+    if (rgb.len != 3 * h * w or out.len != 8 * spatial) return error.InvalidImageLength;
+    resident: {
+        const gpu = @import("gpu.zig").active orelse break :resident;
+        const dispatch = gpu.encoder orelse break :resident;
+        if (gpu.failed or gpu.encoder_down == null or gpu.vae_mid == null or spatial > 4096) break :resident;
+        const down = encoderDownWeights(weights);
+        const mid = midWeights(&weights.enc_mid_resnets[0], &weights.enc_mid_attn, &weights.enc_mid_resnets[1]);
+        const tail = @import("gpu.zig").EncoderOutputWeights{
+            .norm_w = weights.enc_norm_out_w.ptr,
+            .norm_b = weights.enc_norm_out_b.ptr,
+            .conv_w = weights.enc_conv_out_w.ptr,
+            .conv_b = weights.enc_conv_out_b.ptr,
+            .quant_w = weights.quant_conv_w.ptr,
+            .quant_b = weights.quant_conv_b.ptr,
+        };
+        const scale = 1.0 / @sqrt(@as(f32, 512));
+        const status = dispatch(gpu.handle, rgb.ptr, out.ptr, @intCast(h), @intCast(w), scale, &down, &mid, &tail);
+        if (status == 0) {
+            gpu.dispatches += 46 + 16 + 3;
+            return;
+        }
+        if (status != 1) return error.GpuDispatchFailed;
+    }
+    const moments = try scratch.allocator().alloc(f32, out.len);
+    try encode(scratch, weights, rgb, h, w, moments);
+    try quantConv(scratch, weights, moments, h / 8, w / 8, out);
+}
+
 fn encoderDown(scratch: *Scratch, weights: *const VaeWeights, rgb: []const f32, h: usize, w: usize, cap: ?*Capture) ![]f32 {
     if (cap == null) {
         if (@import("gpu.zig").active) |gpu| if (gpu.encoder_down) |dispatch| {
-            var graph: @import("gpu.zig").EncoderDownWeights = undefined;
-            graph.input_w = weights.enc_conv_in_w.ptr;
-            graph.input_b = weights.enc_conv_in_b.ptr;
-            for (weights.enc_resnets, &graph.blocks) |block, *dst| {
-                for (block, dst) |rw, *r| r.* = vaeResidual(rw);
-            }
-            for (0..3) |b| {
-                graph.down_w[b] = weights.enc_ds_w[b].ptr;
-                graph.down_b[b] = weights.enc_ds_b[b].ptr;
-            }
+            const graph = encoderDownWeights(weights);
             const result = try scratch.allocator().alloc(f32, 512 * (h / 8) * (w / 8));
             const status = dispatch(gpu.handle, rgb.ptr, result.ptr, @intCast(h), @intCast(w), &graph);
             if (status == 0) {

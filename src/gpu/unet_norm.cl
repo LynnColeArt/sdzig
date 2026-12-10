@@ -86,6 +86,13 @@ __kernel void output_norm_silu(__global const float *x, __global float *out,
     ordered_norm(x, out, weight, bias, spatial, per_group, 0, 1, 1e-5f, tile, &value);
 }
 
+__kernel void vae_norm_rows(__global const float *x, __global float *out,
+                            __global const float *weight, __global const float *bias,
+                            int spatial, int per_group) {
+    __local float tile[256], value;
+    ordered_norm(x, out, weight, bias, spatial, per_group, 0, 0, 1e-6f, tile, &value);
+}
+
 __kernel void spatial_norm_rows(__global const float *x, __global float *out,
                              __global const float *weight, __global const float *bias,
                              int spatial, int per_group) {

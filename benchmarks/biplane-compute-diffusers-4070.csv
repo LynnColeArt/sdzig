@@ -1,0 +1,4 @@
+run,wall_first_process_ms,wall_second_process_ms,unet_3x3_ms,encode_3x3_ms,decode_3x3_ms,changed_attention_ms,prompt_attention_ms
+1,2422.024,2440.506,805.83,53.034,109.451,46.81,28.647
+2,2441.674,2436.986,794.193,50.439,112.116,45.044,27.301
+3,2406.953,2437.795,783.549,54.056,113.458,53.138,28.685

@@ -1,0 +1,7 @@
+variant,run,boundary_prequeue_ms,boundary_elapsed_ms,projection_kernels_ms,projection_launches,full_prequeue_ms,frame_ms,blocking_reads
+base,1,213.87,216.209,0.0,0,856.3,4081.799,50
+base,2,213.369,214.772,0.0,0,873.678,4147.212,50
+base,3,214.185,214.989,0.0,0,848.97,4036.797,50
+opt,1,0.777,12.87,11.567,288,620.996,3919.112,50
+opt,2,0.819,12.825,11.541,288,613.13,3881.714,50
+opt,3,0.787,12.902,11.591,288,619.861,3911.12,50

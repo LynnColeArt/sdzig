@@ -1,0 +1,13 @@
+process,triplet,order,original_image_ms,original_unet_ms,concat_image_ms,concat_unet_ms,recycle_image_ms,recycle_unet_ms
+1,1,original/concat/recycle,3399,2675,3358,2624,3389,2649
+1,2,concat/recycle/original,3407,2657,3386,2654,3341,2608
+1,3,recycle/original/concat,3411,2652,3379,2639,3370,2614
+1,4,recycle/concat/original,3379,2636,3379,2640,3372,2634
+1,5,concat/original/recycle,3442,2678,3399,2653,3410,2650
+1,6,original/recycle/concat,3412,2651,3431,2665,3400,2641
+2,1,original/concat/recycle,3394,2651,3390,2653,3392,2650
+2,2,concat/recycle/original,3400,2646,3353,2606,3383,2623
+2,3,recycle/original/concat,3405,2660,3350,2613,3387,2644
+2,4,recycle/concat/original,3440,2687,3321,2594,3405,2665
+2,5,concat/original/recycle,3408,2661,3384,2632,3381,2636
+2,6,original/recycle/concat,3404,2658,3384,2640,3359,2625

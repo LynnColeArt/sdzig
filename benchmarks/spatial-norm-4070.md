@@ -53,3 +53,46 @@ The native values are medians of three traces. Diffusers has one activity trace 
 A separate CPU-time sampler took 14,424 instruction-pointer samples on the calling thread over three warm images. Of those samples, 50.5% were inside `clReleaseMemObject`, 17.3% were inside kernel enqueue, and 6.3% were inside buffer reads. A further 23.9% were outside the six instrumented OpenCL calls, including host UNet preparation, the text encoder and VAE work. Worker-thread CPU is excluded from these percentages.
 
 Direct timing confirmed that **5,626 buffer releases took 2.413 s of host wall time per image**. Kernel enqueue calls took 0.921 s and the 48 blocking reads took 0.304 s in this follow-up. The frame itself took 4.928 s. Those API calls can wait for work already running on the GPU. Buffer lifetime and reuse are the next experiment. A paired comparison can establish whether retaining temporary buffers across their last use reduces both the gaps between commands and end-to-end image time.
+
+## Reusing UNet temporary buffers
+
+On the RTX 4070, the seed-4069 biplane saved **441 ms per image** across 12 warm pairs. The baseline was `086e158`. Both modes used the same 512×512 nine-channel inpainting setup, feathering and 12-step DPM-Solver++ schedule described above. Each of two processes warmed both modes, then alternated baseline-first and reuse-first for six pairs. The timing plugin switched only buffer acquisition and return. The release plugin reproduced the saved native RGB bytes.
+
+| Warm timing | Allocate and release | Reuse | Median saving within pairs |
+| --- | ---: | ---: | ---: |
+| Whole image | 4.946 s | 4.518 s | 441 ms (8.8%) |
+| UNet, sum of 12 step timers | 3.307 s | 2.901 s | 412 ms (12.5%) |
+
+Reuse won every pair for both metrics. Image savings ranged from 299 to 507 ms. Every result matched the previous native image byte for byte. Against saved Diffusers B the edited region had RGB correlation 0.99999604, mean absolute channel error 0.02825, 99th-percentile error 1 and maximum error 8 on the 0–255 scale. All 146,880 protected pixels matched the source exactly. [Individual timings and hashes](workload-pairs-4070.csv)
+
+The largest UNet release sites in the baseline were transformer prefix and branch cleanup. The OpenCL backend now retains idle read/write buffers from those paths and the residual blocks. A request takes one buffer of the exact size out of the pool. Its owner can return it after queuing its last use because subsequent uses follow on the same in-order queue. A prefix keeps its buffers until its final branch finishes submitting work. An output passed to a skip owner stays live until that owner releases it.
+
+| Median of three separate warm traces | Allocate and release | Reuse |
+| --- | ---: | ---: |
+| Buffer releases per image | 5,626 | 2,602 |
+| Calling-thread wall time in buffer release | 2.451 s | 2.097 s |
+| Gaps between recorded GPU commands | 1.745 s | 1.301 s |
+| Portion of those gaps before the next command was queued | 1.580 s | 1.143 s |
+| Recorded GPU kernel execution | 2.885 s | 2.906 s |
+| Recorded commands / blocking reads | 13,866 / 48 | 13,866 / 48 |
+
+The trace puts the gain in earlier command submission. Device kernel execution changed by 21 ms, while the pre-queue portion of the gaps shrank by 436 ms. Host API wall times overlap device execution. Each warm image reused 3,024 buffers and made 1,404 fresh allocations at the instrumented UNet allocation sites. Peak idle buffer capacity was 63.75 MiB, with a peak count of 17. This first experiment capped each backend at 64 MiB and 32 idle buffers. The pool empties on resident resource failure and backend shutdown. [Individual queue traces](biplane-queue-4070.csv)
+
+As a second geometry check, two 384×256 lighthouse text-to-image renders at seed 7121 reproduced the prior native RGB bytes. The OpenCL release build, 52 unit tests and the real-weight GPU consumer with ControlNet passed. A separate device check exercised both pool limits, verified exclusive loans and queued write/read ordering, and forced the resource-failure handler while a borrowed buffer remained live.
+
+## Pool capacity on the 4070
+
+The 64 MiB limit released 876 buffers per warm image when the idle pool filled. Those releases occupied 762 ms of calling-thread time in a separate three-frame trace. We repeated the biplane with a 96 MiB cap. The larger pool held at most 92.81 MiB of idle buffers and 26 objects on this workload. Idle capacity increased by 29.06 MiB over the 64 MiB run.
+
+| Warm biplane measurement | Original allocator | 96 MiB pool |
+| --- | ---: | ---: |
+| Median paired-run image time | 4.912 s | 4.397 s |
+| Median paired-run UNet time | 3.300 s | 2.805 s |
+| Buffer releases per traced image | 5,626 | 1,774 |
+| Host wall time in buffer release | 2.451 s | 1.654 s |
+| Time between commands before the next command was queued | 1.580 s | 1.070 s |
+| Recorded GPU kernel time | 2.885 s | 2.921 s |
+
+The larger pool saved a median **507 ms per image (10.3%)** and **488 ms in the UNet (14.8%)** within pairs. The image saving ranged from 394 to 561 ms, with a win in all 12 pairs. The original allocator timings in this table come from the new paired run, and the original allocator trace medians are the same as in the preceding table. Command and blocking-read counts remained 13,866 and 48. The warm pool served 3,852 of 4,428 UNet temporary-buffer requests. The 64 MiB and 96 MiB standalone and paired native images shared the same RGB bytes.
+
+To choose the default, we also compared the two limits directly. Six alternating pairs in one context kept separate warm buffer pools while sharing weights. The 96 MiB cap won five image pairs, saving a median 39 ms (range −14 to 162 ms), and won all six UNet pairs, saving a median 67 ms. An exploratory four-pair run starting each image with an empty pool gave a 46 ms median image saving. The default is 96 MiB per backend with a 32-buffer cap. In the raw timings, `reuse96` compares the original allocator with the new default and `cap` compares 64 with 96 MiB. [Paired images and UNet timings](workload-pairs-4070.csv) · [Queue traces](biplane-queue-4070.csv)
