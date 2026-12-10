@@ -33,7 +33,9 @@ typedef struct {
 
 // Only idle, device-only UNet buffers enter this pool. All commands using
 // them share one in-order queue, so a later borrower can enqueue immediately.
-enum { TEMP_SLOTS = 32, TEMP_BYTE_LIMIT = 96 * 1024 * 1024 };
+// A 512x512 SD 1.5 pass peaks at 40 idle buffers (139.1 MiB) including
+// consumed skip inputs. Larger workloads release excess buffers as before.
+enum { TEMP_SLOTS = 40, TEMP_BYTE_LIMIT = 144 * 1024 * 1024 };
 typedef struct {
     cl_mem mem;
     size_t bytes;
@@ -1257,6 +1259,12 @@ int sdzig_gpu_prompt_branch(Backend *g, const TransformerPrefix *p, const void *
     return transformer_branch(g, p, key, value, keys, scale, w, output, retained, module, revision);
 }
 
+// The caller transfers one owned CHW tensor after its last queued read.
+// The shared conv_in skip and borrowed concat scratch never enter this pool.
+void sdzig_gpu_skip_recycle(Backend *g, cl_mem skip, size_t elements) {
+    return_temporary(g, skip, elements*sizeof(float));
+}
+
 void sdzig_gpu_skip_release(cl_mem skip) {
     clReleaseMemObject(skip);
 }
@@ -1273,7 +1281,7 @@ static cl_int conv3_to_device(Backend *g, const float *host, cl_mem input, int h
         if (status != CL_SUCCESS) goto done;
     }
     size_t count = (size_t)out_c * conv_extent(h, 3, stride, pad, 1) * conv_extent(w, 3, stride, pad, 1);
-    result = clCreateBuffer(g->context, CL_MEM_READ_WRITE, count*sizeof(float), NULL, &status);
+    result = take_temporary(g, count*sizeof(float), &status);
     if (status != CL_SUCCESS) goto done;
     status = resident_conv_stride(g, x, result, weights, bias, in_c, out_c, 3, h, w, 0, stride, pad);
     if (status == CL_SUCCESS) {

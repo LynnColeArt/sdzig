@@ -507,6 +507,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 defer allocator.free(host_time);
                 try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, host_time));
             }
+            if (backend.skips) |*ops| {
+                if (ops.recycle) |recycle| {
+                    // Compare the same odd-sized guided pass with the legacy
+                    // release callback. Slot zero is shared by both branches.
+                    ops.recycle = null;
+                    defer ops.recycle = recycle;
+                    var immediate = options;
+                    immediate.negative_prompt = "cloudy";
+                    immediate.progress_callback = null;
+                    const image = try ctx.text2img("a red car", immediate);
+                    defer allocator.free(image);
+                    try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, image));
+                }
+            }
             if (backend.up) |*ops| {
                 if (ops.concat_scratch) |borrow| {
                     ops.concat_scratch = null;

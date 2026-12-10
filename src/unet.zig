@@ -471,6 +471,10 @@ const SkipGraph = struct {
     ops: @import("gpu.zig").SkipOps,
     transformer: @import("gpu.zig").ResidentTransformer,
 
+    fn recycle(g: SkipGraph, activation: *anyopaque, elements: usize) void {
+        if (g.ops.recycle) |give_back| give_back(g.gpu.handle, activation, elements) else g.ops.release(activation);
+    }
+
     fn available() ?SkipGraph {
         const gpu = @import("gpu.zig").active orelse return null;
         if (gpu.failed) return null;
@@ -1202,7 +1206,7 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             const device_skip = saved[skip_ptr];
             saved[skip_ptr] = null;
             defer if (skip_ptr != 0) {
-                if (device_skip) |handle| graph.?.ops.release(handle);
+                if (device_skip) |handle| graph.?.recycle(handle, skip_c * up_h * up_w);
             };
             if (graph == null) {
                 const cat = try work.allocator().alloc(f32, concat_c * up_h * up_w);
@@ -1229,7 +1233,9 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
                         try SkipGraph.check(ops.concat(g.gpu.handle, current_device.?, device_skip.?, @intCast(up_c), @intCast(skip_c), pixels, &owned_concat));
                         concat = owned_concat;
                     }
-                    g.ops.release(current_device.?);
+                    // Both copies precede the ResNet on the same queue. Its
+                    // output can immediately reuse the consumed activation.
+                    g.recycle(current_device.?, up_c * up_h * up_w);
                     current_device = null;
                 }
                 const handle = try g.resnet(

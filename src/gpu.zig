@@ -99,16 +99,20 @@ pub const ResidentTransformer = struct {
     }
 };
 pub const SkipOps = struct {
+    const Recycle = *const fn (*anyopaque, *anyopaque, usize) callconv(.c) void;
     conv: *const fn (*anyopaque, ?[*]const f32, ?*anyopaque, c_int, c_int, c_int, c_int, c_int, [*]const f32, [*]const f32, *?*anyopaque) callconv(.c) c_int,
     resnet: *const fn (*anyopaque, *anyopaque, ?[*]const f32, c_int, c_int, c_int, c_int, c_int, [*]const f32, *const ResidualWeights, ?*const PrefixWeights, f32, ?[*]f32, *?*anyopaque) callconv(.c) c_int,
     branch: *const fn (*anyopaque, *anyopaque, [*]const f32, [*]const f32, c_int, f32, *const BranchWeights, *?*anyopaque) callconv(.c) c_int,
     release: *const fn (*anyopaque) callconv(.c) void,
+    // Takes ownership of a device activation and its exact f32 element count.
+    recycle: ?Recycle = null,
 
     fn load(lib: *std.DynLib) ?SkipOps {
         return .{
             .conv = lib.lookup(@FieldType(SkipOps, "conv"), "sdzig_gpu_skip_conv") orelse return null,
             .resnet = lib.lookup(@FieldType(SkipOps, "resnet"), "sdzig_gpu_skip_resnet") orelse return null,
             .branch = lib.lookup(@FieldType(SkipOps, "branch"), "sdzig_gpu_skip_branch") orelse return null,
+            .recycle = lib.lookup(Recycle, "sdzig_gpu_skip_recycle"),
             .release = lib.lookup(@FieldType(SkipOps, "release"), "sdzig_gpu_skip_release") orelse return null,
         };
     }
