@@ -135,18 +135,22 @@ pub const TimeOps = struct {
     }
 };
 pub const UpOps = struct {
+    const Resize = *const fn (*anyopaque, *anyopaque, c_int, c_int, c_int, c_int, c_int, [*]const f32, [*]const f32, *?*anyopaque) callconv(.c) c_int;
     const Concat = *const fn (*anyopaque, *anyopaque, *anyopaque, c_int, c_int, c_int, *?*anyopaque) callconv(.c) c_int;
-    // concat returns owned storage. Scratch is borrowed until the next scratch call or resource recovery.
+    // concat returns owned storage. A borrowed concatenation expires at
+    // the next concat_scratch, resize_scratch or resource recovery.
     concat: Concat,
     concat_scratch: ?Concat = null,
-    resize: *const fn (*anyopaque, *anyopaque, c_int, c_int, c_int, c_int, c_int, [*]const f32, [*]const f32, *?*anyopaque) callconv(.c) c_int,
+    resize: Resize,
+    resize_scratch: ?Resize = null,
     finish: *const fn (*anyopaque, *anyopaque, c_int, c_int, c_int, [*]const f32, [*]const f32, [*]const f32, [*]const f32, [*]f32) callconv(.c) c_int,
 
     fn load(lib: *std.DynLib) ?UpOps {
         return .{
             .concat = lib.lookup(@FieldType(UpOps, "concat"), "sdzig_gpu_up_concat") orelse return null,
             .concat_scratch = lib.lookup(Concat, "sdzig_gpu_up_concat_scratch"),
-            .resize = lib.lookup(@FieldType(UpOps, "resize"), "sdzig_gpu_up_resize") orelse return null,
+            .resize = lib.lookup(Resize, "sdzig_gpu_up_resize") orelse return null,
+            .resize_scratch = lib.lookup(Resize, "sdzig_gpu_up_resize_scratch"),
             .finish = lib.lookup(@FieldType(UpOps, "finish"), "sdzig_gpu_up_finish") orelse return null,
         };
     }

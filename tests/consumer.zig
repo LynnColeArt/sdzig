@@ -522,15 +522,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
             }
             if (backend.up) |*ops| {
-                if (ops.concat_scratch) |borrow| {
-                    ops.concat_scratch = null;
-                    defer ops.concat_scratch = borrow;
-                    var owned_skip_options = options;
-                    owned_skip_options.negative_prompt = "cloudy";
-                    owned_skip_options.progress_callback = null;
-                    const owned = try ctx.text2img("a red car", owned_skip_options);
-                    defer allocator.free(owned);
-                    try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, owned));
+                // Force separate storage for each operation in turn. The odd
+                // latent visits 2x2, 3x3, 5x6 and 9x11 in the up blocks.
+                inline for (.{ "concat_scratch", "resize_scratch" }) |name| {
+                    if (@field(ops.*, name)) |dispatch| {
+                        @field(ops.*, name) = null;
+                        defer @field(ops.*, name) = dispatch;
+                        var separate = options;
+                        separate.negative_prompt = "cloudy";
+                        separate.progress_callback = null;
+                        const image = try ctx.text2img("a red car", separate);
+                        defer allocator.free(image);
+                        try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, image));
+                    }
                 }
             }
             if (backend.up) |ops| {

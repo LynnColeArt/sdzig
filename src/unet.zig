@@ -1271,8 +1271,10 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             if (up_ops) |ops| {
                 const g = graph.?;
                 var resized: ?*anyopaque = null;
-                try SkipGraph.check(ops.resize(g.gpu.handle, current_device.?, @intCast(out_c), @intCast(up_h), @intCast(up_w), @intCast(size[0]), @intCast(size[1]), weights.upsample_w[ub].ptr, weights.upsample_b[ub].ptr, &resized));
-                g.ops.release(current_device.?);
+                const resize = ops.resize_scratch orelse ops.resize;
+                try SkipGraph.check(resize(g.gpu.handle, current_device.?, @intCast(out_c), @intCast(up_h), @intCast(up_w), @intCast(size[0]), @intCast(size[1]), weights.upsample_w[ub].ptr, weights.upsample_b[ub].ptr, &resized));
+                // The resize has consumed the input at its original dimensions.
+                g.recycle(current_device.?, out_c * up_h * up_w);
                 current_device = resized;
                 g.gpu.dispatches += 2;
             } else {

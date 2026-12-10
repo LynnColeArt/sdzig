@@ -33,9 +33,9 @@ typedef struct {
 
 // Only idle, device-only UNet buffers enter this pool. All commands using
 // them share one in-order queue, so a later borrower can enqueue immediately.
-// A 512x512 SD 1.5 pass peaks at 40 idle buffers (139.1 MiB) including
-// consumed skip inputs. Larger workloads release excess buffers as before.
-enum { TEMP_SLOTS = 40, TEMP_BYTE_LIMIT = 144 * 1024 * 1024 };
+// A 512x512 SD 1.5 pass peaks at 43 idle buffers (143.125 MiB) including
+// consumed skip and resize inputs. Larger workloads release excess buffers as before.
+enum { TEMP_SLOTS = 43, TEMP_BYTE_LIMIT = 144 * 1024 * 1024 };
 typedef struct {
     cl_mem mem;
     size_t bytes;
@@ -1382,7 +1382,7 @@ int sdzig_gpu_up_concat(Backend *g, cl_mem current, cl_mem skip, int current_c,
     return resident_status(g, status);
 }
 
-// Borrow until the next concatenation. The caller enqueues all ResNet consumers
+// Borrow until the next scratch concatenation or scratch resize. Enqueue all ResNet consumers
 // on this in-order queue before the next up block overwrites the scratch buffer.
 int sdzig_gpu_up_concat_scratch(Backend *g, cl_mem current, cl_mem skip, int current_c,
                                 int skip_c, int spatial, cl_mem *out) {
@@ -1401,12 +1401,12 @@ int sdzig_gpu_up_concat_scratch(Backend *g, cl_mem current, cl_mem skip, int cur
     return CL_SUCCESS;
 }
 
-int sdzig_gpu_up_resize(Backend *g, cl_mem input, int c, int h, int w, int oh, int ow,
-                        const float *weights, const float *bias, cl_mem *out) {
+static int up_resize(Backend *g, cl_mem input, int c, int h, int w, int oh, int ow,
+                     const float *weights, const float *bias, cl_mem *out, cl_mem scratch) {
     if (!g->resize) return 1;
     size_t count = (size_t)c*oh*ow;
     cl_int status;
-    cl_mem resized = clCreateBuffer(g->context, CL_MEM_READ_WRITE, count*sizeof(float), NULL, &status);
+    cl_mem resized = scratch ? scratch : clCreateBuffer(g->context, CL_MEM_READ_WRITE, count*sizeof(float), NULL, &status);
     if (!resized) return resident_status(g, status);
     cl_mem buffers[] = {input, resized};
     status = bind_buffers(g->resize, buffers, 2);
@@ -1417,8 +1417,24 @@ int sdzig_gpu_up_resize(Backend *g, cl_mem input, int c, int h, int w, int oh, i
         status = clEnqueueNDRangeKernel(g->queue, g->resize, 1, NULL, &count, NULL, 0, NULL, NULL);
     if (status == CL_SUCCESS)
         status = sdzig_gpu_skip_conv(g, NULL, resized, oh, ow, c, c, 1, weights, bias, out);
-    clReleaseMemObject(resized);
+    if (!scratch) clReleaseMemObject(resized);
     return resident_status(g, status);
+}
+
+int sdzig_gpu_up_resize(Backend *g, cl_mem input, int c, int h, int w, int oh, int ow,
+                        const float *weights, const float *bias, cl_mem *out) {
+    return up_resize(g, input, c, h, w, oh, ow, weights, bias, out, NULL);
+}
+
+// The last ResNet read, resize, convolution and next concatenation are ordered
+// on one queue. Reuse the idle concatenation buffer without growing it. On a
+// cold pass or after resource recovery, fall back to an owned temporary.
+int sdzig_gpu_up_resize_scratch(Backend *g, cl_mem input, int c, int h, int w, int oh, int ow,
+                                const float *weights, const float *bias, cl_mem *out) {
+    size_t bytes = (size_t)c*oh*ow*sizeof(float);
+    cl_mem scratch = bytes <= g->concat_scratch.bytes ? g->concat_scratch.mem : NULL;
+    if (scratch == input) scratch = NULL;
+    return up_resize(g, input, c, h, w, oh, ow, weights, bias, out, scratch);
 }
 
 typedef struct {
