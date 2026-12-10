@@ -250,10 +250,8 @@ pub const Context = struct {
             pixels[c * plane + i] = if (mask != null and mask.?[i] >= 128) 0 else @as(f32, @floatFromInt(rgb[i * 3 + c])) / 127.5 - 1;
         };
         const vw = try self.getVaeWeights();
-        const moments = try enc.allocator().alloc(f32, 2 * latent.len);
-        const quant = try enc.allocator().alloc(f32, moments.len);
-        try vae_mod.encode(&enc, vw, pixels, height, width, moments);
-        try vae_mod.quantConv(&enc, vw, moments, height / 8, width / 8, quant);
+        const quant = try enc.allocator().alloc(f32, 2 * latent.len);
+        try vae_mod.encodeQuantized(&enc, vw, pixels, height, width, quant);
         if (mask != null and debug_masked_noise_load_path != null) {
             try loadNoise(self.io, self.allocator, debug_masked_noise_load_path.?, latent);
         } else sampler_mod.fillNoise(rng, latent);

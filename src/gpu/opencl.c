@@ -989,19 +989,37 @@ typedef struct {
     const float *qkv_w[3], *qkv_b[3], *out_w, *out_b;
 } VaeMidWeights;
 
-// The normalized attention input and attention result occupy the same rows
-// buffer. The output projection adds directly into the first ResNet's CHW result.
-int sdzig_gpu_vae_mid(Backend *g, const float *input, float *output, int h, int w,
-                      float scale, const VaeMidWeights *weights) {
-    if (!g->vae_norm_rows || !g->unet_norm || !g->attention || !g->add) return 1;
-    if (h <= 0 || w <= 0 || h > 4096 / w) return 1;
+typedef struct {
+    const float *norm_w, *norm_b, *conv_w, *conv_b, *quant_w, *quant_b;
+} EncoderOutputWeights;
+
+static int supports_vae_mid(Backend *g, int h, int w) {
+    return g->vae_norm_rows && g->unet_norm && g->attention && g->add &&
+           h > 0 && w > 0 && h <= 4096 / w;
+}
+
+// After the mid ResNets both 512-channel buffers are available for the
+// remaining operations. Only the first eight channels hold the final moments.
+static cl_int encoder_output(Backend *g, cl_mem mid, cl_mem rows, int h, int w,
+                             const EncoderOutputWeights *weights) {
+    // Match the host reduction order and VAE epsilon used by the mid ResNets.
+    cl_int status = resident_norm_mode(g, g->unet_norm, mid, rows, weights->norm_w,
+                                       weights->norm_b, 512, h*w, 32, 0);
+    if (status == CL_SUCCESS)
+        status = resident_conv(g, rows, mid, weights->conv_w, weights->conv_b, 512, 8, 3, h, w, 0);
+    if (status == CL_SUCCESS)
+        status = resident_conv(g, mid, rows, weights->quant_w, weights->quant_b, 8, 8, 1, h, w, 0);
+    return status;
+}
+
+// Borrows writable x for token rows and the attention result. The output
+// projection adds directly into the first ResNet's CHW result.
+static cl_int vae_mid_to_host(Backend *g, cl_mem x, float *output, int h, int w, float scale,
+                               const VaeMidWeights *weights, const EncoderOutputWeights *tail) {
     int tokens = h*w, dim = 512;
     size_t bytes = (size_t)tokens*dim*sizeof(float);
     cl_int status;
-    cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-                              bytes, (void *)input, &status);
     cl_mem state = NULL, result = NULL, qkv[3] = {0};
-    if (status != CL_SUCCESS) goto done;
     status = vae_blocks(g, x, &state, h, w, dim, dim, weights->resnet, 1, g->unet_norm);
     if (status != CL_SUCCESS) goto done;
     // The first ResNet consumed x. Reuse it for token rows and the attention result.
@@ -1020,13 +1038,29 @@ int sdzig_gpu_vae_mid(Backend *g, const float *input, float *output, int h, int 
     status = resident_conv(g, rows, state, weights->out_w, weights->out_b, dim, dim, 1, 1, tokens, ADD_CHW_RESIDUAL);
     if (status != CL_SUCCESS) goto done;
     status = vae_blocks(g, state, &result, h, w, dim, dim, weights->resnet+1, 1, g->unet_norm);
-    if (status == CL_SUCCESS)
-        status = clEnqueueReadBuffer(g->queue, result, CL_TRUE, 0, bytes, output, 0, NULL, NULL);
+    if (status == CL_SUCCESS && tail)
+        status = encoder_output(g, result, rows, h, w, tail);
+    if (status == CL_SUCCESS) {
+        size_t count = (size_t)tokens * (tail ? 8 : dim);
+        status = clEnqueueReadBuffer(g->queue, tail ? rows : result, CL_TRUE, 0, count*sizeof(float), output, 0, NULL, NULL);
+    }
 done:
     if (result) clReleaseMemObject(result);
     for (int i = 0; i < 3; ++i) if (qkv[i]) clReleaseMemObject(qkv[i]);
     if (state) clReleaseMemObject(state);
-    if (x) clReleaseMemObject(x);
+    return status;
+}
+
+int sdzig_gpu_vae_mid(Backend *g, const float *input, float *output, int h, int w,
+                      float scale, const VaeMidWeights *weights) {
+    if (!supports_vae_mid(g, h, w)) return 1;
+    cl_int status;
+    cl_mem x = clCreateBuffer(g->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                              (size_t)h*w*512*sizeof(float), (void *)input, &status);
+    if (status == CL_SUCCESS) {
+        status = vae_mid_to_host(g, x, output, h, w, scale, weights, NULL);
+        clReleaseMemObject(x);
+    }
     return resident_status(g, status);
 }
 
@@ -1264,14 +1298,14 @@ typedef struct {
     const float *down_w[3], *down_b[3];
 } EncoderDownWeights;
 
-int sdzig_gpu_encoder_down(Backend *g, const float *rgb, float *out, int h, int w,
-                           const EncoderDownWeights *weights) {
+static cl_int encoder_down_device(Backend *g, const float *rgb, cl_mem *out, int h, int w,
+                                  const EncoderDownWeights *weights) {
     if (!g->norm || !g->add) return 1;
     const int channels[] = {128, 256, 512, 512};
     int in_c = 128;
     cl_mem x = NULL;
     cl_int status = conv3_to_device(g, rgb, NULL, h, w, 3, in_c, 1, 1, weights->input_w, weights->input_b, &x);
-    if (status != CL_SUCCESS) return resident_status(g, status);
+    if (status != CL_SUCCESS) return status;
     for (int b = 0; b < 4; ++b) {
         cl_mem next = NULL;
         status = vae_blocks(g, x, &next, h, w, in_c, channels[b], weights->blocks[b], 2, g->norm);
@@ -1288,9 +1322,33 @@ int sdzig_gpu_encoder_down(Backend *g, const float *rgb, float *out, int h, int 
             w /= 2;
         }
     }
-    if (status == CL_SUCCESS)
-        status = clEnqueueReadBuffer(g->queue, x, CL_TRUE, 0, (size_t)in_c*h*w*sizeof(float), out, 0, NULL, NULL);
-    clReleaseMemObject(x);
+    if (status == CL_SUCCESS) *out = x;
+    else clReleaseMemObject(x);
+    return status;
+}
+
+int sdzig_gpu_encoder_down(Backend *g, const float *rgb, float *out, int h, int w,
+                           const EncoderDownWeights *weights) {
+    cl_mem x = NULL;
+    cl_int status = encoder_down_device(g, rgb, &x, h, w, weights);
+    if (status == CL_SUCCESS) {
+        size_t count = (size_t)512*(h/8)*(w/8);
+        status = clEnqueueReadBuffer(g->queue, x, CL_TRUE, 0, count*sizeof(float), out, 0, NULL, NULL);
+        clReleaseMemObject(x);
+    }
+    return resident_status(g, status);
+}
+
+int sdzig_gpu_encoder(Backend *g, const float *rgb, float *out, int h, int w, float scale,
+                      const EncoderDownWeights *down, const VaeMidWeights *mid,
+                      const EncoderOutputWeights *tail) {
+    if (!supports_vae_mid(g, h/8, w/8)) return 1;
+    cl_mem x = NULL;
+    cl_int status = encoder_down_device(g, rgb, &x, h, w, down);
+    if (status == CL_SUCCESS) {
+        status = vae_mid_to_host(g, x, out, h/8, w/8, scale, mid, tail);
+        clReleaseMemObject(x);
+    }
     return resident_status(g, status);
 }
 
