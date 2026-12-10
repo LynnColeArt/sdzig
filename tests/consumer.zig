@@ -500,6 +500,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 defer allocator.free(host_time);
                 try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, host_time));
             }
+            if (backend.up) |*ops| {
+                if (ops.concat_scratch) |borrow| {
+                    ops.concat_scratch = null;
+                    defer ops.concat_scratch = borrow;
+                    var owned_skip_options = options;
+                    owned_skip_options.negative_prompt = "cloudy";
+                    owned_skip_options.progress_callback = null;
+                    const owned = try ctx.text2img("a red car", owned_skip_options);
+                    defer allocator.free(owned);
+                    try std.testing.expectEqual(first_hash, std.hash.Wyhash.hash(0, owned));
+                }
+            }
             if (backend.up) |ops| {
                 backend.up = null;
                 defer backend.up = ops;

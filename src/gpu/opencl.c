@@ -40,6 +40,7 @@ typedef struct {
 } TempBuffer;
 
 typedef struct {
+    TempBuffer concat_scratch;
     TempBuffer idle[TEMP_SLOTS];
     size_t idle_count, idle_bytes;
     cl_context context;
@@ -62,6 +63,8 @@ typedef struct {
 } Backend;
 
 static void clear_temporaries(Backend *g) {
+    if (g->concat_scratch.mem) clReleaseMemObject(g->concat_scratch.mem);
+    g->concat_scratch = (TempBuffer){0};
     while (g->idle_count) clReleaseMemObject(g->idle[--g->idle_count].mem);
     g->idle_bytes = 0;
 }
@@ -1291,6 +1294,14 @@ int sdzig_gpu_encoder_down(Backend *g, const float *rgb, float *out, int h, int 
     return resident_status(g, status);
 }
 
+static cl_int copy_concat(Backend *g, cl_mem current, cl_mem skip, cl_mem result,
+                          size_t head, size_t tail) {
+    cl_int status = clEnqueueCopyBuffer(g->queue, current, result, 0, 0, head, 0, NULL, NULL);
+    if (status == CL_SUCCESS)
+        status = clEnqueueCopyBuffer(g->queue, skip, result, 0, head, tail, 0, NULL, NULL);
+    return status;
+}
+
 // Borrow both CHW inputs and transfer ownership of the concatenation on success.
 int sdzig_gpu_up_concat(Backend *g, cl_mem current, cl_mem skip, int current_c,
                         int skip_c, int spatial, cl_mem *out) {
@@ -1298,13 +1309,30 @@ int sdzig_gpu_up_concat(Backend *g, cl_mem current, cl_mem skip, int current_c,
     cl_int status;
     cl_mem concat = clCreateBuffer(g->context, CL_MEM_READ_WRITE, head+tail, NULL, &status);
     if (concat) {
-        status = clEnqueueCopyBuffer(g->queue, current, concat, 0, 0, head, 0, NULL, NULL);
-        if (status == CL_SUCCESS)
-            status = clEnqueueCopyBuffer(g->queue, skip, concat, 0, head, tail, 0, NULL, NULL);
+        status = copy_concat(g, current, skip, concat, head, tail);
         if (status == CL_SUCCESS) *out = concat;
         else clReleaseMemObject(concat);
     }
     return resident_status(g, status);
+}
+
+// Borrow until the next concatenation. The caller enqueues all ResNet consumers
+// on this in-order queue before the next up block overwrites the scratch buffer.
+int sdzig_gpu_up_concat_scratch(Backend *g, cl_mem current, cl_mem skip, int current_c,
+                                int skip_c, int spatial, cl_mem *out) {
+    size_t plane = (size_t)spatial*sizeof(float), head = plane*current_c, tail = plane*skip_c;
+    size_t bytes = head + tail;
+    if (bytes > g->concat_scratch.bytes) {
+        cl_int status;
+        cl_mem next = clCreateBuffer(g->context, CL_MEM_READ_WRITE, bytes, NULL, &status);
+        if (status != CL_SUCCESS) return resident_status(g, status);
+        if (g->concat_scratch.mem) clReleaseMemObject(g->concat_scratch.mem);
+        g->concat_scratch = (TempBuffer){next, bytes};
+    }
+    cl_int status = copy_concat(g, current, skip, g->concat_scratch.mem, head, tail);
+    if (status != CL_SUCCESS) return resident_status(g, status);
+    *out = g->concat_scratch.mem;
+    return CL_SUCCESS;
 }
 
 int sdzig_gpu_up_resize(Backend *g, cl_mem input, int c, int h, int w, int oh, int ow,

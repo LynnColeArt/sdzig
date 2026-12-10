@@ -1217,9 +1217,18 @@ fn forwardConditioned(scratch: *Scratch, weights: *Weights, alloc: std.mem.Alloc
             const attn = if (has_attn) &weights.up_attn[ub - 1][rn] else null;
             const device = if (graph) |g| device: {
                 var concat: ?*anyopaque = null;
-                defer if (concat) |h| g.ops.release(h);
+                var owned_concat: ?*anyopaque = null;
+                defer if (owned_concat) |h| g.ops.release(h);
                 if (up_ops) |ops| {
-                    try SkipGraph.check(ops.concat(g.gpu.handle, current_device.?, device_skip.?, @intCast(up_c), @intCast(skip_c), @intCast(up_h * up_w), &concat));
+                    const pixels: c_int = @intCast(up_h * up_w);
+                    if (ops.concat_scratch) |borrow| {
+                        const rc = borrow(g.gpu.handle, current_device.?, device_skip.?, @intCast(up_c), @intCast(skip_c), pixels, &concat);
+                        if (rc != 1) try SkipGraph.check(rc);
+                    }
+                    if (concat == null) {
+                        try SkipGraph.check(ops.concat(g.gpu.handle, current_device.?, device_skip.?, @intCast(up_c), @intCast(skip_c), pixels, &owned_concat));
+                        concat = owned_concat;
+                    }
                     g.ops.release(current_device.?);
                     current_device = null;
                 }
