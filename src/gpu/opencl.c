@@ -51,9 +51,10 @@ typedef struct {
     cl_kernel clip_projection, clip_attention, clip_gelu, time_projection;
     cl_kernel kernel, tiled_conv, tiled_projection, pointwise64, projection64;
     cl_kernel conv_partial, conv_reduce, conv16_partial, conv16_reduce;
-    cl_mem conv_partials, winograd_workspace;
-    size_t winograd_bytes;
+    cl_mem conv_partials, workspace;
+    size_t workspace_bytes;
     WinogradKernels winograd32, winograd64, winograd64_640_320;
+    cl_kernel attention_product, attention_softmax;
     cl_kernel attention, tiled_attention, attention_32x32_d40, attention_32x32_d80, attention_block_d40;
     cl_kernel norm, add, geglu, tiled_geglu, time_add, unet_norm;
     cl_kernel resnorm_stats, resnorm_apply, spatial_stats, spatial_transpose;
@@ -147,6 +148,8 @@ void sdzig_gpu_close(Backend *g) {
     if (g->attention_32x32_d40) clReleaseKernel(g->attention_32x32_d40);
     if (g->attention_32x32_d80) clReleaseKernel(g->attention_32x32_d80);
     if (g->tiled_attention) clReleaseKernel(g->tiled_attention);
+    if (g->attention_product) clReleaseKernel(g->attention_product);
+    if (g->attention_softmax) clReleaseKernel(g->attention_softmax);
     if (g->attention) clReleaseKernel(g->attention);
     if (g->projection64) clReleaseKernel(g->projection64);
     if (g->pointwise64) clReleaseKernel(g->pointwise64);
@@ -156,7 +159,7 @@ void sdzig_gpu_close(Backend *g) {
     release_winograd(g->winograd32);
     release_winograd(g->winograd64);
     release_winograd(g->winograd64_640_320);
-    if (g->winograd_workspace) clReleaseMemObject(g->winograd_workspace);
+    if (g->workspace) clReleaseMemObject(g->workspace);
     if (g->conv_partials) clReleaseMemObject(g->conv_partials);
     if (g->conv_partial) clReleaseKernel(g->conv_partial);
     if (g->conv_reduce) clReleaseKernel(g->conv_reduce);
@@ -200,6 +203,8 @@ Backend *sdzig_gpu_open(const char *source) {
             g->winograd64 = WINOGRAD_KERNELS(g->program, "conv64");
             g->winograd64_640_320 = WINOGRAD_KERNELS(g->program, "conv64_640_320");
             g->resize = clCreateKernel(g->program, "upsample_nearest", NULL);
+            g->attention_product = clCreateKernel(g->program, "attention_product", NULL);
+            g->attention_softmax = clCreateKernel(g->program, "attention_softmax", NULL);
             g->attention = clCreateKernel(g->program, "attention", NULL);
             g->tiled_attention = clCreateKernel(g->program, "attention_tile40", NULL);
             g->attention_block_d40 = clCreateKernel(g->program, "attention_block_d40", NULL);
@@ -345,26 +350,32 @@ static cl_int enqueue_split_conv(Backend *g, cl_mem *buffers, int side, int in_c
     return clEnqueueNDRangeKernel(g->queue, reduce, 1, NULL, &plane, NULL, 0, NULL, NULL);
 }
 
-// All three shapes share one workspace on the in-order queue. Keep the
-// existing buffer usable if the larger convolution cannot grow it.
+// Winograd transforms and attention scores never overlap on this in-order
+// queue. Keep the previous allocation usable if a larger request fails.
+static cl_int reserve_workspace(Backend *g, size_t bytes) {
+    cl_int status;
+    if (g->workspace_bytes < bytes) {
+        cl_mem workspace = clCreateBuffer(g->context, CL_MEM_READ_WRITE, bytes, NULL, &status);
+        if (!workspace) return status;
+        if (g->workspace) clReleaseMemObject(g->workspace);
+        g->workspace = workspace;
+        g->workspace_bytes = bytes;
+    }
+    return CL_SUCCESS;
+}
+
 static cl_int enqueue_winograd(Backend *g, WinogradKernels kernels, int in_c, int out_c, cl_mem *buffers) {
     const size_t tile_count = 256, coordinates = out_c == 320 ? 36 : 16;
     size_t filters = (size_t)in_c*out_c, inputs = in_c*tile_count, outputs = out_c*tile_count;
     size_t bytes = coordinates*(filters + inputs + outputs)*sizeof(float);
-    cl_int status;
-    if (g->winograd_bytes < bytes) {
-        cl_mem workspace = clCreateBuffer(g->context, CL_MEM_READ_WRITE, bytes, NULL, &status);
-        if (!workspace) return status;
-        if (g->winograd_workspace) clReleaseMemObject(g->winograd_workspace);
-        g->winograd_workspace = workspace;
-        g->winograd_bytes = bytes;
-    }
-    cl_mem weight_args[] = {buffers[1], g->winograd_workspace};
-    cl_mem input_args[] = {buffers[0], g->winograd_workspace};
-    cl_mem output_args[] = {g->winograd_workspace, buffers[2], buffers[3]};
+    cl_int status = reserve_workspace(g, bytes);
+    if (status != CL_SUCCESS) return status;
+    cl_mem weight_args[] = {buffers[1], g->workspace};
+    cl_mem input_args[] = {buffers[0], g->workspace};
+    cl_mem output_args[] = {g->workspace, buffers[2], buffers[3]};
     status = bind_buffers(kernels.weights, weight_args, 2);
     if (status == CL_SUCCESS) status = bind_buffers(kernels.input, input_args, 2);
-    if (status == CL_SUCCESS) status = bind_buffers(kernels.product, &g->winograd_workspace, 1);
+    if (status == CL_SUCCESS) status = bind_buffers(kernels.product, &g->workspace, 1);
     if (status == CL_SUCCESS) status = bind_buffers(kernels.output, output_args, 3);
     if (status != CL_SUCCESS) return status;
 
@@ -486,9 +497,60 @@ static cl_int enqueue_attention_tile(Backend *g, cl_kernel kernel, cl_mem *buffe
     return clEnqueueNDRangeKernel(g->queue, kernel, 2, NULL, global, local, 0, NULL, NULL);
 }
 
+static cl_int attention_product(Backend *g, cl_mem a, cl_mem b, cl_mem out, int rows, int first,
+                                int keys, int heads, int width, float scale, int values) {
+    cl_mem args[] = {a, b, out};
+    cl_kernel kernel = g->attention_product;
+    cl_int status = bind_buffers(kernel, args, 3);
+    int dims[] = {keys, heads, width, first};
+    for (int i = 0; i < 4 && status == CL_SUCCESS; ++i)
+        status = clSetKernelArg(kernel, 3+i, sizeof(int), &dims[i]);
+    if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 7, sizeof(scale), &scale);
+    if (status == CL_SUCCESS) status = clSetKernelArg(kernel, 8, sizeof(values), &values);
+    if (status != CL_SUCCESS) return status;
+    int columns = values ? width : keys;
+    size_t local[] = {8, 8, 1}, global[] = {(size_t)(columns+31)/32*8, (size_t)rows/32*8, (size_t)heads};
+    return clEnqueueNDRangeKernel(g->queue, kernel, 3, NULL, global, local, 0, NULL, NULL);
+}
+
+// Limit the score matrix to 16 MiB. Chunk only queries, so softmax always
+// sees every key and both products preserve the row kernel's FMA order.
+static cl_int matrix_attention(Backend *g, cl_mem *buffers, int queries, int keys,
+                               int heads, int width, float scale) {
+    int chunk = (16*1024*1024 / sizeof(float) / keys / heads / 32) * 32;
+    if (chunk > queries) chunk = queries;
+    cl_int status = reserve_workspace(g, (size_t)chunk*heads*keys*sizeof(float));
+    if (status != CL_SUCCESS) return status;
+    cl_mem scores = g->workspace;
+    cl_kernel softmax = g->attention_softmax;
+    status = clSetKernelArg(softmax, 0, sizeof(scores), &scores);
+    if (status == CL_SUCCESS) status = clSetKernelArg(softmax, 1, sizeof(keys), &keys);
+    if (status == CL_SUCCESS) status = clSetKernelArg(softmax, 2, keys*sizeof(float), NULL);
+    if (status != CL_SUCCESS) return status;
+    for (int first = 0; first < queries; first += chunk) {
+        int rows = queries-first < chunk ? queries-first : chunk;
+        status = attention_product(g, buffers[0], buffers[1], scores, rows, first, keys, heads, width, scale, 0);
+        if (status != CL_SUCCESS) return status;
+        size_t local = 64, global = (size_t)rows*heads*local;
+        status = clEnqueueNDRangeKernel(g->queue, softmax, 1, NULL, &global, &local, 0, NULL, NULL);
+        if (status != CL_SUCCESS) return status;
+        status = attention_product(g, scores, buffers[2], buffers[3], rows, first, keys, heads, width, scale, 1);
+        if (status != CL_SUCCESS) return status;
+    }
+    return CL_SUCCESS;
+}
+
 static cl_int enqueue_attention(Backend *g, cl_mem *buffers, int queries, int keys,
                                 int heads, int width, float scale) {
     SDZIG_PROFILE_ATTENTION(queries, keys, heads, width);
+    int prompt = keys == 77 && (width == 40 || width == 80 || width == 160);
+    int spatial = queries == keys && ((width == 160 && keys <= 256) || (width == 512 && keys == 4096));
+    if ((prompt || spatial) && queries >= 64 && queries <= 4096 && queries % 32 == 0 &&
+        heads >= 1 && heads <= 8 && g->attention_product && g->attention_softmax) {
+        cl_int status = matrix_attention(g, buffers, queries, keys, heads, width, scale);
+        if (!resource_failure(status)) return status;
+        // Inputs are untouched. The row kernel can overwrite partial output.
+    }
     if (queries == 4096 && keys == 4096 && width == 40 && g->attention_block_d40) {
         cl_int status = enqueue_attention_tile(g, g->attention_block_d40, buffers, keys, heads, scale, 64, 4, 16);
         if (!resource_failure(status)) return status;

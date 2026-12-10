@@ -244,7 +244,7 @@ pub const Backend = struct {
         const close = lib.lookup(Close, "sdzig_gpu_close") orelse return error.InvalidGpuBackend;
         const convolve = lib.lookup(Convolve, "sdzig_gpu_conv") orelse return error.InvalidGpuBackend;
         const source = comptime @embedFile("gpu/convolution.cl") ++ winogradSource(32, 640, 640, "conv32") ++
-            winogradSource(64, 320, 320, "conv64") ++ winogradSource(64, 640, 320, "conv64_640_320") ++ "\n" ++ @embedFile("gpu/attention.cl") ++
+            winogradSource(64, 320, 320, "conv64") ++ winogradSource(64, 640, 320, "conv64_640_320") ++ "\n" ++ @embedFile("gpu/attention.cl") ++ "\n" ++ @embedFile("gpu/attention_product.cl") ++
             attentionTileSource("attention_tile40", 40, 4) ++ // Launch geometry used by older plugins.
             attentionTileSource("attention_32x32_d40", 40, 8) ++ attentionTileSource("attention_32x32_d80", 80, 8) ++
             @embedFile("gpu/attention_d40.cl") ++ "\n" ++ @embedFile("gpu/decoder.cl") ++ "\n" ++ @embedFile("gpu/geglu.cl") ++ "\n" ++ @embedFile("gpu/clip_projection.cl");
